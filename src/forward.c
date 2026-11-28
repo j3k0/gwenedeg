@@ -2939,6 +2939,7 @@ typedef struct {
 #endif
 
 #include "layers.h"
+#include "moe.h"
 
 // phases of a decode job: per layer 4 (qkv + attention, wo, w1 + w3, w2), the classifier, the KV
 // tile pre-fault every ATT_T positions (an MTP view: + its eh_proj GEMV); dependency counters: per (layer, kv head) its

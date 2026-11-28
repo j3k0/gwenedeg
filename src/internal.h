@@ -220,6 +220,14 @@ typedef struct {
     LoadErr *err; // where errors go (gguf_fail)
 } Gguf;
 
+// The op kinds of a layer application (PLAN-INKLING 2.2 / 2.3). The non-Qwen values (MIX_INK, FFN_MOE,
+// GLUE_BLOCKS, HOOK_INK_MSG) are extension points (Inkling / qwen35moe, INK.3+): model.c builds only the
+// Qwen kinds now, and 0 is always the Qwen kind (a zeroed LayerApp is a plain Qwen layer).
+enum { MIX_ATT = 0, MIX_DN, MIX_INK }; // the mixer: attention (layers.h's attn ops), DeltaNet, Inkling's attention
+enum { FFN_DENSE = 0, FFN_MOE };       // the FFN: SwiGLU (layers.h's ffn_dense ops), or the MoE FFN
+enum { GLUE_PLAIN = 0, GLUE_BLOCKS };  // the glue: residual + rmsnorm, or Inkling's block residuals (the mixes)
+enum { HOOK_NONE = 0, HOOK_INK_MSG };  // a hook between the ops: none, or Inkling's messages / controllers (passes 1-2)
+
 // One application of a physical layer in the forward pass. Qwen: one per layer, phys = slot = index.
 typedef struct LayerApp {
     int phys;  // the physical layer: its weights
@@ -227,8 +235,35 @@ typedef struct LayerApp {
     int pass;  // loop pass (0: first)
     int kv;    // the application's KV state slot (its KV cache), or -1
     int lin;   // the application's DeltaNet state slot (RqSeq.ssm), or -1
+    uint8_t mix;   // the mixer op kind (MIX_*)
+    uint8_t ffn;   // the FFN op kind (FFN_*)
+    uint8_t glue;  // the glue kind (GLUE_*)
+    uint8_t hook;  // the hook kind (HOOK_*)
     // (the weights of the phys layer: RqModel.kv_layer[phys] / lin_layer[phys])
 } LayerApp;
+_Static_assert(MIX_ATT == 0 && FFN_DENSE == 0 && GLUE_PLAIN == 0 && HOOK_NONE == 0, "the Qwen kinds are the zero default");
+
+// The attention op's variant (PLAN-INKLING 2.3): the arithmetic layers.h's attention ops run for one layer
+// application. Only the Qwen variants are implemented (INK.1); the others are documented extension points
+// for Inkling (INK.3), refused by layers.h's attn_spec_check. 0 is always the Qwen variant.
+typedef struct AttnSpec {
+    uint8_t rope;    // ATTN_ROPE_*: RoPE after the qk-norm, or none (Inkling: position from the distance bias)
+    uint8_t qknorm;  // ATTN_QK_*: the per-head QK-RMSNorm, or the q / k clip hook (Inkling's attn_q_clip)
+    uint8_t gate;    // ATTN_GATE_*: the output gate: none, in the q rows ([q | gate]: Qwen3.5), or its own matrix (Inkling)
+    uint8_t bias;    // ATTN_BIAS_*: none, or the distance-bias hook (Inkling's attn_rel)
+    uint8_t sink;    // ATTN_SINK_*: none, or the sink-score hook (Inkling's attn_sink)
+    uint8_t conv;    // ATTN_CONV_*: none, or the K / V short-conv hook (Inkling's attn_{k,v}_conv)
+    int kv;          // the application's KV state slot (LayerApp.kv)
+    int window;      // sliding window in positions (the K / V a query sees), 0 = full attention
+} AttnSpec;
+enum { ATTN_ROPE_STD = 0, ATTN_ROPE_NONE };
+enum { ATTN_QK_NORM = 0, ATTN_QK_CLIP };
+enum { ATTN_GATE_NONE = 0, ATTN_GATE_QROWS, ATTN_GATE_OWN };
+enum { ATTN_BIAS_NONE = 0, ATTN_BIAS_REL };
+enum { ATTN_SINK_NONE = 0, ATTN_SINK_SCORE };
+enum { ATTN_CONV_NONE = 0, ATTN_CONV_KV };
+_Static_assert(ATTN_ROPE_STD == 0 && ATTN_QK_NORM == 0 && ATTN_GATE_NONE == 0 && ATTN_BIAS_NONE == 0 && ATTN_SINK_NONE == 0 &&
+               ATTN_CONV_NONE == 0, "the Qwen variants are the zero default of an AttnSpec");
 
 typedef struct {
     char **vocab;           // token bytes, NUL-terminated (the token for byte 0x00 reads as "")

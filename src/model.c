@@ -405,7 +405,7 @@ static void model_layers(RqModel *m, LoadErr *e) {
     m->n_kvs = m->n_ssm = 0;
     for (int a = 0, l = 0, pass = 0; a < NA; a++) {
         int kv = m->kv_layer[l] >= 0 ? m->n_kvs++ : -1, ls = m->lin_layer[l] >= 0 ? m->n_ssm++ : -1;
-        m->app[a] = (LayerApp) { l, a, pass, kv, ls };
+        m->app[a] = (LayerApp) { l, a, pass, kv, ls, ls >= 0 ? MIX_DN : MIX_ATT, FFN_DENSE, GLUE_PLAIN, HOOK_NONE };
         if (l == lb && pass + 1 < ln) l = la, pass++;
         else l++;
     }

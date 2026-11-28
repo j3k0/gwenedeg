@@ -31,7 +31,7 @@ HDR = $(wildcard src/*.h)
 Q8  = models/Qwen3-0.6B-q8.bin
 B   = build
 
-.PHONY: all debug generic clean test test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq-gemm-test iq64-test moe-test v4h-bench flat-bench api-test tools-test ink-chat-test ink-load-test bench-batch bench-verify long-ctx bench-long bench-mtp spec-sweep teacher-force mem-probe bf16dp-test FORCE
+.PHONY: all debug generic clean test test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq-gemm-test iq64-test moe-test ink-moe-test v4h-bench flat-bench api-test tools-test ink-chat-test ink-load-test bench-batch bench-verify long-ctx bench-long bench-mtp spec-sweep teacher-force mem-probe bf16dp-test FORCE
 
 all: gwenedeg
 
@@ -202,6 +202,11 @@ $(B)/moe_test: tests/moe_test.c src/moe.h src/threads.c src/threads.h src/kquant
 		src/kernels_avx512.h src/kernels_neon.h
 	@mkdir -p $(@D)
 	$(CC) -O2 $(CPPFLAGS) -Wno-parentheses -DMOE_REAL_KERNELS $< src/threads.c $(LDLIBS) -o $@
+$(B)/moe_ink_test: tests/moe_ink_test.c src/moe.h src/inkling_model.h src/internal.h $(LIB:%=$(B)/native/%.o)
+	@mkdir -p $(@D)
+	$(CC) -O2 $(CPPFLAGS) -Wno-parentheses $< $(LIB:%=$(B)/native/%.o) $(LDLIBS) -o $@
+ink-moe-test: $(B)/moe_ink_test
+	OMP_NUM_THREADS=4 $(B)/moe_ink_test
 moe-test: $(B)/moe_test
 	OMP_NUM_THREADS=4 $(B)/moe_test $(B)/moe_dump.txt
 	python3 -I tests/moe_test.py $(B)/moe_dump.txt $(B)/moe_test

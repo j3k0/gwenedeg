@@ -331,13 +331,30 @@ def iq_mini_check():
     return out
 
 
+def nl_mini_check():
+    """tests/ggufmini.py's dequantization of IQ4_NL and Q2_0 == tests/golden/dequant/nl_blocks.npz (rows of Inkling-2-Mini's
+    ffn_down_exps and random blocks; the independent numpy dequantization of make_dequant_golden.py --nl), bitwise"""
+    path = os.path.join(GOLDEN, "dequant", "nl_blocks.npz")
+    if not os.path.exists(path):
+        return []
+    g = np.load(path)
+    out = []
+    for i, name in enumerate(g["names"]):
+        ty, raw, want = int(g["type"][i]), g[f"raw{i}"], g[f"rows{i}"]
+        got = G.dequant(ty, raw, want.shape[0], want.shape[1])
+        ok = np.array_equal(got.view(np.uint32), want.view(np.uint32))
+        out.append((ok, f"q35/iq/mini_dequant/{name}", f"{G.TYPE_NAME[ty]} {want.shape[0]} x {want.shape[1]}: ggufmini vs the golden "
+                    + ("bit-identical" if ok else f"DIFFER ({int((got.view(np.uint32) != want.view(np.uint32)).sum())} values)")))
+    return out
+
+
 def iq_types_cases(model):
     """one tensor of every Q2_K / i-quant type of a file: rows 15..16 (across a 16-row block) and its last 17 rows"""
     f = G.GgufFile(model)
     seen, cases = set(), []
     for name in f.order:
         ne, ty, _ = f.tensors[name]
-        if ty in G.IQ_TYPES and ty not in seen and len(ne) == 2:
+        if (ty in G.IQ_TYPES or ty in G.NL_TYPES) and ty not in seen and len(ne) == 2:
             seen.add(ty)
             cases += [(name, 15, 2), (name, int(ne[1]) - 17, 17)]
     return cases
@@ -349,7 +366,16 @@ def iq_synth_run(a, sd, tmp, texts):
     without VBMI) and --repack / --repack=IQ3_S give the same logits as the default; synth-q35-ista-mtp.gguf: -D mtp's
     greedy text with --repack == without (the target and the MTP view repacked)"""
     import hashlib
-    out = iq_mini_check()
+    out = iq_mini_check() + nl_mini_check()
+    kt = os.path.join(ROOT, "build", "iq64_test")  # (IQ4_NL / Q2_0: dequant goldens, generic == AVX-512 bitwise; INK.2)
+    if os.path.exists(kt):
+        p = run([kt, os.path.join(GOLDEN, "dequant", "nl_blocks.bin")], 4)
+        lines = p.stdout.decode(errors="replace").splitlines()
+        nok = sum(l.startswith("ok ") for l in lines)
+        out.append((p.returncode == 0 and nok > 0, "q35/iq64_test",
+                    f"{nok} cases bit-identical (IQ4_NL, Q2_0: dequant goldens, iq_dot == the blocks' dot product, iq_rows, iqf_rows, "
+                    f"iqx_gemm_item, iqf_gemm_item; k 64 .. 17408 incl. 1152, 1 .. 77 rows)" if p.returncode == 0
+                    else "; ".join(l for l in lines if l.startswith("FAIL"))[:300] or f"exit {p.returncode}"))
     kt = os.path.join(ROOT, "build", "iq_repack_test")  # (--repack's kernels vs the base types', random blocks; AVX-512)
     if os.path.exists(kt):
         p = run([kt], 1)
@@ -366,6 +392,18 @@ def iq_synth_run(a, sd, tmp, texts):
         out.append((p.returncode == 0 and nok > 0, "q35/iq_gemm_test",
                     f"{nok} cases bit-identical (iqx_gemm_item, iq_rows, iq_dot; every type, 1 .. 77 rows)" if p.returncode == 0
                     else "; ".join(l for l in lines if l.startswith("FAIL"))[:300] or f"exit {p.returncode}"))
+    nl_src = os.path.join(ROOT, "models", "Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q4_K_M.gguf")  # (the tokenizer of synth-nl.gguf)
+    if os.path.exists(nl_src):  # IQ4_NL / Q2_0 matrices at k % 256 != 0 through the loader and the forward pass (INK.2)
+        p = subprocess.run([sys.executable, "-I", os.path.join(HERE, "check_nl.py"), "--gwenedeg", a.gwenedeg, "--src", nl_src,
+                            "--out", sd, "--generic", a.generic or os.devnull], capture_output=True,
+                           env=dict(os.environ, OMP_NUM_THREADS="4"))
+        lines = p.stdout.decode(errors="replace").splitlines()
+        for l in lines:
+            if l.startswith(("ok   ", "FAIL ")):
+                name, _, msg = l[5:].partition(": ")
+                out.append((l.startswith("ok"), "q35/iq/" + name, msg))
+        if p.returncode != 0 and not any(l.startswith("FAIL") for l in lines):
+            out.append((False, "q35/iq/nl", p.stderr.decode(errors="replace")[-300:] or f"exit {p.returncode}"))
     kt = os.path.join(ROOT, "build", "flat_bench")  # (--act256's kernels vs their definitions iqf_dot / kqf_dot; AVX-512)
     if os.path.exists(kt):
         p = run([kt], 4)

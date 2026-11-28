@@ -299,7 +299,7 @@ static void trl_load_sides(RqModel *m) {
 
 static void gguf_matrix(RqModel *m, QuantizedTensor *res, const char *name, int d, int k, int f32) {
     // one matrix (d, k): Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, Q2_K or an i-quant (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
-    // IQ3_S, IQ4_XS: iquants.h; dispatch per tensor: Q4_K_M or an IQ mix combines them within a role), or F32 / BF16 if
+    // IQ3_S, IQ4_XS, and the block formats IQ4_NL, Q2_0 (k % 64): iquants.h; dispatch per tensor: Q4_K_M or an IQ mix combines them within a role), or F32 / BF16 if
     // f32 (only where forward.c's fp32 path takes it: ssm_alpha / ssm_beta; BF16 is widened to F32 at load, exact: the
     // IQ3_S-mtp 27B file's), its data in the mapping (q / s / p / kp / f are set by prepare_weights); or NariQ-coded
     // (TRL1 .. TRL6: trl_matrix)
@@ -314,15 +314,15 @@ static void gguf_matrix(RqModel *m, QuantizedTensor *res, const char *name, int 
         !iq_type((int)type) && !(f32 && fp_type((int)type))) {
         char msg[260];
         snprintf(msg, sizeof(msg), "tensor %%s has ggml type %u, need Q8_0 (8), Q2_K .. Q6_K (10 .. 14), IQ2_XXS (16), IQ2_XS (17), "
-                 "IQ3_XXS (18), IQ1_S (19), IQ3_S (21), IQ2_S (22), IQ4_XS (23)%s or IQ1_M (29)", type,
+                 "IQ3_XXS (18), IQ1_S (19), IQ4_NL (20), IQ3_S (21), IQ2_S (22), IQ4_XS (23), IQ1_M (29)%s or Q2_0 (42)", type,
                  f32 ? ", F32 (0), BF16 (30)" : "");
         gguf_fail(g, msg, name);
     }
     res->b = gguf_weight(g, name, type, k, d);
     res->type = (int)type;
-    // the repacked layouts: 16-row blocks, 256-column super-blocks (activation groups of 32)
-    if (type != GGML_Q8_0 && !fp_type((int)type) && (d % KQ_ROWS || k % QK_K || GS != 32))
-        gguf_fail(g, "tensor %s: K-quant / i-quant shape not supported (rows % 16, columns % 256)", name);
+    // the repacked layouts: 16-row blocks, 256-column super-blocks (IQ4_NL, Q2_0: 64; activation groups of 32)
+    if (type != GGML_Q8_0 && !fp_type((int)type) && (d % KQ_ROWS || k % lq_unit((int)type) || GS != 32))
+        gguf_fail(g, "tensor %s: K-quant / i-quant shape not supported (rows % 16, columns % 256; IQ4_NL / Q2_0: % 64)", name);
 }
 
 static void gguf_matrices(RqModel *m, QuantizedTensor **dst, int L, const int *sel, const char *fmt, int d, int k, int f32) {
@@ -682,7 +682,7 @@ static void prep_item_done(PrepJob *P, int j) {
     else if (t->b) {
         drop_cached(P->fd, P->base, t->b, t->type == GGML_F32 ? (size_t)it->d * it->k * sizeof(float)
                                           : t->type == GGML_BF16 ? (size_t)it->d * it->k * sizeof(uint16_t)
-                                          : t->type != GGML_Q8_0 ? (size_t)it->d * (it->k / QK_K) * lq_block_bytes(t->type)
+                                          : t->type != GGML_Q8_0 ? (size_t)it->d * (it->k / lq_unit(t->type)) * lq_block_bytes(t->type)
                                                                  : (size_t)it->d * (it->k / 32) * Q8_0_BLOCK);
     } else {
         drop_cached(P->fd, P->base, t->q, (size_t)it->d * it->k);
@@ -755,11 +755,12 @@ static void prepare_worker(void *arg, int tid, int nt) {
         }
         if (t->kp) { // Q3_K .. Q6_K: blocks of nr rows (k / 256 each) -> Q3P / Q4P / Q5P / Q6P; Q2_K, i-quants: iquants.h
             int iq = iq_type(t->type), blkb = lq_block_bytes(t->type);
-            size_t rowb = (size_t)(k / QK_K) * blkb;
+            int unit = lq_unit(t->type); // (256 columns per block; IQ4_NL, Q2_0: 64)
+            size_t rowb = (size_t)(k / unit) * blkb;
             read_at(fd, P->base, bb, nr * rowb, t->b + r0 * rowb);
-            for (size_t i = 0; i < nr * (k / QK_K); i++)
+            for (size_t i = 0; i < nr * (k / unit); i++)
                 bad |= !(iq ? iq_block_ok(t->type, bb + i * blkb) : kq_block_ok(t->type, bb + i * blkb));
-            uint8_t *dst = t->kp + (size_t)rb0 * (k / QK_K) * lq_sb_bytes(t->type);
+            uint8_t *dst = t->kp + (size_t)rb0 * (k / unit) * lq_sb_bytes(t->type);
             if (iq)
                 iq_pack_blocks(t->type, dst, bb, nb, k);
             else
@@ -950,7 +951,7 @@ static void model_mem(RqModel *m, int kv_type, int ck) {
         int tp = prep_pack(tm, prep_mats(t, tm), NULL, 0), dim = m->config.dim, nv = m->config.vocab_size;
         int rows = m->cls_n[1] ? m->cls_n[0] + m->cls_n[1] : nv;
         o->read += (size_t)((double)prep_bytes(t->weights.wcls, nv, dim, tp) * rows / nv);
-        o->read += e->type == GGML_Q8_0 ? (size_t)dim / 32 * Q8_0_BLOCK : (size_t)dim / QK_K * lq_block_bytes(e->type);
+        o->read += e->type == GGML_Q8_0 ? (size_t)dim / 32 * Q8_0_BLOCK : (size_t)dim / lq_unit(e->type) * lq_block_bytes(e->type);
     }
     // the tokenizer (vocab, lengths, scores, added; its hash table; the strings: within the metadata's size), the
     // file's metadata (GGUF: mapped and read by the tokenizer; .bin: the .tokenizer file, about), a compute
@@ -1409,7 +1410,7 @@ static QuantizedTensor rows_from(const QuantizedTensor *t, int r0, int k) {
     size_t rb = (size_t)r0 / 16;
     s.b = NULL; // (the file's blocks: not used by the kernels)
     if (t->kp)
-        s.kp = t->kp + rb * (k / QK_K) * lq_sb_bytes(t->type);
+        s.kp = t->kp + rb * (k / lq_unit(t->type)) * lq_sb_bytes(t->type);
 #ifdef GWENEDEG_Q8X
     else if (t->p)
         s.p = t->p + rb * (k / GS) * Q8X_GROUP(GS);
@@ -1714,7 +1715,7 @@ int rq_repack_info(const RqModel *m, RqRepackInfo *ri) {
                 x->bytes += lq_size(t->type, d, k);
                 x->repacked = t->type != types[j];
                 x->extra += bits[j] ? iq_size(types[j] | IQ_R, d, k) - iq_size(types[j], d, k)
-                                    : iq_size(t->type, d, k) - (size_t)d * (k / QK_K) * iq_block_bytes(t->type);
+                                    : iq_size(t->type, d, k) - (size_t)d * (k / iq_unit(t->type)) * iq_block_bytes(t->type);
             }
         if (!x->mats) continue;
         x->type = iq_name(types[j]);

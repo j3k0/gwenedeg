@@ -85,6 +85,22 @@
  *           (as I1S), +128 uint64 dm (bit 4 r + l: the delta of chunk l of row r is negative)
  *   I4XS    SB 2240 (140; file 136). +32 int8 sc[8][16] (16 g + r: ls - 32). +192 + 256 g: 4 chunks c of 64 bytes: lane
  *           r, byte b: low nibble = q of column 32 g + 8 c + b, high nibble = of column + 4 (Q4P's nibble order)
+ *
+ * IQ4_NL and Q2_0 (ggml-common.h block_iq4_nl, block_q2_0; INK.2: the Inkling-2-Mini file's ffn_down_exps, k = 1152) are
+ * block formats of 32 / 64 values with one fp16 d per block and no super-block, so their "super-block" here is 64 values
+ * (iq_unit; the matrix needs k % 64 == 0 instead of k % 256 == 0, d % 16 == 0 as before) and every function above that
+ * counts super-blocks of QK_K takes iq_unit(type) for them (lq_unit for any matmul type):
+ *   IQ4_NL, 18 bytes per 32 (the file's unit here: 2 blocks, 36 bytes): fp16 d, qs[16]: qs[j] low nibble = value j, high
+ *     nibble = value 16 + j (kvalues_iq4nl: IQ4_XS's codebook). w = d * kvalues_iq4nl[q]
+ *   Q2_0, 18 bytes per 64: fp16 d, qs[16]: value j = (qs[j / 4] >> 2 (j % 4)) & 3, w = ((int) q - 1) * d (-1, 0, +1, +2:
+ *     ggml's dequantize_row_q2_0; GGML_TYPE_Q2_0 = 42)
+ * Integer form: per group of 32 w = D_g * v, D_g = the block's d (fp32, exact), v = kvalues_iq4nl (B = 128) or q - 1 (B = 1,
+ * the codes are the raw 2-bit values). The arithmetic is Q8_0's (ggml's IQ4_NL dot is the same shape): per group g in
+ * order, T = sum over its 32 values of v * xq (int32, exact), val = val + (D_g * xs[g]) * (float) T (every fp32 operation
+ * rounded). --act256's per-256 fold does not apply (k = 1152 is no multiple of 256): under act256 they use this too.
+ *   I4NL    SB 576 (36 = file). +0 uint16 d[2][16] (group g at + 32 g, row r at + 2 r). +64 + 256 g: as I4XS's codes
+ *   Q20     SB 288 (18 = file). +0 uint16 d[16]. +32 + 128 g + 64 h: lane r = dword r: Z_h of columns 32 g + 16 h .. + 15, byte b
+ *           = the 2-bit codes of columns 4 t + b (t < 4) at bits 2 t, 2 t + 1: step t's four codes = (Z >> 2 t) & 0x03030303
  */
 #ifndef GWENEDEG_IQUANTS_H
 #define GWENEDEG_IQUANTS_H
@@ -95,8 +111,8 @@
 #include "iq_grids.h"
 #include "kquants.h"
 
-enum { GGML_Q2_K = 10, GGML_IQ2_XXS = 16, GGML_IQ2_XS = 17, GGML_IQ3_XXS = 18, GGML_IQ1_S = 19, GGML_IQ3_S = 21,
-       GGML_IQ2_S = 22, GGML_IQ4_XS = 23, GGML_IQ1_M = 29 }; // ggml type numbers
+enum { GGML_Q2_K = 10, GGML_IQ2_XXS = 16, GGML_IQ2_XS = 17, GGML_IQ3_XXS = 18, GGML_IQ1_S = 19, GGML_IQ4_NL = 20,
+       GGML_IQ3_S = 21, GGML_IQ2_S = 22, GGML_IQ4_XS = 23, GGML_IQ1_M = 29, GGML_Q2_0 = 42 }; // ggml type numbers
 
 // gwenedeg-internal types (never in a file): IQ3_XXS / IQ3_S matmul weights repacked at load as 4-bit codes (RqModelOpts.repack,
 // --repack; docs/iquants.md). Each value v is stored as n = e | (v < 0) << 3, e its magnitude's index (IQ3_S: |v| = 2 e + 1;
@@ -113,9 +129,12 @@ static inline int iq_r_value(int type, int n) {
     return n & 8 ? -m : m;
 }
 
+static inline int iq_is64(int type) { return type == GGML_IQ4_NL || type == GGML_Q2_0; } // (the block formats: 64-value units)
+static inline int iq_unit(int type) { return iq_is64(type) ? 64 : QK_K; } // values per super-block of the file and the layouts
+
 static inline int iq_type(int type) {
     // 1 for the types of this header
-    return type == GGML_Q2_K || type == GGML_IQ2_XXS || type == GGML_IQ2_XS || type == GGML_IQ3_XXS || type == GGML_IQ1_S ||
+    return type == GGML_IQ4_NL || type == GGML_Q2_0 || type == GGML_Q2_K || type == GGML_IQ2_XXS || type == GGML_IQ2_XS || type == GGML_IQ3_XXS || type == GGML_IQ1_S ||
            type == GGML_IQ3_S || type == GGML_IQ2_S || type == GGML_IQ4_XS || type == GGML_IQ1_M || type == GGML_IQ3_XXS_R ||
            type == GGML_IQ3_S_R;
 }
@@ -130,6 +149,8 @@ static inline const char *iq_name(int type) {
     case GGML_IQ3_S: return "IQ3_S";
     case GGML_IQ2_S: return "IQ2_S";
     case GGML_IQ4_XS: return "IQ4_XS";
+    case GGML_IQ4_NL: return "IQ4_NL";
+    case GGML_Q2_0: return "Q2_0";
     case GGML_IQ1_M: return "IQ1_M";
     case GGML_IQ3_XXS_R: return "IQ3_XXS/r";
     case GGML_IQ3_S_R: return "IQ3_S/r";
@@ -149,6 +170,8 @@ static inline int iq_block_bytes(int type) {
     case GGML_IQ2_S: return 82;
     case GGML_IQ4_XS: return 136;
     case GGML_IQ1_M: return 56;
+    case GGML_IQ4_NL: return 36; // (2 blocks of 18: iq_unit 64)
+    case GGML_Q2_0: return 18;
     }
     return 0;
 }
@@ -162,13 +185,16 @@ static inline int iq_sb_bytes(int type) {
     case GGML_IQ1_S: return 1136;
     case GGML_IQ3_S: return 1760;
     case GGML_IQ4_XS: return 2240;
+    case GGML_IQ4_NL: return 576;
+    case GGML_Q2_0: return 288;
     case GGML_IQ1_M: return 1248;
     case GGML_IQ3_XXS_R: case GGML_IQ3_S_R: return 2144; // (32 D + 64 scales + 8 groups x 256 nibble bytes)
     }
     return 0;
 }
 
-static inline size_t iq_size(int type, int d, int k) { return (size_t)(d / KQ_ROWS) * (k / QK_K) * iq_sb_bytes(type); }
+static inline size_t iq_size(int type, int d, int k) { return (size_t)(d / KQ_ROWS) * (k / iq_unit(type)) * iq_sb_bytes(type); }
+static inline int lq_unit(int type) { return iq_type(type) ? iq_unit(type) : QK_K; } // columns per (super-)block of any matmul type
 
 // any GGUF matmul type with a repacked layout (kp): Q3_K .. Q6_K (kquants.h) or the types here
 static inline int lq_block_bytes(int type) { return iq_type(type) ? iq_block_bytes(type) : kq_block_bytes(type); }
@@ -189,7 +215,8 @@ static inline int iq_bias(int type) {
     case GGML_IQ3_XXS: return 62;
     case GGML_IQ3_S: return 15;
     case GGML_IQ1_S: case GGML_IQ1_M: return 9;
-    case GGML_IQ4_XS: return 128;
+    case GGML_IQ4_XS: case GGML_IQ4_NL: return 128;
+    case GGML_Q2_0: return 1;
     }
     return 0;
 }
@@ -209,15 +236,35 @@ static int iq_block_ok(int type, const uint8_t *blk) {
     type = iq_base(type);
     if (type == GGML_Q2_K) return (kq_u16(blk + 80) & 0x7c00) != 0x7c00 && (kq_u16(blk + 82) & 0x7c00) != 0x7c00;
     if (type == GGML_IQ1_M) return (iq1m_d(blk) & 0x7c00) != 0x7c00;
+    if (type == GGML_IQ4_NL) return (kq_u16(blk) & 0x7c00) != 0x7c00 && (kq_u16(blk + 18) & 0x7c00) != 0x7c00;
     return (kq_u16(blk) & 0x7c00) != 0x7c00;
 }
 
 // ---------------------------------------------------------------------------- dequantization (ggml's expressions)
 
 static void iq_dequant_row(int type, const uint8_t *blk, int n, float *y) {
-    // n values (n % 256 == 0) from their blocks: ggml's dequantize_row_* (see the header comment)
+    // n values (n % 256 == 0; IQ4_NL, Q2_0: n % 64) from their blocks: ggml's dequantize_row_* (see the header comment)
     int bb = iq_block_bytes(type);
     type = iq_base(type); // (*_R: the file's blocks are the base type's)
+    if (iq_is64(type)) {
+        for (int s = 0; s < n / 64; s++, y += 64) {
+            const uint8_t *b = blk + (size_t)s * bb;
+            if (type == GGML_IQ4_NL)
+                for (int h = 0; h < 2; h++) { // dequantize_row_iq4_nl: d * kvalues_iq4nl[q]
+                    float d = fp16_to_f32(kq_u16(b + 18 * h));
+                    for (int j = 0; j < 16; j++) {
+                        y[32 * h + j] = d * (float)kvalues_iq4nl[b[18 * h + 2 + j] & 15];
+                        y[32 * h + 16 + j] = d * (float)kvalues_iq4nl[b[18 * h + 2 + j] >> 4];
+                    }
+                }
+            else { // dequantize_row_q2_0: ((int) q - 1) * d
+                float d = fp16_to_f32(kq_u16(b));
+                for (int j = 0; j < 64; j++)
+                    y[j] = (float)((b[2 + j / 4] >> 2 * (j % 4) & 3) - 1) * d;
+            }
+        }
+        return;
+    }
     for (int s = 0; s < n / QK_K; s++, y += QK_K) {
         const uint8_t *b = blk + (size_t)s * bb;
         switch (type) {
@@ -498,17 +545,53 @@ static void iq_pack_sb(int type, uint8_t *o, const uint8_t *src, int rb, int s, 
     }
 }
 
+static void iq64_pack_sb(int type, uint8_t *o, const uint8_t *src, int rb, int s, int nsb) {
+    // super-block s (64 values) of 16-row block rb of an IQ4_NL / Q2_0 matrix (row-major file blocks at src, nsb per row)
+    // in the layout of the header comment; every byte of it is written
+    for (int r = 0; r < KQ_ROWS; r++) {
+        const uint8_t *b = src + ((size_t)(16 * rb + r) * nsb + s) * iq_block_bytes(type);
+        if (type == GGML_IQ4_NL) {
+            for (int h = 0; h < 2; h++) {
+                const uint8_t *qs = b + 18 * h + 2;
+                memcpy(o + 32 * h + 2 * r, b + 18 * h, 2);
+                uint8_t q[32];
+                for (int j = 0; j < 16; j++) {
+                    q[j] = qs[j] & 15;
+                    q[16 + j] = qs[j] >> 4;
+                }
+                for (int c = 0; c < 4; c++)
+                    for (int e = 0; e < 4; e++)
+                        o[64 + 256 * h + 64 * c + 4 * r + e] = (uint8_t)(q[8 * c + e] | q[8 * c + 4 + e] << 4);
+            }
+        } else {
+            memcpy(o + 2 * r, b, 2);
+            for (int g = 0; g < 2; g++)
+                for (int h = 0; h < 2; h++)
+                    for (int e = 0; e < 4; e++) { // byte e of lane r's dword Z_h: the codes of columns 4 t + e, t < 4
+                        int v = 0;
+                        for (int t = 0; t < 4; t++) {
+                            int j = 32 * g + 16 * h + 4 * t + e;
+                            v |= (b[2 + j / 4] >> 2 * (j % 4) & 3) << 2 * t;
+                        }
+                        o[32 + 128 * g + 64 * h + 4 * r + e] = (uint8_t)v;
+                    }
+        }
+    }
+}
+
 static void iq_r_convert(int type, uint8_t *o, const uint8_t *sb); // (a *_R super-block from the base layout's: below)
 
 static void iq_pack_blocks(int type, uint8_t *kp, const uint8_t *src, int nblk, int k) {
     // nblk blocks of 16 rows (k values each, row-major GGUF blocks at src) -> the repacked layout at kp (block 0 of the
     // run); serial (the caller splits the work). *_R: each super-block in the base type's layout, then its 4-bit codes
-    int nsb = k / QK_K, sbb = iq_sb_bytes(type), base = iq_base(type);
+    int nsb = k / iq_unit(type), sbb = iq_sb_bytes(type), base = iq_base(type);
     uint8_t tmp[1760]; // (the largest base super-block: IQ3_S)
     for (int rb = 0; rb < nblk; rb++)
         for (int s = 0; s < nsb; s++) {
             uint8_t *o = kp + ((size_t)rb * nsb + s) * sbb;
-            if (base == type)
+            if (iq_is64(type))
+                iq64_pack_sb(type, o, src, rb, s, nsb);
+            else if (base == type)
                 iq_pack_sb(type, o, src, rb, s, nsb);
             else {
                 iq_pack_sb(base, tmp, src, rb, s, nsb);
@@ -625,9 +708,41 @@ static void iq_unpack_group(int type, const uint8_t *o, int g, int8_t v[KQ_ROWS]
     }
 }
 
+static void iq64_unpack_group(int type, const uint8_t *o, int g, int8_t v[KQ_ROWS][32], float D[KQ_ROWS]) {
+    // group g (0, 1) of a repacked IQ4_NL / Q2_0 super-block: the codes v and the fp32 scale D of the 16 rows
+    for (int r = 0; r < KQ_ROWS; r++) {
+        if (type == GGML_IQ4_NL) {
+            const uint8_t *gp = o + 64 + 256 * g;
+            D[r] = fp16_to_f32(kq_u16(o + 32 * g + 2 * r));
+            for (int i = 0; i < 32; i++)
+                v[r][i] = kvalues_iq4nl[gp[64 * (i / 8) + 4 * r + i % 4] >> 4 * (i % 8 / 4) & 15];
+        } else {
+            D[r] = fp16_to_f32(kq_u16(o + 2 * r));
+            for (int i = 0; i < 32; i++) { // column i = 16 h + 4 t + e: byte e of Z_h, bits 2 t
+                int h = i / 16, t = i % 16 / 4, e = i % 4;
+                v[r][i] = (int8_t)((o[32 + 128 * g + 64 * h + 4 * r + e] >> 2 * t & 3) - 1);
+            }
+        }
+    }
+}
+
 static void iq_packed_row(int type, const uint8_t *kp, int row, int k, float *y) {
     // row `row` of a repacked matrix, dequantized as (D * S) * v (Q2_K: ggml's (d * sc) * q - dmin * m): the same floats
     // as iq_dequant_row (test hook: checks the repacking against the file's blocks)
+    if (iq_is64(type)) {
+        int nsb = k / 64, r = row % KQ_ROWS;
+        for (int s = 0; s < nsb; s++, y += 64) {
+            const uint8_t *o = kp + ((size_t)(row / KQ_ROWS) * nsb + s) * iq_sb_bytes(type);
+            for (int g = 0; g < 2; g++) {
+                int8_t v[KQ_ROWS][32];
+                float D[KQ_ROWS];
+                iq64_unpack_group(type, o, g, v, D);
+                for (int i = 0; i < 32; i++)
+                    y[32 * g + i] = D[r] * (float)v[r][i];
+            }
+        }
+        return;
+    }
     int nsb = k / QK_K, sbb = iq_sb_bytes(type), r = row % KQ_ROWS;
     for (int s = 0; s < nsb; s++, y += QK_K) {
         const uint8_t *o = kp + ((size_t)(row / KQ_ROWS) * nsb + s) * sbb;
@@ -650,10 +765,43 @@ static void iq_packed_row(int type, const uint8_t *kp, int row, int k, float *y)
 
 // ---------------------------------------------------------------------------- the generic kernel (the definition)
 
+KQ_EXACT static void iq64_dot(int type, float *out, size_t ldo, const uint8_t *wb, int k, int nc, const int8_t *xq, size_t ldx,
+                              const float *xs, size_t ldxs) { RQ_FP_EXACT
+    // iq_dot for IQ4_NL / Q2_0 (the header comment's arithmetic): per group g, T = sum v xq (int32), val = val + (D_g xs_g) T
+    float val[KQ_NC][KQ_ROWS];
+    memset(val, 0, sizeof(val));
+    int sbb = iq_sb_bytes(type);
+    for (int s = 0; s < k / 64; s++) {
+        const uint8_t *o = wb + (size_t)s * sbb;
+        for (int g2 = 0; g2 < 2; g2++) {
+            int g = 2 * s + g2;
+            int8_t v[KQ_ROWS][32];
+            float D[KQ_ROWS];
+            iq64_unpack_group(type, o, g2, v, D);
+            for (int c = 0; c < nc; c++) {
+                const int8_t *x = xq + c * ldx + 32 * g;
+                float xsg = xs[c * ldxs + g];
+                for (int r = 0; r < KQ_ROWS; r++) {
+                    int32_t T = 0;
+                    for (int i = 0; i < 32; i++)
+                        T += v[r][i] * x[i];
+                    val[c][r] = val[c][r] + (D[r] * xsg) * (float)T;
+                }
+            }
+        }
+    }
+    for (int c = 0; c < nc; c++)
+        memcpy(out + c * ldo, val[c], sizeof(val[c]));
+}
+
 KQ_EXACT static void iq_dot(int type, float *out, size_t ldo, const uint8_t *wb, int k, int nc, const int8_t *xq, size_t ldx,
                             const float *xs, size_t ldxs) { RQ_FP_EXACT
     // out[c * ldo + r] = row r of the 16-row block wb . activation row c (c < nc <= KQ_NC; row c at xq + c * ldx, its
     // group scales at xs + c * ldxs): exactly the operations of the definition
+    if (iq_is64(type)) {
+        iq64_dot(type, out, ldo, wb, k, nc, xq, ldx, xs, ldxs);
+        return;
+    }
     float val[KQ_NC][KQ_ROWS];
     memset(val, 0, sizeof(val));
     int sbb = iq_sb_bytes(type), q2 = type == GGML_Q2_K;
@@ -708,7 +856,11 @@ KQ_EXACT static void iq_dot(int type, float *out, size_t ldo, const uint8_t *wb,
  */
 KQ_EXACT static void iqf_dot(int type, float *out, size_t ldo, const uint8_t *wb, int k, int nc, const int8_t *xq, size_t ldx,
                              const float *xs, size_t ldxs) { RQ_FP_EXACT
-    // iq_dot's arguments; xs[c * ldxs + 8 s] is row c's scale of super-block s
+    // iq_dot's arguments; xs[c * ldxs + 8 s] is row c's scale of super-block s (IQ4_NL / Q2_0: iq_dot's: the header comment)
+    if (iq_is64(type)) {
+        iq64_dot(type, out, ldo, wb, k, nc, xq, ldx, xs, ldxs);
+        return;
+    }
     float val[KQ_NC][KQ_ROWS];
     memset(val, 0, sizeof(val));
     int sbb = iq_sb_bytes(type), q2 = type == GGML_Q2_K;
@@ -1146,6 +1298,85 @@ static inline void iq512_fns(int type, Iq512Fn *f1, Iq512Fn *f8) {
     }
 }
 
+/* IQ4_NL / Q2_0 (the header comment: super-blocks of 64 values = 2 groups, a fp32 D per group): the group's 8 steps of codes
+ * v + B as u8 (IQ4_NL: IQ4_XS's vpshufb decode; Q2_0: B = 1, the raw 2-bit codes cut out of two dwords per lane by a shift
+ * and a mask) and the 16 rows' D; iq64_blk is iq512_blk's loop (T by vpdpbusd from -B X, val + (D xs) T, each operation
+ * rounded) and iq64_unpack_tile gives the tiled GEMM (iqx_tile, per-32 kind, S = 1) its records: the same integers and
+ * the same fp32 operations as iq64_dot */
+static inline __attribute__((always_inline)) void iq64_group(const int type, const uint8_t *o, int g, __m512i w[8], __m512 *D) {
+    if (type == GGML_IQ4_NL) {
+        const uint8_t *gp = o + 64 + 256 * g;
+        *D = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(o + 32 * g)));
+        const __m512i lut = _mm512_set_epi8(
+            (char)241, (char)217, (char)197, (char)181, (char)166, (char)153, (char)141, (char)129, 118, 106, 93, 79, 63, 45, 24, 1,
+            (char)241, (char)217, (char)197, (char)181, (char)166, (char)153, (char)141, (char)129, 118, 106, 93, 79, 63, 45, 24, 1,
+            (char)241, (char)217, (char)197, (char)181, (char)166, (char)153, (char)141, (char)129, 118, 106, 93, 79, 63, 45, 24, 1,
+            (char)241, (char)217, (char)197, (char)181, (char)166, (char)153, (char)141, (char)129, 118, 106, 93, 79, 63, 45, 24, 1);
+        const __m512i m4 = _mm512_set1_epi8(15);
+        for (int c = 0; c < 4; c++) {
+            __m512i q = _mm512_loadu_si512((const void *)(gp + 64 * c));
+            w[2 * c] = _mm512_shuffle_epi8(lut, _mm512_and_si512(q, m4));
+            w[2 * c + 1] = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(q, 4), m4));
+        }
+    } else {
+        *D = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)o));
+        const __m512i m3 = _mm512_set1_epi32(0x03030303);
+        __m512i z0 = _mm512_loadu_si512((const void *)(o + 32 + 128 * g)), z1 = _mm512_loadu_si512((const void *)(o + 96 + 128 * g));
+        w[0] = _mm512_and_si512(z0, m3);
+        w[1] = _mm512_and_si512(_mm512_srli_epi32(z0, 2), m3);
+        w[2] = _mm512_and_si512(_mm512_srli_epi32(z0, 4), m3);
+        w[3] = _mm512_and_si512(_mm512_srli_epi32(z0, 6), m3);
+        w[4] = _mm512_and_si512(z1, m3);
+        w[5] = _mm512_and_si512(_mm512_srli_epi32(z1, 2), m3);
+        w[6] = _mm512_and_si512(_mm512_srli_epi32(z1, 4), m3);
+        w[7] = _mm512_and_si512(_mm512_srli_epi32(z1, 6), m3);
+    }
+}
+
+static inline __attribute__((always_inline)) void iq64_blk(const int type, const int NC, float *out, size_t ldo,
+                                                           const uint8_t *wb, int nsb, int nc, const int8_t *xq, size_t ldx,
+                                                           const float *xs, size_t ldxs, const int32_t *c16, size_t ldc) {
+    // iq64_dot for nc <= NC activation rows
+    const int sbb = iq_sb_bytes(type), Bi = iq_bias(type);
+    __m512 val[NC];
+    for (int c = 0; c < NC; c++)
+        val[c] = _mm512_setzero_ps();
+    for (int s = 0; s < nsb; s++) {
+        const uint8_t *o = wb + (size_t)s * sbb;
+        for (int g2 = 0; g2 < 2; g2++) {
+            __m512i w[8];
+            __m512 D;
+            iq64_group(type, o, g2, w, &D);
+            int g = 2 * s + g2;
+            for (int c = 0; c < NC; c++) {
+                if (c >= nc) break;
+                const int8_t *x = xq + c * ldx + 32 * g;
+                const int32_t *cc = c16 + c * ldc + 2 * g;
+                __m512i p = _mm512_set1_epi32(Bi * ((cc[0] >> 5) + (cc[1] >> 5))); // -B (X_0 + X_1) (c16 = -32 X, exact)
+                for (int t = 0; t < 8; t++)
+                    p = _mm512_dpbusd_epi32(p, w[t], iq512_bc4(x + 4 * t));
+                __m512 xsv = _mm512_set1_ps(xs[c * ldxs + g]);
+                __m512 a = _mm512_mul_round_ps(_mm512_mul_round_ps(D, xsv, Q8P_RND), _mm512_cvtepi32_ps(p), Q8P_RND);
+                val[c] = _mm512_add_round_ps(val[c], a, Q8P_RND);
+            }
+        }
+    }
+    for (int c = 0; c < nc && c < NC; c++)
+        _mm512_storeu_ps(out + c * ldo, val[c]);
+}
+
+#define IQ64_INST(NAME, TYPE) \
+    static void NAME##_1(IQ512_ARGS) { iq64_blk(TYPE, 1, out, ldo, wb, nsb, nc, xq, ldx, xs, ldxs, c16, ldc); } \
+    static void NAME##_8(IQ512_ARGS) { iq64_blk(TYPE, 8, out, ldo, wb, nsb, nc, xq, ldx, xs, ldxs, c16, ldc); }
+IQ64_INST(iq64_nl, GGML_IQ4_NL)
+IQ64_INST(iq64_q20, GGML_Q2_0)
+
+static inline void iq64_fns(int type, Iq512Fn *f1, Iq512Fn *f8) {
+    if (type == GGML_IQ4_NL) { *f1 = iq64_nl_1; *f8 = iq64_nl_8; }
+    else { *f1 = iq64_q20_1; *f8 = iq64_q20_8; }
+}
+
+
 /* ---------------------------------------------------------------------------------------------
  * Prefill GEMM of Q2_K and the i-quants (forward.c gemm_plan / gemm_item: as the K-quants' kq512_gemm_item). A work item
  * is (32-row tile t of W, chunk ch of nbi activation rows); the items of a tile are claimed together, so the tile is
@@ -1173,10 +1404,31 @@ static inline void iq512_fns(int type, Iq512Fn *f1, Iq512Fn *f8) {
 #define IQX_CQ2 4 // the same, Q2_K
 #endif
 
+static void iq64_unpack_tile(int type, uint8_t *scr, const uint8_t *wt, int rb, int k) {
+    // iqx_unpack_tile for IQ4_NL / Q2_0: the rb (1 or 2) 16-row blocks at wt -> scr, block r at scr + r * (k / 32) * IQS_REC,
+    // group g at + g * IQS_REC: the 8 steps of codes, S0 = S1 = 1, D (fp32)
+    const int nsb = k / 64, sbb = iq_sb_bytes(type);
+    for (int r = 0; r < rb; r++)
+        for (int s = 0; s < nsb; s++) {
+            const uint8_t *o = wt + ((size_t)r * nsb + s) * sbb;
+            for (int g2 = 0; g2 < 2; g2++) {
+                __m512i w[8];
+                __m512 D;
+                iq64_group(type, o, g2, w, &D);
+                uint8_t *dst = scr + ((size_t)r * (k / 32) + 2 * s + g2) * IQS_REC;
+                for (int t = 0; t < 8; t++)
+                    _mm512_store_si512((void *)(dst + 64 * t), w[t]);
+                _mm512_store_si512((void *)(dst + 512), _mm512_set1_epi32(1));
+                _mm512_store_si512((void *)(dst + 576), _mm512_set1_epi32(1));
+                _mm512_store_ps((float *)(dst + 640), D);
+            }
+        }
+}
+
 static inline int iqx_per32(int type) {
     // one scale per group of 32 (S0 == S1)
     return type == GGML_IQ2_XXS || type == GGML_IQ3_XXS || type == GGML_IQ3_S || type == GGML_IQ1_S || type == GGML_IQ4_XS ||
-           type == GGML_IQ3_XXS_R || type == GGML_IQ3_S_R;
+           type == GGML_IQ3_XXS_R || type == GGML_IQ3_S_R || iq_is64(type);
 }
 
 static void iqx_unpack_tile(int type, uint8_t *scr, const uint8_t *wt, int rb, int k) {
@@ -1344,9 +1596,10 @@ static void iqx_gemm_item(float *out, int ldo, const uint8_t *kp, int type, int 
     int ng = k / 32, n16 = k / 16, sbb = iq_sb_bytes(type), q2 = type == GGML_Q2_K;
     size_t ldxs = (size_t)ldx / 32, bstride = (size_t)ng * (q2 ? IQS_Q2 : IQS_REC);
     int nblk = d / KQ_ROWS, rb0 = 2 * t, rb = nblk - rb0 < 2 ? nblk - rb0 : 2;
-    const uint8_t *wt = kp + (size_t)rb0 * (k / QK_K) * sbb;
+    const uint8_t *wt = kp + (size_t)rb0 * (k / iq_unit(type)) * sbb;
     if (*last != wt) {
-        iqx_unpack_tile(type, scr, wt, rb, k);
+        if (iq_is64(type)) iq64_unpack_tile(type, scr, wt, rb, k);
+        else iqx_unpack_tile(type, scr, wt, rb, k);
         *last = wt;
     }
     int kind = q2 ? 2 : iqx_per32(type) ? 0 : 1, C = kind == 2 ? IQX_CQ2 : kind ? IQX_C2 : IQX_C, Bi = iq_bias(type);
@@ -1568,7 +1821,11 @@ static const IqxFn iqft_fns[3][2][8] = { { IQFT_ROW(p32, 1), IQFT_ROW(p32, 2) },
 static void iqf_gemm_item(float *out, int ldo, const uint8_t *kp, int type, int d, int t, int ch, int nbi,
                           const int8_t *xq, const float *xs, int ldx, int nb, int k, const int32_t *c16, uint8_t *scr,
                           const void **last) {
-    // iqx_gemm_item under --act256 (the same work items, scratch and decode; iqf_tile)
+    // iqx_gemm_item under --act256 (the same work items, scratch and decode; iqf_tile). IQ4_NL / Q2_0: iqx_gemm_item itself
+    if (iq_is64(type)) {
+        iqx_gemm_item(out, ldo, kp, type, d, t, ch, nbi, xq, xs, ldx, nb, k, c16, scr, last);
+        return;
+    }
     int ng = k / 32, n16 = k / 16, sbb = iq_sb_bytes(type), q2 = type == GGML_Q2_K;
     size_t ldxs = (size_t)ldx / 32, bstride = (size_t)ng * (q2 ? IQS_Q2 : IQS_REC);
     int nblk = d / KQ_ROWS, rb0 = 2 * t, rb = nblk - rb0 < 2 ? nblk - rb0 : 2;
@@ -1975,10 +2232,43 @@ static inline void iqn_fns(int type, IqnFn *f1, IqnFn *f8, IqnFn *fw) {
 }
 #endif // GWENEDEG_NEON
 
+static void iq64_rows(int type, float *out, size_t ldo, const int8_t *xq, size_t ldx, const float *xs, const int32_t *c16,
+                      int nb, const uint8_t *kp, int k, int rb0, int rb1) {
+    // iq_rows for IQ4_NL / Q2_0 (any build: the AVX-512 kernels, elsewhere iq64_dot)
+    int nsb = k / 64;
+    size_t sbb = (size_t)iq_sb_bytes(type), ldxs = ldx / 32;
+#ifdef GWENEDEG_IQX
+    Iq512Fn f1, f8;
+    iq64_fns(type, &f1, &f8);
+    for (int rb = rb0; rb < rb1; rb++) {
+        const uint8_t *wb = kp + (size_t)rb * nsb * sbb;
+        if (nb == 1) {
+            f1(out + (size_t)rb * KQ_ROWS, ldo, wb, nsb, 1, xq, ldx, xs, ldxs, c16, (size_t)k / 16);
+            continue;
+        }
+        for (int b = 0; b < nb; b += 8)
+            f8(out + (size_t)b * ldo + (size_t)rb * KQ_ROWS, ldo, wb, nsb, nb - b < 8 ? nb - b : 8, xq + (size_t)b * ldx, ldx,
+               xs + (size_t)b * ldxs, ldxs, c16 + (size_t)b * (k / 16), (size_t)k / 16);
+    }
+#else
+    (void)c16;
+    for (int rb = rb0; rb < rb1; rb++) {
+        const uint8_t *wb = kp + (size_t)rb * nsb * sbb;
+        for (int b = 0; b < nb; b += KQ_NC)
+            iq64_dot(type, out + (size_t)b * ldo + (size_t)rb * KQ_ROWS, ldo, wb, k, nb - b < KQ_NC ? nb - b : KQ_NC,
+                     xq + (size_t)b * ldx, ldx, xs + (size_t)b * ldxs, ldxs);
+    }
+#endif
+}
+
 static void iq_rows(int type, float *out, size_t ldo, const int8_t *xq, size_t ldx, const float *xs, const int32_t *c16,
                     int nb, const uint8_t *kp, int k, int rb0, int rb1) {
     // out[b * ldo + i] = W row i . x row b for the rows i of the 16-row blocks rb0..rb1-1, b < nb (x row b at xq + b * ldx,
     // its scales at xs + b * ldx / GS = 32, its sums of 16 at c16 + b * k / 16; c16 is only read by the AVX-512 kernels)
+    if (iq_is64(type)) {
+        iq64_rows(type, out, ldo, xq, ldx, xs, c16, nb, kp, k, rb0, rb1);
+        return;
+    }
     int nsb = k / QK_K;
     size_t sbb = (size_t)iq_sb_bytes(type), ldxs = ldx / 32;
 #ifdef GWENEDEG_IQX
@@ -2024,6 +2314,10 @@ static void iq_rows(int type, float *out, size_t ldo, const int8_t *xq, size_t l
 static void iqf_rows(int type, float *out, size_t ldo, const int8_t *xq, size_t ldx, const float *xs, const int32_t *c16,
                      int nb, const uint8_t *kp, int k, int rb0, int rb1) {
     // iq_rows under --act256: the AVX-512 rows kernel (iqf_blk), elsewhere the definition (iqf_dot; NEON: no kernel yet)
+    if (iq_is64(type)) { // (IQ4_NL / Q2_0: no per-256 fold: iq_rows)
+        iq64_rows(type, out, ldo, xq, ldx, xs, c16, nb, kp, k, rb0, rb1);
+        return;
+    }
     int nsb = k / QK_K;
     size_t sbb = (size_t)iq_sb_bytes(type), ldxs = ldx / 32;
 #ifdef GWENEDEG_IQX

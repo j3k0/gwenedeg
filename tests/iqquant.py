@@ -78,7 +78,36 @@ def _scales(amax, top, maxs, mult, add):
     return D, dbits, s
 
 
+def quantize_nl(typ, x):
+    """IQ4_NL (blocks of 32: fp16 d + 16 bytes of nibbles into kvalues_iq4nl) and Q2_0 (blocks of 64: fp16 d + 16 bytes of 2-bit
+    codes q = round(w / d) + 1 clamped to 0..3, d = the block's largest magnitude: ggml's quantize_row_q2_0_ref) of x float32
+    (rows, cols), cols % 64 == 0 -> uint8 (rows, cols / values * 18). IQ4_NL: d = the largest magnitude / 127, each value to the
+    nearest of the 16 codebook values (the quantizer is the test's, as for the other types: valid blocks, not llama.cpp's search)"""
+    x = np.asarray(x, np.float32)
+    nrows, ncols = x.shape
+    n = 32 if typ == G.IQ4_NL else 64
+    assert ncols % 64 == 0
+    nb = nrows * ncols // n
+    xb = x.reshape(nb, n)
+    out = np.zeros((nb, 18), np.uint8)
+    amax = np.abs(xb).max(1)
+    if typ == G.IQ4_NL:
+        dbits, d = _f16(amax / 127)
+        t = xb / np.where(d == 0, 1, d)[:, None]
+        kv = G.grids()["kvalues_iq4nl"].astype(np.float32)
+        q = np.argmin(np.abs(t[..., None] - kv), axis=-1).astype(np.uint8)    # (nb, 32)
+        out[:, 2:18] = q[:, :16] | q[:, 16:] << 4
+    else:
+        dbits, d = _f16(amax)
+        q = np.clip(np.rint(xb / np.where(d == 0, 1, d)[:, None]).astype(np.int64) + 1, 0, 3).astype(np.uint8)  # (nb, 64)
+        out[:, 2:18] = (q.reshape(nb, 16, 4) << (2 * np.arange(4, dtype=np.uint8))).sum(2).astype(np.uint8)
+    out[:, 0:2] = dbits.reshape(nb, 1).view(np.uint8)
+    return out.reshape(nrows, ncols // n * 18)
+
+
 def quantize(typ, x):
+    if typ in (G.IQ4_NL, G.Q2_0):
+        return quantize_nl(typ, x)
     x = np.asarray(x, np.float32)
     nrows, ncols = x.shape
     assert ncols % 256 == 0

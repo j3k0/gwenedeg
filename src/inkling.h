@@ -282,8 +282,8 @@ static InkScratch *ink_scratch(RqCtx *c, int nrows, int cap) {
     S->rel = calloc((size_t)nh * drel, sizeof(float));
     S->sink = calloc((size_t)nh, sizeof(float));
     S->gate = calloc((size_t)nh * hd, sizeof(float));
-    S->ao = calloc(d, sizeof(float));
-    S->h = calloc(d, sizeof(float));
+    S->ao = calloc((size_t)nh * hd, sizeof(float)); // (the attention's output is nh * hd wide, not dim)
+    S->h = calloc((size_t)nh * hd, sizeof(float));
     S->mo = calloc(d, sizeof(float));
     S->ins = calloc(3 * d, sizeof(float));
     S->mixb = calloc(4 * d, sizeof(float)); // (the messages' 4 rows)

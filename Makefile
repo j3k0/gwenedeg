@@ -198,12 +198,16 @@ iq64-test: $(B)/iq64_test
 # The MoE FFN op (src/moe.h, INK.3): the knobs, the pieces, the expert rows' preparation (F32 / BF16 / Q8_0 and
 # IQ4_NL / Q2_0 / IQ3_S / IQ3_XXS / IQ4_XS), and the three paths' bit-exactness (-b 1 == -b nb, 1-3 threads) on its
 # own harness, then the same op against tests/moe_test.py's numpy reference (OMP_NUM_THREADS threads)
-$(B)/moe_test: tests/moe_test.c src/moe.h src/threads.c src/threads.h src/kquants.h src/iquants.h src/iq_grids.h
+$(B)/moe_test: tests/moe_test.c src/moe.h src/threads.c src/threads.h src/kquants.h src/iquants.h src/iq_grids.h \
+		src/kernels_avx512.h src/kernels_neon.h
 	@mkdir -p $(@D)
-	$(CC) -O2 $(CPPFLAGS) -Wno-parentheses $< src/threads.c $(LDLIBS) -o $@
+	$(CC) -O2 $(CPPFLAGS) -Wno-parentheses -DMOE_REAL_KERNELS $< src/threads.c $(LDLIBS) -o $@
 moe-test: $(B)/moe_test
 	OMP_NUM_THREADS=4 $(B)/moe_test $(B)/moe_dump.txt
 	python3 -I tests/moe_test.py $(B)/moe_dump.txt $(B)/moe_test
+	@echo "moe_test: 1..4 threads, harness only"
+	@for t in 1 2 3 4; do OMP_NUM_THREADS=$$t $(B)/moe_test >/dev/null || exit 1; done
+	@echo "moe_test: PASS"
 # the V4H prototype kernels (docs/v4h.md) vs their scalar definition, and their micro-benchmark against IQ3_S/r and
 # IQ4_XS (build/v4h_bench -b [NB [D [K [REPS]]]], OMP_NUM_THREADS threads); AVX-512 VNNI only, not part of make test
 $(B)/v4h_bench: tests/kernels/v4h_bench.c src/kernels_avx512.h src/iquants.h src/iq_grids.h src/kquants.h

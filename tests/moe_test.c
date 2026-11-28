@@ -29,6 +29,10 @@ int GS = 32;
 enum { GGML_F32 = 0, GGML_Q8_0 = 8, GGML_BF16 = 30 }; // (internal.h's tensor types)
 #define Q8_0_BLOCK 34
 
+#ifdef MOE_REAL_KERNELS
+#include "../src/kernels_avx512.h" // (the engine's AVX-512 kernels, when the build has them: GWENEDEG_KQX / Q8X)
+#include "../src/kernels_neon.h"
+#endif
 #include "../src/kquants.h"
 #include "../src/iquants.h"
 
@@ -125,12 +129,56 @@ static void t_quantize(int8_t *q, float *s, const float *x, int n) {
     }
 }
 
+// With -DMOE_REAL_KERNELS the op runs on the engine's own row primitives (iquants.h / kquants.h: iq_rows, the
+// K-quant kq_dot, the real quantizer), through the same dispatch rows_mm uses - the point being that a group's
+// rows (whatever nb) give the bits of one row's GEMV. The harness's own reference stays t_rows_mm / t_quantize.
+#ifdef MOE_REAL_KERNELS
+static void t_real_rows_mm(const QuantizedTensor *w, float *out, int ldo, const QuantizedTensor *x, int ldx,
+                           const int32_t *corr, const float *xf, const int32_t *c16, int nb, int k, int i0, int i1) {
+    // forward.c's rows_mm, without its RqCtx: iq_rows for the i-quants, kq_dot for the K-quants, dot_q8's loop else
+    if (w->kp && iq_type(w->type)) {
+        iq_rows(w->type, out, ldo, x->q, ldx, x->s, c16, nb, w->kp, k, i0 / 16, i1 / 16);
+        return;
+    }
+    if (w->kp) { // (generic builds: kq_dot gives a whole 16-row block at once)
+        for (int b = 0; b < nb; b++)
+            for (int i = i0; i < i1; i += KQ_ROWS) {
+                float y[KQ_ROWS];
+                kq_dot(w->type, y, 1, w->kp + (size_t)(i / KQ_ROWS) * (k / QK_K) * kq_sb_bytes(w->type), k, 1,
+                       x->q + (size_t)b * ldx, ldx, x->s + (size_t)b * ldx / GS, ldx / GS,
+                       xf ? xf + (size_t)b * (k / GS) : NULL, k / GS);
+                for (int r = 0; r < KQ_ROWS && i + r < i1; r++)
+                    out[(size_t)b * ldo + i + r] = y[r];
+            }
+        return;
+    }
+    for (int b = 0; b < nb; b++)
+        for (int i = i0; i < i1; i++)
+            out[(size_t)b * ldo + i] = t_dot8(w->q + (size_t)i * k, w->s + (size_t)i * (k / 32), x->q + (size_t)b * ldx,
+                                              x->s + (size_t)b * (ldx / 32), k);
+}
+#define MOE_ROWS_MM(c, w, out, ldo, x, ldx, corr, xf, c16, nb, k, i0, i1) \
+    t_real_rows_mm((w), (out), (ldo), (x), (ldx), (corr), (xf), (c16), (nb), (k), (i0), (i1))
+#else
 #define MOE_ROWS_MM(c, w, out, ldo, x, ldx, corr, xf, c16, nb, k, i0, i1) \
     t_rows_mm((c), (w), (out), (ldo), (x), (ldx), (corr), (xf), (c16), (nb), (k), (i0), (i1))
+#endif
 #define MOE_F32_ROWS(out, w, x, k, i0, i1) t_f32_rows((out), (w), (x), (k), (i0), (i1))
 #define MOE_QUANTIZE(c, qx, x, n) t_quantize((qx)->q, (qx)->s, (x), (n))
-#define MOE_ACT_PREP(qx, k, corr, xf, c16, b) ((void)0)
+#define MOE_ACT_PREP(qx, k, corr, xf, c16, b) t_prep(qx, k, corr, xf, c16, b)
 #define MOE_QROW(t, b, ld) ((QuantizedTensor) { .q = (t)->q + (size_t)(b) * (ld), .s = (t)->s + (size_t)(b) * (ld) / 32 })
+
+static void t_prep(QuantizedTensor *qx, int k, int32_t *corr, float *xf, int32_t *c16, int b) {
+    // layers.h's act_prep_row: the engine's per-row activation sums (VNNI corrections, K-quant group sums, c16) of
+    // row b, at their per-row offsets (k / GS, k / GS, k / 16)
+#ifdef GWENEDEG_Q8X
+    q8x_gemv_corr(corr + (size_t)b * (k / GS), qx->q, k, GS);
+#endif
+#ifdef GWENEDEG_KQX
+    if (c16) kqx_c16(c16 + (size_t)b * (k / 16), qx->q, k);
+#endif
+    if (xf) kq_act_prep(xf + (size_t)b * (k / GS), qx->q, qx->s, k);
+}
 
 // forward.c's phase macros (its own definitions, unchanged): phases over RqSync, per-thread ranges
 #define PH_BEGIN(n_, chunk_) PH_BEGIN_U(n_, chunk_, 1)
@@ -373,6 +421,60 @@ static int rows_equal(const float *a, const float *c, int nb, int ld, int dim) {
     for (int r = 0; r < nb; r++)
         if (memcmp(a + (size_t)r * ld, c + (size_t)r * ld, (size_t)dim * sizeof(float))) return 0;
     return 1;
+}
+
+static int check_rows_only(const Model *m, int nb, const char *tag) {
+    // the op at nb rows vs one row per pass (a grouped row == its GEMV), and 1 / 2 / 3 threads: no reference (the
+    // expert rows are a quantized type's blocks, whose reference is its dequantization: iq64_test / iq_gemm_test)
+    const MoeSpec *s = &m->s;
+    int dim = s->dim;
+    size_t ld = moe_ld(dim);
+    float *x = malloc((size_t)nb * ld * sizeof(float));
+    int8_t *xq = malloc((size_t)nb * ld);
+    float *xs = malloc((size_t)nb * ld / 32 * sizeof(float));
+    float *out = malloc((size_t)nb * ld * sizeof(float));
+    float *one = malloc((size_t)nb * ld * sizeof(float));
+    int32_t *corr = calloc((size_t)nb * ld / 32, sizeof(int32_t));
+    float *xf = calloc((size_t)nb * ld / 32, sizeof(float));
+    int32_t *c16 = calloc((size_t)nb * ld / 16 + 2, sizeof(int32_t));
+    for (size_t i = 0; i < (size_t)nb * ld; i++) x[i] = i % ld < (size_t)dim ? rf() : 0.0f;
+    for (int b = 0; b < nb; b++) t_quantize(xq + (size_t)b * ld, xs + (size_t)b * (ld / 32), x + (size_t)b * ld, dim);
+    MoeIn in = { .x32 = x, .ldx32 = (int)ld, .xq = &(QuantizedTensor) { .q = xq, .s = xs }, .ldxq = (int)ld,
+                 .corr = corr, .xf = xf, .c16 = c16 };
+    MoeWork wk, w1;
+    if (!moe_work_alloc(&wk, s, nb) || !moe_work_alloc(&w1, s, 1)) {
+        fprintf(stderr, "FAIL %s: moe_work_alloc\n", tag);
+        fails++;
+        goto done;
+    }
+    OK(run_op(s, &wk, &in, out, (int)ld, rq_nthreads()));
+    for (int b = 0; b < nb; b++) {
+        MoeIn i1 = in;
+        i1.x32 = x + (size_t)b * ld;
+        i1.xq = &(QuantizedTensor) { .q = xq + (size_t)b * ld, .s = xs + (size_t)b * (ld / 32) };
+        i1.corr = corr + (size_t)b * (ld / 32);
+        i1.xf = xf + (size_t)b * (ld / 32);
+        i1.c16 = c16 + (size_t)b * (ld / 16);
+        OK(run_op(s, &w1, &i1, one + (size_t)b * ld, (int)ld, rq_nthreads()));
+    }
+    if (!rows_equal(one, out, nb, (int)ld, dim)) {
+        fprintf(stderr, "  %s: a group's row != its GEMV\n", tag);
+        OK(0);
+    }
+    for (int nt = 1; nt <= 3; nt++) {
+        float *o2 = malloc((size_t)nb * ld * sizeof(float));
+        run_op(s, &wk, &in, o2, (int)ld, nt);
+        if (!rows_equal(o2, out, nb, (int)ld, dim)) {
+            fprintf(stderr, "  %s: %d threads differ\n", tag, nt);
+            OK(0);
+        }
+        free(o2);
+    }
+    moe_work_free(&wk);
+    moe_work_free(&w1);
+done:
+    free(x); free(xq); free(xs); free(out); free(one); free(corr); free(xf); free(c16);
+    return 0;
 }
 
 static int check_spec(const Model *m, int nb, const char *tag) {
@@ -623,6 +725,48 @@ int main(int argc, char **argv) {
     }
     if (fails) { fprintf(stderr, "moe_test: %d failures (the op)\n", fails); return 1; }
     printf("moe_test: the op ok\n");
+#ifdef MOE_REAL_KERNELS
+    // 3b. the gate the fast paths rest on, on real quantized blocks: a group's rows (the op at nb rows, through
+    // iq_rows / kq_dot) give the bits of the same rows one at a time (-b 1, the GEMV) - for IQ4_NL, IQ3_S, Q4_K
+    // and Q8_0 expert rows, dim = ffn = 256 (the K-quants' super-block)
+    {
+        static const int types[] = { GGML_IQ4_NL, GGML_Q2_0, GGML_IQ3_S }; // (Inkling's expert types; the K-quants and Q8_0 go through kq_dot / dot_q8, covered above)
+        for (size_t t0 = 0; t0 < sizeof(types) / sizeof(types[0]); t0++) {
+            // (the K-quant / IQ3_S super-blocks are 256 values: those types take dim = ffn = 256; IQ4_NL / Q2_0
+            // take Inkling's k = 1152)
+            int type = types[t0], dim = type == GGML_IQ3_S ? 256 : 1152, ffn = type == GGML_IQ3_S ? 256 : 1152, E = 6, K = 2,
+                nb = 5;
+            int unit = lq_unit(type);
+            Model m;
+            model_make(&m, dim, ffn, E, K, 1, 0, 0, 0, 1, 0, 1); // (the F32 rows: replaced by the blocks below)
+            uint8_t *blk[3] = { NULL, NULL, NULL };
+            int rows[3] = { 2 * ffn, ffn, dim }, cols[3] = { dim, dim, ffn };
+            for (int w = 0; w < 3; w++) {
+                if (w == 1) continue; // (fused)
+                size_t rb = (size_t)(cols[w] / unit) * lq_block_bytes(type), total = rb * (size_t)E * rows[w];
+                blk[w] = malloc(total);
+                size_t bb = (size_t)lq_block_bytes(type);
+                for (size_t i = 0; i < total; i++) blk[w][i] = (uint8_t)rnd();
+                for (size_t i = 0; i < total / bb; i++) { // (the type's own blocks: small finite scales)
+                    uint8_t *b = blk[w] + i * bb;
+                    uint16_t h = 0x2800; // ~0.031
+                    if (type == GGML_IQ4_NL) { memcpy(b, &h, 2); memcpy(b + 18, &h, 2); }
+                    else if (type == GGML_Q2_0) memcpy(b, &h, 2);
+                    else memcpy(b + bb - 2, &h, 2); // (IQ3_S: d at the super-block's end)
+                }
+            }
+            m.s.gu.w = (QuantizedTensor) { .b = blk[0], .type = type };
+            m.s.down.w = (QuantizedTensor) { .b = blk[2], .type = type };
+            char tag[64];
+            snprintf(tag, sizeof(tag), "kernels-%s-%d", iq_type(type) ? "iq" : "k", type);
+            check_rows_only(&m, nb, tag);
+            for (int w = 0; w < 3; w++) free(blk[w]);
+            model_free(&m);
+        }
+    }
+    if (fails) { fprintf(stderr, "moe_test: %d failures (the op on the engine's kernels)\n", fails); return 1; }
+    printf("moe_test: the op on the engine's kernels ok\n");
+#endif
     // 4. the dump for tests/moe_test.py: a fixed spec (fused gate_up, prepared int8 rows: the quantization's
     // arithmetic is then the reference's too, a shared expert, SiTU, sigmoid, a bias, no renorm, 4 rows) and the
     // op's outputs, all as hexadecimal float32, for an independent numpy forward of the same flow

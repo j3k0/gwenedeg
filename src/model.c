@@ -706,7 +706,10 @@ static void model_layers(RqModel *m, LoadErr *e) {
         int kv = m->kv_layer[l] >= 0 ? m->n_kvs++ : -1, ls = m->lin_layer[l] >= 0 ? m->n_ssm++ : -1;
         m->app[a] = (LayerApp) { l, a, pass, kv, ls };
         if (l == lb && pass + 1 < ln) l = la, pass++;
-        else l++;
+        else {
+            l++;
+            if (l > lb) pass = 0; // (the suffix after the loop is not a loop application)
+        }
     }
 }
 

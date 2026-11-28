@@ -31,7 +31,7 @@ HDR = $(wildcard src/*.h)
 Q8  = models/Qwen3-0.6B-q8.bin
 B   = build
 
-.PHONY: all debug generic clean test test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq-gemm-test iq64-test v4h-bench flat-bench api-test tools-test bench-batch bench-verify long-ctx bench-long bench-mtp spec-sweep teacher-force mem-probe bf16dp-test FORCE
+.PHONY: all debug generic clean test test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq-gemm-test iq64-test v4h-bench flat-bench api-test tools-test ink-chat-test ink-load-test bench-batch bench-verify long-ctx bench-long bench-mtp spec-sweep teacher-force mem-probe bf16dp-test FORCE
 
 all: gwenedeg
 
@@ -87,6 +87,13 @@ $(B)/ink_chat_test: tests/ink_chat_test.c src/serve.h src/json.h $(B)/native/jso
 
 ink-chat-test: $(B)/ink_chat_test
 	$(B)/ink_chat_test tests/golden/inkling/chat_golden.json
+
+# the inkling2_loop loader on report-np.md's tiny GGUFs (skipped if absent), with generated negative cases
+$(B)/ink_load_test: tests/ink_load_test.c src/internal.h src/inkling_model.h $(LIB:%=$(B)/native/%.o)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB:%=$(B)/native/%.o) $(LDLIBS) -o $@
+
+ink-load-test: $(B)/ink_load_test
+	tests/ink_load_test.sh
 
 # the batched decode benchmark (tests/bench_batch.c; scripts/bench_batch.sh)
 $(B)/bench_batch: tests/bench_batch.c src/gwenedeg.h $(LIB:%=$(B)/native/%.o)

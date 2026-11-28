@@ -109,6 +109,7 @@ typedef struct {
 typedef struct {
     int dim, ffn, n_experts, n_used;       // D, I, E, K
     uint8_t score, act, renorm, fused, sh; // MOE_SCORE_*, MOE_ACT_*, renormalize, gate / up fused, a shared expert
+    uint8_t sort_id;                       // combine the selected experts in ascending id (HF's and Inkling's order)
     float route_scale;                     // the weights' scale (expert_weights_scale; qwen3moe: 1)
     float situ_beta, situ_lin_beta;        // SiTU's betas (the gate's / the up value's softcap)
     const void *router;                    // (n_experts, dim) rows: F32, or BF16 (uint16) if router_bf16
@@ -190,6 +191,16 @@ MOE_EXACT static void moe_select(const MoeSpec *s, const float *logits, int *idx
     }
     for (int j = 0; j < K; j++)
         wt[j] = (s->renorm ? wt[j] / (wsum + 1e-20f) : wt[j]) * s->route_scale;
+    if (s->sort_id) // the selected experts in ascending id (a stable insertion sort: the sum's order, report-hf 1.7)
+        for (int i = 1; i < K; i++)
+            for (int j = i; j > 0 && idx[j - 1] > idx[j]; j--) {
+                int t = idx[j];
+                idx[j] = idx[j - 1];
+                idx[j - 1] = t;
+                float u = wt[j];
+                wt[j] = wt[j - 1];
+                wt[j - 1] = u;
+            }
 }
 
 MOE_EXACT static float moe_act1(const MoeSpec *s, float g, float u) { RQ_FP_EXACT
@@ -686,6 +697,7 @@ MOE_UNUSED static MoeSpec moe_spec_inkling(const InkModel *ink, int l, int dim) 
     s.act = MOE_ACT_SITU;
     s.renorm = 1;
     s.fused = 1;
+    s.sort_id = 1; // (ascending expert id: the order the reference and np_forward.py sum in)
     s.route_scale = ink->route_scale;
     s.situ_beta = ink->situ_beta;
     s.situ_lin_beta = ink->situ_lin_beta;

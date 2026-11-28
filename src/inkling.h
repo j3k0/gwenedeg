@@ -16,6 +16,7 @@
 #define GWENEDEG_INKLING_H
 
 #include "inkling_model.h"
+#include "moe.h" // the shared MoE FFN op (FFN_MOE): the inkling spec and its per-pass adapter are below
 #include <stdio.h>
 
 #define INK_EXACT KQ_EXACT
@@ -179,6 +180,9 @@ static void ink_wrows(float *out, const InkW *w, const float *x, int k, int i0, 
         out[i] = ink_dot(f + (size_t)i * k, x, k);
 }
 
+typedef struct InkMoeOp InkMoeOp;
+static void ink_moe_op_free(InkMoeOp *M);
+
 // ---------------------------------------------------------------------------------------------------- the scratch
 
 typedef struct InkScratch {
@@ -202,6 +206,7 @@ typedef struct InkScratch {
     float *ctloo, *ctlfg; // [dim] each: the control's forget / gain rows
     float *ra, *rb, *eact; // lmax: the router's logits, the top-k ids / weights, an expert's hidden values
     InkAct act;
+    void *mop;   // InkMoeOp: the shared MoE FFN op of this pass (src/moe.h), allocated at the first application
     // test hook (GWENEDEG_INK_DUMP=<prefix>): every application's output rows, in feed order (float32,
     // <prefix>.appNN, one file per application, rewritten by each pass): tests/ink_fwd_check.py compares them with
     // tests/ink_ref/np_forward.py's per-application dumps
@@ -221,6 +226,7 @@ static void ink_scratch_free(InkScratch *S) {
             if (S->dump_fp[i]) fclose(S->dump_fp[i]);
         free(S->dump_fp);
     }
+    ink_moe_op_free(S->mop);
     for (size_t i = 0; i < sizeof(b) / sizeof(b[0]); i++)
         free(b[i]);
     free(S);
@@ -424,63 +430,104 @@ INK_EXACT static void ink_control(InkRow *r, float *x, const float *msg, int cid
         x[i] = x[i] - tanhf(S->ctloo[i]) * x[i] + tanhf(S->ctlfg[i]) * msg[i];
 }
 
-static void ink_moe(InkRow *r, float *out, const float *h) {
-    // the reference MoE FFN (FFN_MOE): sigmoid router, the selection by p + exp_probs_b (ties: the lowest id), the
-    // weights from the unbiased p, / (sum + 1e-20) x route_scale, SiTU experts (4 tanh(g/4) sigmoid(g) * 25
-    // tanh(u/25)), summed in ascending expert id. The `moe` worktree's op replaces this with the three paths'
-    // grouped GEMMs (the same definitions, so the same bits per row).
-    InkScratch *S = r->S;
-    const InkModel *ink = r->ink;
-    const InkLayer *L = r->L;
-    int D = r->p->dim, E = ink->n_experts, I = ink->exp_ffn;
-    int k = ink->n_used < ink->n_experts ? ink->n_used : ink->n_experts;
-    float *pr = S->ra, *sel = S->rb, *w = S->rb + 64, *act = S->eact, *gu_out = S->tmp3;
-    if (k > 64) k = 64;
-    ink_wrows(pr, &L->router, h, D, 0, E);
-    for (int e = 0; e < E; e++)
-        pr[e] = ink_sigmoid(pr[e]);
-    for (int i = 0; i < k; i++) { // top-k by p + bias; ties go to the lowest id
-        int best = -1;
-        for (int e = 0; e < E; e++) {
-            int used = 0;
-            for (int j = 0; j < i; j++)
-                used |= (int)sel[j] == e;
-            if (used)
-                continue;
-            if (best < 0 || pr[e] + L->exp_probs_b[e] > pr[best] + L->exp_probs_b[best])
-                best = e;
-        }
-        sel[i] = (float)best;
+// ---------------------------------------------------------------------------------------- the MoE FFN op (src/moe.h)
+
+// The FFN of every Inkling application is one shared op (FFN_MOE, PLAN-INKLING 2.3: src/moe.h). ink_app runs the
+// chunk's rows up to their (normed) FFN inputs, calls ink_moe_run once for the whole application, then does the
+// post-FFN conv and the residual row by row - so a row's experts are computed inside a group of that application's
+// rows (one rows_mm per expert's 16-row block over its rows), and every row's bits are still its own: an expert's
+// output row is the GEMV's bit for bit (mo.h's contract, tests/moe_test.c's -b 1 gate).
+struct InkMoeOp {
+    MoeSpec spec;         // the layer's spec (moe_spec_inkling, rebuilt per application)
+    MoeWork wk;           // the op's buffers (moe_work_alloc; nb rows)
+    RqSync sync;          // the op's phases, run single-threaded from inside one worker phase
+    int init, nb, dim;    // sizeof the op's buffers
+    float *ffi;           // [nb][dim] the rows' FFN inputs (the normed mixes)
+    QuantizedTensor fq;   // [nb][dim] the same, quantized per GS (the expert matmuls' activations)
+    int32_t *fcorr; float *fxf; int32_t *fc16;
+    float *mo;            // [nb][dim] the rows' FFN outputs
+    float *res;           // [nb][dim] the residual each row's FFN output is added to
+};
+
+static void ink_moe_op_free(InkMoeOp *M) {
+    if (!M) return;
+    moe_work_free(&M->wk);
+    rq_sync_free(&M->sync);
+    free(M->ffi);
+    free(M->fq.q);
+    free(M->fq.s);
+    free(M->fcorr);
+    free(M->fxf);
+    free(M->fc16);
+    free(M->mo);
+    free(M->res);
+    free(M);
+}
+
+static InkMoeOp *ink_moe_op_alloc(InkMoeOp *M, RqCtx *c, int nb, int dim) {
+    // the op's buffers for nb rows (reallocated when a pass needs more). NULL: no memory
+    if (M && M->init && M->nb >= nb && M->dim == dim)
+        return M;
+    if (M)
+        ink_moe_op_free(M);
+    if (!(M = calloc(1, sizeof(*M))))
+        return NULL;
+    int n = nb < 1 ? 1 : nb;
+    M->nb = n;
+    M->dim = dim;
+    M->ffi = calloc((size_t)n * dim, sizeof(float));
+    M->mo = calloc((size_t)n * dim, sizeof(float));
+    M->res = calloc((size_t)n * dim, sizeof(float));
+    M->fq.q = calloc((size_t)n * dim, sizeof(int8_t));
+    M->fq.s = calloc((size_t)n * dim / GS + 2, sizeof(float));
+    M->fcorr = calloc((size_t)n * dim / GS + 2, sizeof(int32_t));
+    M->fxf = calloc((size_t)n * dim / GS + 2, sizeof(float));
+    M->fc16 = calloc((size_t)n * dim / 16 + 2, sizeof(int32_t));
+    if (!M->ffi || !M->mo || !M->res || !M->fq.q || !M->fq.s || !M->fcorr || !M->fxf || !M->fc16) {
+        ink_moe_op_free(M);
+        return NULL;
     }
-    float sum = 0;
-    for (int i = 0; i < k; i++)
-        sum += pr[(int)sel[i]];
-    float sc = ink->route_scale / (sum + 1e-20f);
-    for (int i = 0; i < k; i++)
-        w[i] = pr[(int)sel[i]] * sc;
-    for (int i = 1; i < k; i++) // ascending expert id (a stable insertion sort: our own top-k order)
-        for (int j = i; j > 0 && (int)sel[j - 1] > (int)sel[j]; j--) {
-            float t = sel[j]; sel[j] = sel[j - 1]; sel[j - 1] = t;
-            t = w[j]; w[j] = w[j - 1]; w[j - 1] = t;
-        }
-    for (int j = 0; j < D; j++)
-        out[j] = 0;
-    for (int i = 0; i < k; i++) {
-        int e = (int)sel[i];
-        QuantizedTensor t = L->gate_up;
-        t.b = ink_expert_rows(&L->gate_up, 2 * I, D, e);
-        ink_rows(gu_out, &t, h, r->m, &S->act, D, 0, 2 * I); // (not into S->tmp: h is the caller's S->tmp)
-        float gb = ink->situ_beta, ub = ink->situ_lin_beta;
-        for (int j = 0; j < I; j++) { // rows 0 .. I-1: the gate, I .. 2I-1: the up projection (A2)
-            float g = gu_out[j], u = gu_out[I + j];
-            act[j] = (gb * tanhf(g / gb) * ink_sigmoid(g)) * (ub * tanhf(u / ub));
-        }
-        t = L->down;
-        t.b = ink_expert_rows(&L->down, D, I, e);
-        ink_rows(S->tmp2, &t, act, r->m, &S->act, I, 0, D);
-        for (int j = 0; j < D; j++)
-            out[j] = out[j] + w[i] * S->tmp2[j];
+    M->init = 1;
+    (void)c;
+    return M;
+}
+
+static int ink_moe_run(InkMoeOp *M, RqCtx *c, const InkLayer *L, int l, int nb, int dim) {
+    // one application's FFN over nb rows: the spec, the activations' quantization, the op's phases. The op's phase
+    // machinery runs single-threaded here (nt = 1), because the whole Inkling pass is one worker phase today; INK.4
+    // splits the pass into the workers' phases and the op then runs with the job's threads (its phases are already the
+    // right shape for that: moe_phases(spec) phases, moe_run's *kp).
+    const InkModel *ink = c->m->ink;
+    if (nb < 1 || !M->init || M->nb < nb)
+        return RQ_ERR_NOMEM;
+    M->spec = moe_spec_inkling(ink, l, dim); // (before the phase count: it is the spec's)
+    if (!moe_spec_ok(&M->spec))
+        return RQ_ERR_STATE;
+    int nph = moe_phases(&M->spec);
+    if (M->wk.nb < nb) {
+        moe_work_free(&M->wk);
+        if (!moe_work_alloc(&M->wk, &M->spec, nb))
+            return RQ_ERR_NOMEM;
     }
+    if (!M->sync.nph || M->sync.nph < nph) { // (the phase counters: sized for the op's phases, one thread)
+        rq_sync_free(&M->sync);
+        memset(&M->sync, 0, sizeof(M->sync));
+        if (rq_sync_init(&M->sync, nph, 1) != 0)
+            return RQ_ERR_NOMEM;
+    }
+    for (int b = 0; b < nb; b++) { // the rows' activations: per GS (never act256: the experts' columns are not 256-multiples)
+        QuantizedTensor r = qrow(&M->fq, b, dim);
+        quantize(&r, M->ffi + (size_t)b * dim, dim);
+        act_prep_row(&M->fq, dim, M->fcorr, M->fxf, M->fc16, b);
+        M->fq.act256 = 0;
+    }
+    MoeIn in = { .x32 = M->ffi, .ldx32 = dim, .xq = &M->fq, .ldxq = dim, .corr = M->fcorr, .xf = M->fxf,
+                 .c16 = M->fc16 };
+    int kp = 0;
+    if (rq_begin(&M->sync, nph, 1, 1, 1000) != 0)
+        return RQ_ERR_NOMEM;
+    moe_run(&M->sync, c, &M->spec, &M->wk, &in, M->mo, dim, 0, &kp);
+    return RQ_OK;
 }
 
 static void ink_kv_block(const RqSeq *s, InkScratch *S, uint64_t loff, int g, int b, int npos) {
@@ -668,7 +715,11 @@ static int ink_app(InkRow *R, int nrows, RqSeq *s, int a) {
     int l = ap->phys, dim = p->dim;
     const InkLayer *L = &ink->layer[l];
     int glob = !ink->sliding[l], nq = glob ? 3 : 1;
-    int loopapp = l >= ink->loop_start && l < ink->loop_end, k = ink->conv_k;
+    int loopapp = l >= ink->loop_start && l < ink->loop_end, k = ink->conv_k, e2;
+    InkMoeOp *M = ink_moe_op_alloc(S->mop, R[0].c, nrows, dim);
+    if (!M)
+        return RQ_ERR_NOMEM;
+    S->mop = M;
     for (int i = 0; i < nrows; i++) {
         InkRow *r = &R[i];
         float *x = S->x + (size_t)i * dim, *blk = S->blk + (size_t)i * S->maxb * dim, *ins = S->ins;
@@ -741,11 +792,19 @@ static int ink_app(InkRow *R, int nrows, RqSeq *s, int a) {
         if (r->pass >= 1 && loopapp)
             ink_control(r, S->tmp2, S->mixb + (size_t)3 * dim, 3);
         ink_rms_w(S->tmp, S->tmp2, L->ffn_norm, dim);
-        ink_moe(r, S->mo, S->tmp);
+        // (the FFN itself runs below, once for all rows; here: its input and the residual it is added to)
+        memcpy(M->ffi + (size_t)i * dim, S->tmp, (size_t)dim * sizeof(float));
+        memcpy(M->res + (size_t)i * dim, res, (size_t)dim * sizeof(float));
+    }
+    // 6. the FFN of every row at once (the shared FFN_MOE op, src/moe.h)
+    if ((e2 = ink_moe_run(M, R[0].c, L, l, nrows, dim)) != RQ_OK)
+        return e2;
+    for (int i = 0; i < nrows; i++) { // the post-FFN conv and the residual, in row order
+        InkRow *r = &R[i];
         float *h_f = r->cht + (size_t)S->convoff[3] * (k - 1);
-        ink_conv(r, S->tmp2, S->mo, L->ffn_post_conv, NULL, dim, 1, h_f);
+        ink_conv(r, S->tmp2, M->mo + (size_t)i * dim, L->ffn_post_conv, NULL, dim, 1, h_f);
         for (int j = 0; j < dim; j++)
-            S->x[(size_t)i * dim + j] = res[j] + S->tmp2[j];
+            S->x[(size_t)i * dim + j] = M->res[(size_t)i * dim + j] + S->tmp2[j];
     }
     if (S->dump_fp) { // (the test hook: this application's output rows, in feed order)
         if (!S->dump_fp[a]) {

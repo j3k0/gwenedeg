@@ -1,0 +1,398 @@
+[
+{
+"key": "general.architecture",
+"type": 8,
+"elemtype": null,
+"raw": "CAAAAA0AAAAAAAAAaW5rbGluZzJfbG9vcA=="
+},
+{
+"key": "general.type",
+"type": 8,
+"elemtype": null,
+"raw": "CAAAAAUAAAAAAAAAbW9kZWw="
+},
+{
+"key": "general.sampling.top_k",
+"type": 5,
+"elemtype": null,
+"raw": null
+},
+{
+"key": "general.sampling.top_p",
+"type": 6,
+"elemtype": null,
+"raw": null
+},
+{
+"key": "general.sampling.min_p",
+"type": 6,
+"elemtype": null,
+"raw": null
+},
+{
+"key": "general.sampling.temp",
+"type": 6,
+"elemtype": null,
+"raw": null
+},
+{
+"key": "general.name",
+"type": 8,
+"elemtype": null,
+"raw": "CAAAABYAAAAAAAAASW5rbGluZyAyIE1pbmkgR1NRLVJDTw=="
+},
+{
+"key": "general.basename",
+"type": 8,
+"elemtype": null,
+"raw": "CAAAAA4AAAAAAAAASW5rbGluZy0yLU1pbmk="
+},
+{
+"key": "general.size_label",
+"type": 8,
+"elemtype": null,
+"raw": "CAAAAAgAAAAAAAAAMTI4eDEuOEI="
+},
+{
+"key": "inkling2_loop.block_count",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAABgAAAA="
+},
+{
+"key": "inkling2_loop.context_length",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAAAAAEAA="
+},
+{
+"key": "inkling2_loop.embedding_length",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAAAAJAAA="
+},
+{
+"key": "inkling2_loop.feed_forward_length",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAAIAEAAA="
+},
+{
+"key": "inkling2_loop.attention.head_count",
+"type": 9,
+"elemtype": 5,
+"raw": "CQAAAAUAAAAYAAAAAAAAABgAAAAYAAAAGAAAABgAAAAYAAAAGAAAABgAAAAYAAAAGAAAABgAAAAYAAAAGAAAABgAAAAYAAAAGAAAABgAAAAYAAAAGAAAABgAAAAYAAAAGAAAABgAAAAYAAAAGAAAAA=="
+},
+{
+"key": "inkling2_loop.attention.head_count_kv",
+"type": 9,
+"elemtype": 5,
+"raw": "CQAAAAUAAAAYAAAAAAAAAAgAAAAIAAAACAAAAAgAAAAIAAAACAAAAAgAAAAIAAAACAAAAAgAAAAIAAAACAAAAAgAAAAIAAAACAAAAAgAAAAIAAAACAAAAAgAAAAIAAAACAAAAAgAAAAIAAAACAAAAA=="
+},
+{
+"key": "inkling2_loop.attention.layer_norm_rms_epsilon",
+"type": 6,
+"elemtype": null,
+"raw": "BgAAAL03hjU="
+},
+{
+"key": "inkling2_loop.expert_count",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAAIAAAAA="
+},
+{
+"key": "inkling2_loop.expert_used_count",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAAAgAAAA="
+},
+{
+"key": "inkling2_loop.attention.key_length",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAAIAAAAA="
+},
+{
+"key": "inkling2_loop.attention.value_length",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAAIAAAAA="
+},
+{
+"key": "general.file_type",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAABoAAAA="
+},
+{
+"key": "inkling2_loop.vocab_size",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAAEARAwA="
+},
+{
+"key": "inkling2_loop.vocab_size_unpadded",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAAHoNAwA="
+},
+{
+"key": "inkling2_loop.expert_feed_forward_length",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAAIAEAAA="
+},
+{
+"key": "inkling2_loop.attention.key_length_swa",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAAIAAAAA="
+},
+{
+"key": "inkling2_loop.attention.value_length_swa",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAAIAAAAA="
+},
+{
+"key": "inkling2_loop.rope.dimension_count",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAAAAAAAA="
+},
+{
+"key": "inkling2_loop.attention.sliding_window",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAAAAEAAA="
+},
+{
+"key": "inkling2_loop.attention.sliding_window_pattern",
+"type": 9,
+"elemtype": 7,
+"raw": "CQAAAAcAAAAYAAAAAAAAAAEBAQEBAAEBAQEBAAEBAQEBAAEBAQEBAA=="
+},
+{
+"key": "inkling2_loop.shortconv.l_cache",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAAAQAAAA="
+},
+{
+"key": "inkling2_loop.expert_weights_scale",
+"type": 6,
+"elemtype": null,
+"raw": "BgAAAAAAAEE="
+},
+{
+"key": "inkling2_loop.activation.situ_beta",
+"type": 6,
+"elemtype": null,
+"raw": "BgAAAAAAgEA="
+},
+{
+"key": "inkling2_loop.activation.situ_linear_beta",
+"type": 6,
+"elemtype": null,
+"raw": "BgAAAAAAyEE="
+},
+{
+"key": "inkling2_loop.attn_res.block_size",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAAAYAAAA="
+},
+{
+"key": "inkling2_loop.final_logit_softcapping",
+"type": 6,
+"elemtype": null,
+"raw": "BgAAAAAA8EE="
+},
+{
+"key": "inkling2_loop.attention.relative_length",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAABAAAAA="
+},
+{
+"key": "inkling2_loop.attention.relative_extent",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAAAAEAAA="
+},
+{
+"key": "inkling2_loop.attention.qk_clip",
+"type": 6,
+"elemtype": null,
+"raw": "BgAAAPMEtUE="
+},
+{
+"key": "inkling2_loop.attention.relative_clip",
+"type": 6,
+"elemtype": null,
+"raw": "BgAAAAAAAEE="
+},
+{
+"key": "inkling2_loop.attention.log_scale_floor",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAAAAgAAA="
+},
+{
+"key": "inkling2_loop.attention.log_scale_alpha",
+"type": 6,
+"elemtype": null,
+"raw": "BgAAAM3MzD0="
+},
+{
+"key": "inkling2_loop.loop.start",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAAAYAAAA="
+},
+{
+"key": "inkling2_loop.loop.end",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAABIAAAA="
+},
+{
+"key": "inkling2_loop.loop.count",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAAAMAAAA="
+},
+{
+"key": "inkling2_loop.loop.gate_rank",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAAEAAAAA="
+},
+{
+"key": "inkling2_loop.loop.varying",
+"type": 7,
+"elemtype": null,
+"raw": "BwAAAAA="
+},
+{
+"key": "general.quantization_version",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAAAIAAAA="
+},
+{
+"key": "tokenizer.ggml.model",
+"type": 8,
+"elemtype": null,
+"raw": "CAAAAAQAAAAAAAAAZ3B0Mg=="
+},
+{
+"key": "tokenizer.ggml.pre",
+"type": 8,
+"elemtype": null,
+"raw": "CAAAAAgAAAAAAAAAaW5rbGluZzI="
+},
+{
+"key": "tokenizer.ggml.tokens",
+"type": 9,
+"elemtype": 8,
+"raw": null
+},
+{
+"key": "tokenizer.ggml.token_type",
+"type": 9,
+"elemtype": 5,
+"raw": null
+},
+{
+"key": "tokenizer.ggml.merges",
+"type": 9,
+"elemtype": 8,
+"raw": null
+},
+{
+"key": "tokenizer.ggml.eos_token_id",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAAEYNAwA="
+},
+{
+"key": "tokenizer.ggml.padding_token_id",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAAD8NAwA="
+},
+{
+"key": "tokenizer.ggml.eot_token_id",
+"type": 4,
+"elemtype": null,
+"raw": "BAAAAEYNAwA="
+},
+{
+"key": "tokenizer.ggml.add_bos_token",
+"type": 7,
+"elemtype": null,
+"raw": "BwAAAAA="
+},
+{
+"key": "tokenizer.ggml.add_eos_token",
+"type": 7,
+"elemtype": null,
+"raw": "BwAAAAA="
+},
+{
+"key": "tokenizer.chat_template",
+"type": 8,
+"elemtype": null,
+"raw": null
+},
+{
+"key": "tokenizer.ggml.clean_spaces",
+"type": 7,
+"elemtype": null,
+"raw": null
+},
+{
+"key": "general.license",
+"type": 8,
+"elemtype": null,
+"raw": "CAAAAAoAAAAAAAAAYXBhY2hlLTIuMA=="
+},
+{
+"key": "general.license.link",
+"type": 8,
+"elemtype": null,
+"raw": "CAAAACsAAAAAAAAAaHR0cHM6Ly93d3cuYXBhY2hlLm9yZy9saWNlbnNlcy9MSUNFTlNFLTIuMA=="
+},
+{
+"key": "general.tags",
+"type": 9,
+"elemtype": 8,
+"raw": "CQAAAAgAAAADAAAAAAAAAA4AAAAAAAAAY29udmVyc2F0aW9uYWwSAAAAAAAAAGltYWdlLXRleHQtdG8tdGV4dAMAAAAAAAAAbW9l"
+},
+{
+"key": "quantize.imatrix.file",
+"type": 8,
+"elemtype": null,
+"raw": null
+},
+{
+"key": "quantize.imatrix.dataset",
+"type": 8,
+"elemtype": null,
+"raw": null
+},
+{
+"key": "quantize.imatrix.entries_count",
+"type": 4,
+"elemtype": null,
+"raw": null
+},
+{
+"key": "quantize.imatrix.chunks_count",
+"type": 4,
+"elemtype": null,
+"raw": null
+}
+]

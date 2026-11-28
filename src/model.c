@@ -392,6 +392,11 @@ static void model_layers(RqModel *m, LoadErr *e) {
         m->kv_layer[l] = att ? m->n_attn++ : -1;
         m->lin_layer[l] = att ? -1 : nl++;
     }
+    // the schedule: identity for every Qwen model (application a = layer a)
+    m->n_apps = L;
+    m->app = malloc(L * sizeof(LayerApp));
+    if (!m->app) load_fail(e, "malloc failed!");
+    for (int l = 0; l < L; l++) m->app[l] = (LayerApp) { l, l, 0, m->kv_layer[l], m->lin_layer[l] };
 }
 
 static size_t norm_floats(const RqModel *m) {
@@ -1357,6 +1362,7 @@ void rq_model_free(RqModel *m) {
         free(w->eh_proj);
         free_big(w->packed, w->packed_size);
         free(w->norms);
+        free(m->app);
         free(m->kv_layer);
         free(m->lin_layer);
         free(m);
@@ -1385,6 +1391,7 @@ void rq_model_free(RqModel *m) {
     }
     free(m->gguf.kv);
     free(m->gguf.t);
+    free(m->app);
     free(m->kv_layer);
     free(m->lin_layer);
     free_tokenizer(&m->tok);
@@ -1430,6 +1437,9 @@ static void mtp_build(RqModel *v, const RqMtpOpts *o, MtpLoader *ld) {
     if (!(v->kv_layer = malloc(sizeof(int))) || !(v->lin_layer = malloc(sizeof(int)))) load_fail(e, "malloc failed!");
     v->kv_layer[0] = 0;
     v->lin_layer[0] = -1;
+    v->n_apps = 1;
+    if (!(v->app = malloc(sizeof(LayerApp)))) load_fail(e, "malloc failed!");
+    v->app[0] = (LayerApp) { 0, 0, 0, 0, -1 };
     QuantizedTensor **dst[] = { &w->wq, &w->wk, &w->wv, &w->wo, &w->w1, &w->w2, &w->w3, &w->eh_proj };
     const QuantizedTensor *src[] = { &x->wq, &x->wk, &x->wv, &x->wo, &x->w1, &x->w2, &x->w3, &x->eh_proj };
     for (size_t i = 0; i < sizeof(dst) / sizeof(dst[0]); i++) {
@@ -1551,6 +1561,7 @@ RqModel *rq_mtp_load(const RqModel *target, const RqMtpOpts *opts, char *err, si
     v->weights.q_tokens = target->weights.q_tokens;
     v->weights.wcls = target->weights.wcls;
     v->kv_layer = v->lin_layer = NULL;
+    v->app = NULL;
     memset(&v->hy, 0, sizeof(v->hy)); // (plain KV cache sequences: no state, no checkpoints)
     memset(&v->mem, 0, sizeof(v->mem));
     v->gated = 1;

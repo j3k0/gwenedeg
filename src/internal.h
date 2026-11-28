@@ -220,6 +220,15 @@ typedef struct {
     LoadErr *err; // where errors go (gguf_fail)
 } Gguf;
 
+// One application of a physical layer in the forward pass. Qwen: one per layer, phys = slot = index.
+typedef struct LayerApp {
+    int phys;  // the physical layer: its weights
+    int slot;  // the application's index: its dependency counters and order
+    int pass;  // loop pass (0: first)
+    int kv;    // attention state index (KV cache), or -1
+    int lin;   // linear-attention state index (DeltaNet), or -1
+} LayerApp;
+
 typedef struct {
     char **vocab;           // token bytes, NUL-terminated (the token for byte 0x00 reads as "")
     int *vocab_len;         // byte length of each token
@@ -269,6 +278,8 @@ struct RqModel {
     MtpBlock mtp;               // an MTP block (mtp.layer >= 0; with weights only), not used by the model's forward passes
                                 // (an MTP view's: rq_mtp_load)
     int n_attn;                 // attention layers: the KV cache's layers (Qwen3: n_layers)
+    int n_apps;                 // layer applications (the schedule's length; Qwen: n_layers, one each)
+    struct LayerApp *app;       // [n_apps]: per application its physical layer, state slot, pass (built by model_layers)
     int *kv_layer;              // [n_layers]: the layer's attention layer index (KV cache, attention weights), or -1
     int *lin_layer;             // [n_layers]: the layer's linear-attention layer index (state, weights), or -1
     int qh;                     // rows of wq per head: head_dim, Qwen3.5 2 x head_dim ([q | gate])

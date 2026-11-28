@@ -2966,8 +2966,9 @@ static void decode_worker(void *arg, int tid, int nt) {
     }
 
     // forward all the layers (layer 0's attention rmsnorm + quantize: done by decode_step, an MTP view's above)
-    for (int l = 0; l < p->n_layers; l++) {
-        int al = m->kv_layer[l], li = m->lin_layer[l];
+    for (int a = 0; a < m->n_apps; a++) { // the schedule: layer applications (identity for Qwen)
+        const LayerApp *ap = &m->app[a];
+        int l = ap->phys, al = ap->kv, li = ap->lin; // (weights by phys; state, counters, order by application a)
         if (m->trl) { // NariQ: the layer's input projections, whole (trl_pass), read by the phase below
             TrlJob tj[4];
             int nj = 0;
@@ -2992,7 +2993,7 @@ static void decode_worker(void *arg, int tid, int nt) {
             // the head's outputs for ssm_out (into aq; head slices are whole groups)
             // (F32 alpha / beta: items 0 .. nab - 1, ab_items, on the fp32 row xb; counter dc counts them)
             float *st = s->ssm + (size_t)li * m->ssm_layer;
-            int nblk = dn_nblk(hy), dc = dn_counter0(m, l), nab = ab_items(w->wa + li, w->wb + li, hy->nv);
+            int nblk = dn_nblk(hy), dc = dn_counter0(m, a), nab = ab_items(w->wa + li, w->wb + li, hy->nv);
             const int lin_whole = m->act256 && hy->dv % 256; // (--act256: the epilogue quantizes the row; Qwen3.5: dv 128)
             PH_BEGIN_DYN(nab + hy->nv + hy->nv * nblk, 1)
             for (int it = lo; it < hi; it++) {
@@ -3073,11 +3074,11 @@ static void decode_worker(void *arg, int tid, int nt) {
                     matvec_rows(c->v, &c->xq, c->xq_corr, c->xq_xf, c->xq_c16, w->wv + al, dim, g * hd, (g + 1) * hd);
                     kv_store(s->att, NULL, vl, pos, g, nkv, hd, NULL, c->v + g * hd);
                 }
-                rq_count(S, l * nkv + g, 1);
+                rq_count(S, a * nkv + g, 1);
                 continue;
             }
             int g = (it - nkv * ng) / nb, b = (it - nkv * ng) % nb;
-            rq_wait_count(S, l * nkv + g, ng);
+            rq_wait_count(S, a * nkv + g, ng);
             const float *qv[ATT_NV_MAX];
             float *ov[ATT_NV_MAX], *pv[ATT_NV_MAX];
             int npv[ATT_NV_MAX];
@@ -3092,7 +3093,7 @@ static void decode_worker(void *arg, int tid, int nt) {
             attention_part(s->att, kv_mul, qv, ov, nb == 1 ? NULL : pv, npv, b, b + 1, kl + seq_kvb(s, o, 0), vl + seq_kvb(s, o, 1), bs,
                            hd, m->att_scale, c->att + ((size_t)g * c->att_nb + b) * kv_mul * ATT_P, conv);
             if (nb > 1) { // the last block of this kv head to finish combines them
-                if (rq_count(S, (p->n_layers + l) * nkv + g, 1) < nb)
+                if (rq_count(S, (m->n_apps + a) * nkv + g, 1) < nb)
                     continue;
                 for (int r = 0; r < kv_mul; r++)
                     att_combine(ov[r], nb, pv[r], pst, hd);
@@ -3161,9 +3162,9 @@ static void decode_worker(void *arg, int tid, int nt) {
         PH_BEGIN(dim / 16, 1)
             matvec_rows(c->xb, &c->hq, c->hq_corr, c->hq_xf, c->hq_c16, w->w2 + l, hidden, lo * 16, hi * 16);
         PH_EPILOGUE
-            if (l + 1 < p->n_layers || job->logits || job->hidden)
-                decode_norm(c, p, w, l + 1, 1);
-            if (l + 1 == p->n_layers && job->hidden) // (the normed row in x)
+            if (a + 1 < m->n_apps || job->logits || job->hidden)
+                decode_norm(c, p, w, a + 1 < m->n_apps ? m->app[a + 1].phys : p->n_layers, 1);
+            if (a + 1 == m->n_apps && job->hidden) // (the normed row in x)
                 memcpy(job->hidden, c->x, dim * sizeof(float));
         PH_END
     }
@@ -3369,11 +3370,12 @@ static void prefill_worker(void *arg, int tid, int nt) {
     }
     PPROF(PF_NORM);
 
-    for (int l = 0; l < p->n_layers; l++) {
-        int al = m->kv_layer[l], li = m->lin_layer[l];
+    for (int a = 0; a < m->n_apps; a++) { // the schedule: layer applications (identity for Qwen)
+        const LayerApp *ap = &m->app[a];
+        int l = ap->phys, al = ap->kv, li = ap->lin; // (weights by phys; state, counters, order by application a)
         uint64_t loff = al * (uint64_t)kv_dim; // (times the sequence's kv_len)
 
-        if (l > 0) { // residual of the previous layer's ffn, attention rmsnorm + quantize, per row
+        if (a > 0) { // residual of the previous layer's ffn, attention rmsnorm + quantize, per row
             PH_BEGIN(n, rch)
             for (int b = lo; b < hi; b++) {
                 float *x = c->x_b + (size_t)b * dim, *xb = c->xb_b + (size_t)b * xs;
@@ -3552,7 +3554,7 @@ static void prefill_worker(void *arg, int tid, int nt) {
                 int j = i % nbk;
                 attention_part(sq->att, nv, qv, ov, pv, npv, j, j + 1, kl + seq_kvb(sq, o, 0), vl + seq_kvb(sq, o, 1), bs, hd, m->att_scale,
                                att, conv);
-                if (rq_count(S, l * ncl + job->nrb + sp * nkv + g, 1) < nbk)
+                if (rq_count(S, a * ncl + job->nrb + sp * nkv + g, 1) < nbk)
                     continue;
                 for (int r = 0; r < nv; r++)
                     att_combine(ov[r], nbk, pv[r], ATT_PSTRIDE(hd), hd);
@@ -3561,7 +3563,7 @@ static void prefill_worker(void *arg, int tid, int nt) {
                              conv);
             }
             att_o_unrot(sq->att, ov, nv, hd);
-            if (rq_count(S, l * ncl + rb, 1) < nkv)
+            if (rq_count(S, a * ncl + rb, 1) < nkv)
                 continue;
             for (int b = b0; b < b1; b++) {
                 QuantizedTensor xq = qrow(&c->xq_b, b, xs);
@@ -3939,10 +3941,11 @@ static void batch_decode_worker(void *arg, int tid, int nt) {
     }
     PPROF(PF_NORM);
 
-    for (int l = 0; l < p->n_layers; l++) {
-        int al = m->kv_layer[l], li = m->lin_layer[l];
+    for (int a = 0; a < m->n_apps; a++) { // the schedule: layer applications (identity for Qwen)
+        const LayerApp *ap = &m->app[a];
+        int l = ap->phys, al = ap->kv, li = ap->lin; // (weights by phys; state, counters, order by application a)
         uint64_t loff = al * (uint64_t)kv_dim; // (times the sequence's kv_len)
-        int cb = l * ncl;                     // this layer's dependency counters
+        int cb = a * ncl;                     // this layer's dependency counters
         if (m->trl) { // NariQ: the layer's input projections over all rows, whole (trl_pass), read by the phase below
             TrlJob tj[4];
             int nj = 0;
@@ -4167,7 +4170,7 @@ static void batch_decode_worker(void *arg, int tid, int nt) {
 
         // w2; its residual + the next layer's attention rmsnorm (the last layer: the final rmsnorm of the
         // rows with logits, into xq_b rows 0..nsel-1, and the hidden rows: bd_last_row) + quantize
-        int last = l + 1 == p->n_layers, nr = last ? job->nsel + (job->nhid ? n : 0) : n;
+        int last = a + 1 == m->n_apps, nr = last ? job->nsel + (job->nhid ? n : 0) : n;
         if (m->trl) {
             TrlJob tj = { w->w2[l].trl, c->hb_b, hidden, c->xb_b, xs, NULL };
             trl_pass(c, tid, &k_, &tj, 1, n);
@@ -4180,7 +4183,7 @@ static void batch_decode_worker(void *arg, int tid, int nt) {
                     if (last)
                         bd_last_row(c, p, w, j, job->nsel);
                     else
-                        bd_norm_row(c, p, w, j, l + 1, 1, j);
+                        bd_norm_row(c, p, w, j, a + 1 < m->n_apps ? m->app[a + 1].phys : p->n_layers, 1, j);
             PH_END
             PPROF(PF_FFN2);
         } else {
@@ -4194,7 +4197,7 @@ static void batch_decode_worker(void *arg, int tid, int nt) {
                     if (last)
                         bd_last_row(c, p, w, j, job->nsel);
                     else
-                        bd_norm_row(c, p, w, j, l + 1, 1, j);
+                        bd_norm_row(c, p, w, j, a + 1 < m->n_apps ? m->app[a + 1].phys : p->n_layers, 1, j);
                 PH_END_NOEPI
                 PPROF(PF_NORM);
             }

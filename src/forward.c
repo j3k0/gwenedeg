@@ -2941,17 +2941,8 @@ static void decode_worker(void *arg, int tid, int nt) {
     RqSync *S = &c->sync;
     int pos = job->pos, k_ = 0;
     int dim = p->dim, hd = p->head_dim, hidden = p->hidden_dim, nh = p->n_heads, nkv = p->n_kv_heads;
-    int kv_dim = nkv * hd;
-    int kv_mul = nh / nkv; // integer multiplier of the kv sharing in multiquery
     int all_heads_dim = nh * hd, ff = m->ff_rows;
-    const int att_whole = m->act256 && (kv_mul * hd) % 256; // (--act256: the attention phase's epilogue quantizes the row)
-    int ng = kv_mul + 2; // qkv items per kv head: its kv_mul query heads, its key head, its value head
-    int nb = (pos + 1 + ATT_P - 1) / ATT_P; // attention blocks (kernels_avx512.h): items per kv head
-    size_t bs = (size_t)nkv * ATT_P * hd, pst = ATT_PSTRIDE(hd); // (cache: elements from a head's block to its next)
-    float *conv = c->att_conv + (size_t)tid * 2 * ATT_P * hd;
-
     const Hybrid *hy = &m->hy;
-    int qh = m->qh, rd = m->rope_dim;
 
     if (pos % ATT_T == 0) { // first position of a KV cache tile: pre-fault the tile (all attention layers)
         PH_BEGIN_DYN(2 * m->n_kvs, 1)
@@ -2988,136 +2979,14 @@ static void decode_worker(void *arg, int tid, int nt) {
             }
             trl_pass(c, tid, &k_, tj, nj, 1);
         }
-        if (li >= 0) {
-            // Qwen3.5's linear attention, in one phase (dependency counters dc .. dc + 2 nv): item 0 the alpha / beta
-            // rows (counter dc); then per value head its v / z rows (and if h < nk key head h's q / k rows) and dn_prep
-            // (after item 0; counter dc + 1 + h); then per (head, block of DN_BW v columns) dn_rec (after the prep of
-            // the head and of its key head's item h % nk); the last block of a head to finish runs dn_out and quantizes
-            // the head's outputs for ssm_out (into aq; head slices are whole groups)
-            // (F32 alpha / beta: items 0 .. nab - 1, ab_items, on the fp32 row xb; counter dc counts them)
-            float *st = s->ssm + (size_t)ss * m->ssm_layer;
-            int nblk = dn_nblk(hy), dc = dn_counter0(m, a), nab = ab_items(w->wa + li, w->wb + li, hy->nv);
-            const int lin_whole = m->act256 && hy->dv % 256; // (--act256: the epilogue quantizes the row; Qwen3.5: dv 128)
-            PH_BEGIN_DYN(nab + hy->nv + hy->nv * nblk, 1)
-            for (int it = lo; it < hi; it++) {
-                if (it < nab) {
-                    float *ab = c->lin + hy->conv_dim + hy->vdim;
-                    if (nab == 1) {
-                        matvec_rows(ab, &c->xq, c->xq_corr, c->xq_xf, c->xq_c16, w->wa + li, dim, 0, hy->nv);
-                        matvec_rows(ab + hy->nv, &c->xq, c->xq_corr, c->xq_xf, c->xq_c16, w->wb + li, dim, 0, hy->nv);
-                    } else {
-                        int r0, r1, beta;
-                        QuantizedTensor *t = (QuantizedTensor *)ab_item(w->wa + li, w->wb + li, hy->nv, it, &r0, &r1, &beta);
-                        if (t->f)
-                            f32_rows(ab + beta * hy->nv, t->f, c->xb, dim, r0, r1);
-                        else
-                            matvec_rows(ab + beta * hy->nv, &c->xq, c->xq_corr, c->xq_xf, c->xq_c16, t, dim, r0, r1);
-                    }
-                    rq_count(S, dc, 1);
-                    continue;
-                }
-                int iv = it - (nab - 1); // (the items below numbered as with one alpha / beta item)
-                if (iv <= hy->nv) {
-                    int h = iv - 1, i0 = h * hy->dv;
-                    int r0[3] = { h * hy->dk, hy->nk * hy->dk + h * hy->dk, 2 * hy->nk * hy->dk + h * hy->dv }, rn[3] = { hy->dk, hy->dk, hy->dv };
-                    for (int t = h < hy->nk ? 0 : 2; t < 3; t++)
-                        matvec_rows(c->lin, &c->xq, c->xq_corr, c->xq_xf, c->xq_c16, w->wqkv + li, dim, r0[t], r0[t] + rn[t]);
-                    matvec_rows(c->lin + hy->conv_dim, &c->xq, c->xq_corr, c->xq_xf, c->xq_c16, w->wz + li, dim, i0, i0 + hy->dv);
-                    rq_wait_count(S, dc, nab);
-                    dn_prep(m, li, h, st, pos == 0, dn_ck(s, ss, pos), c->lin);
-                    rq_count(S, dc + 1 + h, 1);
-                    continue;
-                }
-                int h = (iv - 1 - hy->nv) / nblk, jb = (iv - 1 - hy->nv) % nblk, i0 = h * hy->dv;
-                rq_wait_count(S, dc + 1 + h, 1);
-                if (h >= hy->nk) // (its key head's q / k)
-                    rq_wait_count(S, dc + 1 + h % hy->nk, 1);
-                dn_rec(m, h, jb, st, pos == 0, &s->ckw, (size_t)ss * m->ssm_layer, c->lin, c->xb + i0);
-                if (rq_count(S, dc + 1 + hy->nv + h, 1) < nblk)
-                    continue;
-                dn_out(m, li, h, c->lin, c->xb + i0);
-                if (!lin_whole) {
-                    QuantizedTensor ag = qsub(&c->aq, i0);
-                    quantize_act(m, &ag, c->xb + i0, hy->dv);
-                    matvec_prep(c->aq_corr, c->aq_xf, c->aq_c16, &c->aq, i0, hy->dv);
-                }
-            }
-            PH_EPILOGUE
-            if (lin_whole) { // (--act256, heads of fewer than 256 values: the whole row once every head is done)
-                quantize_act(m, &c->aq, c->xb, hy->vdim);
-                matvec_prep(c->aq_corr, c->aq_xf, c->aq_c16, &c->aq, 0, hy->vdim);
-            }
-            PH_END
+        layer_app_qwen_only(ap);
+        if (ap->mix == MIX_DN) {
+            dn_dec(c, s, w, li, ss, pos, a, tid, &k_);
+        } else if (ap->mix == MIX_ATT) {
+            AttnSpec ts = attn_spec_qwen(m, ks);
+            attn_dec(c, s, w, &ts, al, pos, a, tid, &k_);
         } else {
-        uint64_t loff = ks * (uint64_t)s->kv_len * kv_dim; // kv cache layer offset for convenience
-        char *kl = (char *)s->key_cache + seq_kvb(s, loff, 0), *vl = (char *)s->value_cache + seq_kvb(s, loff, 1);
-
-        // qkv matmuls for this position, then the attention, in one phase. Items 0 .. nkv * ng - 1:
-        // per kv head g its query heads (QK-norm + RoPE), its key head (QK-norm + RoPE, cache store)
-        // and value head (cache store), counted in dependency counter g; then per kv head nb items,
-        // one per block of ATT_P positions (its kv_mul query heads together, after the ng items of
-        // its group): with one block the attention itself, else the block's partial results, which
-        // the last of the nb items to finish combines (att_combine: the same definition as the
-        // prefill's attention_kv); then the quantization of the outputs for wo (into aq: xq may
-        // still be read)
-        PH_BEGIN_DYN(nkv * ng + nkv * nb, 1)
-        for (int it = lo; it < hi; it++) {
-            if (it < nkv * ng) {
-                int g = it / ng, r = it % ng;
-                if (r < kv_mul) { // (Qwen3.5: the head's rows are [q | gate])
-                    int h = g * kv_mul + r;
-                    matvec_rows(c->q, &c->xq, c->xq_corr, c->xq_xf, c->xq_c16, w->wq + al, dim, h * qh, (h + 1) * qh);
-                    qk_norm_rope(c->q + h * qh, 1, qh, w->q_norm_weights + al * hd, hd, c->rope, rd);
-                    att_q_rot(s->att, c->q + h * qh, 1, qh, hd);
-                } else if (r == kv_mul) {
-                    matvec_rows(c->k, &c->xq, c->xq_corr, c->xq_xf, c->xq_c16, w->wk + al, dim, g * hd, (g + 1) * hd);
-                    qk_norm_rope(c->k + g * hd, 1, hd, w->k_norm_weights + al * hd, hd, c->rope, rd);
-                    kv_store(s->att, kl, NULL, pos, g, nkv, hd, c->k + g * hd, NULL);
-                } else {
-                    matvec_rows(c->v, &c->xq, c->xq_corr, c->xq_xf, c->xq_c16, w->wv + al, dim, g * hd, (g + 1) * hd);
-                    kv_store(s->att, NULL, vl, pos, g, nkv, hd, NULL, c->v + g * hd);
-                }
-                rq_count(S, a * nkv + g, 1);
-                continue;
-            }
-            int g = (it - nkv * ng) / nb, b = (it - nkv * ng) % nb;
-            rq_wait_count(S, a * nkv + g, ng);
-            const float *qv[ATT_NV_MAX];
-            float *ov[ATT_NV_MAX], *pv[ATT_NV_MAX];
-            int npv[ATT_NV_MAX];
-            float *part = c->att_part + (size_t)g * kv_mul * c->att_nb * pst; // vector r, block b: + (r * att_nb + b) * pst
-            for (int r = 0; r < kv_mul; r++) {
-                qv[r] = c->q + (g * kv_mul + r) * qh;
-                ov[r] = c->xb + (g * kv_mul + r) * hd;
-                pv[r] = part + (size_t)r * c->att_nb * pst;
-                npv[r] = pos + 1;
-            }
-            size_t o = kv_tile(0, g, nkv, hd);
-            attention_part(s->att, kv_mul, qv, ov, nb == 1 ? NULL : pv, npv, b, b + 1, kl + seq_kvb(s, o, 0), vl + seq_kvb(s, o, 1), bs,
-                           hd, m->att_scale, c->att + ((size_t)g * c->att_nb + b) * kv_mul * ATT_P, conv);
-            if (nb > 1) { // the last block of this kv head to finish combines them
-                if (rq_count(S, (m->n_apps + a) * nkv + g, 1) < nb)
-                    continue;
-                for (int r = 0; r < kv_mul; r++)
-                    att_combine(ov[r], nb, pv[r], pst, hd);
-            }
-            att_o_unrot(s->att, ov, kv_mul, hd);
-            if (m->gated)
-                for (int r = 0; r < kv_mul; r++)
-                    attn_gate(ov[r], qv[r] + hd, hd);
-            int i0 = g * kv_mul * hd;
-            if (!att_whole) {
-                QuantizedTensor ag = qsub(&c->aq, i0);
-                quantize_act(m, &ag, c->xb + i0, kv_mul * hd);
-                matvec_prep(c->aq_corr, c->aq_xf, c->aq_c16, &c->aq, i0, kv_mul * hd);
-            }
-        }
-        PH_EPILOGUE
-        if (att_whole) { // (--act256 with kv groups not whole super-blocks: the row once every group is done)
-            quantize_act(m, &c->aq, c->xb, all_heads_dim);
-            matvec_prep(c->aq_corr, c->aq_xf, c->aq_c16, &c->aq, 0, all_heads_dim);
-        }
-        PH_END
+            __builtin_unreachable(); // MIX_INK: Inkling's attention, INK.3
         }
 
         // final matmul to get the output of the attention (16-row blocks; Qwen3.5's linear layers: ssm_out);

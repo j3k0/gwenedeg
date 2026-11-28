@@ -81,10 +81,13 @@ typedef struct InkModel {
     size_t read_mapped, read_experts, read_head;
 } InkModel;
 
-// bytes of one row of k values of this (file) type
+// bytes of one row of k values of this (file) type. Q8_0's blocks are 32 values x 34 bytes (Q8_0_BLOCK), the
+// K-quants and the i-quants' super-blocks QK_K / IQ4_NL and Q2_0's 64 values (lq_unit); F16 would be 2 bytes per
+// value (the loader takes no F16 tensors; Q2_K and Q3_K .. Q6_K: kq_block_bytes)
 static inline size_t ink_row_bytes(int type, int k) {
     return type == GGML_F32 ? (size_t)k * sizeof(float)
          : type == GGML_BF16 ? (size_t)k * sizeof(uint16_t)
+         : type == GGML_Q8_0 ? (size_t)(k / 32) * Q8_0_BLOCK
          : (size_t)(k / lq_unit(type)) * lq_block_bytes(type);
 }
 

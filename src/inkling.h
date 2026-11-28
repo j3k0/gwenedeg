@@ -757,11 +757,13 @@ static int ink_app(InkRow *R, int nrows, RqSeq *s, int a) {
 // ---------------------------------------------------------------------------------------------------- the pass
 
 static void ink_classifier(InkRow *r, const float *xrow, float *logits) {
-    // the logits of one row: W_out on the final normed row, 30 tanh(z / 30), the first vocab_size_unpadded values
+    // the logits of one row: W_out on the final normed row, 30 tanh(z / 30), the first vocab_size_unpadded values;
+    // the padded rows past it are -infinite ( Inkling-2's file has vocab_size rows, the model's logits cover
+    // vocab_size_unpadded, the rest are dropped)
     InkScratch *S = r->S;
     const InkModel *ink = r->ink;
-    int dim = r->p->dim, U = ink->vocab_unpadded;
-    for (int i0 = 0; i0 < U; i0 += 16) { // (the rows past the unpadded vocabulary are never read)
+    int dim = r->p->dim, U = ink->vocab_unpadded, V = r->p->vocab_size;
+    for (int i0 = 0; i0 < U; i0 += 16) {
         int i1 = i0 + 16 < U ? i0 + 16 : U;
         ink_rows(S->g1, &ink->head, xrow, r->m, &S->act, dim, i0, i1); // (out[i] at the absolute row i)
         for (int i = i0; i < i1; i++) {
@@ -769,6 +771,8 @@ static void ink_classifier(InkRow *r, const float *xrow, float *logits) {
             logits[i] = ink->softcap * tanhf(z / ink->softcap);
         }
     }
+    for (int i = U; i < V; i++)
+        logits[i] = -INFINITY;
 }
 
 static int ink_pass(RqCtx *c, RqSeq *s, const int *tokens, int n, float *logits, float *hidden, int last) {
@@ -825,8 +829,9 @@ static int ink_pass(RqCtx *c, RqSeq *s, const int *tokens, int n, float *logits,
         r->s = s;
         r->pos = pos0 + i;
         r->app = 0;
-        embed_row(S->tmp, &ink->embd, tokens[i], dim);
-        ink_rms_w(S->x + (size_t)i * dim, S->tmp, ink->tok_norm, dim);
+        ink_dq_row(ink->embd.type, ink->embd.b + (size_t)tokens[i] * ink_row_bytes(ink->embd.type, dim), dim, S->tmp2);
+        ink_rms_w(S->x + (size_t)i * dim, S->tmp2, ink->tok_norm, dim); // (the token's row: not embed_row, whose int8 /
+          // K-quant paths do not take BF16 / the i-quant block formats Inkling's embedding has)
         S->nblk[i] = 0;
         S->nbank[i] = 0;
     }

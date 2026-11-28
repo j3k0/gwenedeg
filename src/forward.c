@@ -3008,21 +3008,12 @@ static void ink_worker(void *arg, int tid, int nt) {
     RqCtx *c = job->c;
     RqSync *S = &c->sync;
     int k_ = 0;
+    // (no epilogue: PH_END closes the function's brace; the pass's error goes to c->ink_err)
     PH_BEGIN(1, 1)
         int e = ink_pass(c, job->s, job->tokens, job->n, job->logits, job->hidden, job->last);
         if (e != RQ_OK)
             c->ink_err = e;
-    PH_EPILOGUE
-        if (!c->ink_err && job->logits) { // the logits past the unpadded vocabulary: -inf (never sampled)
-            const InkModel *ink = c->m->ink;
-            for (int i = 0; i < (job->last ? 1 : job->n); i++) {
-                float *lg = job->logits + (size_t)i * c->m->config.vocab_size;
-                for (int t = ink->vocab_unpadded; t < c->m->config.vocab_size; t++)
-                    lg[t] = -INFINITY;
-            }
-        }
     PH_END
-}
 
 static int ink_step(RqCtx *c, RqSeq *s, const int *tokens, int n, float *logits, float *hidden, int last) {
     // one Inkling job (n rows of s at its length); logits / hidden as ink_pass's, `last`: only the last row's logits

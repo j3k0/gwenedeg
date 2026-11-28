@@ -199,12 +199,10 @@ typedef struct InkScratch {
     int *nbank;
     float *prev; // [nrows][dim] the previous pass's output
     int *pblk;   // [nrows] blocks at the end of the previous pass
-    float *q, *kk, *vv, *rel, *sink, *gate, *ao, *h, *mo, *ins, *mixb, *tmp, *tmp2, *nst, *g1, *tab, *dyn, *sc, *kf, *vf, *win;
+    float *q, *kk, *vv, *rel, *sink, *gate, *ao, *h, *ins, *mixb, *tmp, *tmp2, *nst, *g1, *tab, *dyn, *sc, *kf, *vf, *win;
     float *nbuf; // [maxb + 2][dim]: the mixes' normed states
     float *attp; // [dim]: the attention's W_o output and the post-attention conv's result (the residual)
-    float *tmp3; // [2 exp_ffn]: the experts' gate | up rows
     float *ctloo, *ctlfg; // [dim] each: the control's forget / gain rows
-    float *ra, *rb, *eact; // lmax: the router's logits, the top-k ids / weights, an expert's hidden values
     InkAct act;
     void *mop;   // InkMoeOp: the shared MoE FFN op of this pass (src/moe.h), allocated at the first application
     // test hook (GWENEDEG_INK_DUMP=<prefix>): every application's output rows, in feed order (float32,
@@ -218,8 +216,8 @@ typedef struct InkScratch {
 static void ink_scratch_free(InkScratch *S) {
     if (!S) return;
     void *b[] = { S->x, S->blk, S->nblk, S->x0, S->b0, S->bank, S->nbank, S->prev, S->pblk, S->q, S->kk, S->vv, S->rel,
-                  S->sink, S->gate, S->ao, S->h, S->mo, S->ins, S->mixb, S->tmp, S->tmp2, S->nst, S->g1, S->tab, S->dyn,
-                  S->sc, S->kf, S->vf, S->win, S->nbuf, S->attp, S->tmp3, S->ctloo, S->ctlfg, S->ra, S->rb, S->eact,
+                  S->sink, S->gate, S->ao, S->h, S->ins, S->mixb, S->tmp, S->tmp2, S->nst, S->g1, S->tab, S->dyn,
+                  S->sc, S->kf, S->vf, S->win, S->nbuf, S->attp, S->ctloo, S->ctlfg,
                   S->dump_prefix, S->act.q.q, S->act.q.s, S->act.corr, S->act.xf, S->act.c16, S->act.f };
     if (S->dump_fp) {
         for (int i = 0; i < S->dump_n; i++)
@@ -292,16 +290,11 @@ static InkScratch *ink_scratch(RqCtx *c, int nrows, int cap) {
     S->ao = calloc((size_t)nh * hd, sizeof(float)); // (the attention's output is nh * hd wide, not dim)
     S->h = calloc((size_t)d, sizeof(float)); // (the glue's x + attention output: dim wide even when nh * hd < dim)
     S->attp = calloc((size_t)d, sizeof(float));
-    S->mo = calloc(d, sizeof(float));
     S->ins = calloc(3 * d, sizeof(float));
     S->mixb = calloc(4 * d, sizeof(float)); // (the messages' 4 rows)
     S->nbuf = calloc((size_t)(maxb + 2) * d, sizeof(float));
-    S->tmp3 = calloc((size_t)2 * ink->exp_ffn + 16, sizeof(float));
     S->ctloo = calloc(d, sizeof(float));
     S->ctlfg = calloc(d, sizeof(float));
-    S->ra = calloc((size_t)lmax, sizeof(float));
-    S->rb = calloc((size_t)lmax, sizeof(float));
-    S->eact = calloc((size_t)lmax, sizeof(float));
     S->tmp = calloc(3 * d, sizeof(float));
     S->tmp2 = calloc(3 * d, sizeof(float));
     S->nst = calloc((size_t)(maxb + 2) * d, sizeof(float));
@@ -319,9 +312,9 @@ static InkScratch *ink_scratch(RqCtx *c, int nrows, int cap) {
     S->act.c16 = calloc((size_t)lmax / 16 + 2, sizeof(int32_t));
     S->act.f = calloc((size_t)lmax, sizeof(float));
     if (!S->x || !S->blk || !S->nblk || !S->x0 || !S->b0 || !S->bank || !S->nbank || !S->prev || !S->pblk || !S->q ||
-        !S->kk || !S->vv || !S->rel || !S->sink || !S->gate || !S->ao || !S->h || !S->mo || !S->ins || !S->mixb ||
+        !S->kk || !S->vv || !S->rel || !S->sink || !S->gate || !S->ao || !S->h || !S->ins || !S->mixb ||
         !S->tmp || !S->tmp2 || !S->nst || !S->g1 || !S->tab || !S->dyn || !S->sc || !S->kf || !S->vf || !S->win ||
-        !S->nbuf || !S->tmp3 || !S->attp || !S->ctloo || !S->ctlfg || !S->ra || !S->rb || !S->eact || !S->act.q.q ||
+        !S->nbuf || !S->attp || !S->ctloo || !S->ctlfg || !S->act.q.q ||
         !S->act.q.s || !S->act.corr || !S->act.xf || !S->act.c16 || !S->act.f) {
         ink_scratch_free(S);
         c->ink = NULL;

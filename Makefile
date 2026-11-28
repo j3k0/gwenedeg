@@ -31,7 +31,7 @@ HDR = $(wildcard src/*.h)
 Q8  = models/Qwen3-0.6B-q8.bin
 B   = build
 
-.PHONY: all debug generic clean test test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq-gemm-test iq64-test moe-test ink-moe-test v4h-bench flat-bench api-test tools-test ink-chat-test ink-load-test bench-batch bench-verify long-ctx bench-long bench-mtp spec-sweep teacher-force mem-probe bf16dp-test FORCE
+.PHONY: all debug generic clean test test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq-gemm-test iq64-test moe-test moe-bench ink-moe-test v4h-bench flat-bench api-test tools-test ink-chat-test ink-load-test bench-batch bench-verify long-ctx bench-long bench-mtp spec-sweep teacher-force mem-probe bf16dp-test FORCE
 
 all: gwenedeg
 
@@ -195,13 +195,15 @@ $(B)/iq64_test: tests/kernels/iq64_test.c src/kernels_avx512.h src/iquants.h src
 	$(CC) $(CFLAGS) -fopenmp $< -o $@
 iq64-test: $(B)/iq64_test
 	$(B)/iq64_test
+# (-O2 -march=native, not -Ofast: the harness states the op's pieces as literal expressions, which -Ofast would
+# contract in the *test's* copy. The engine's -Ofast builds are covered by ink_fwd_check.py and compare_bins.sh.)
 # The MoE FFN op (src/moe.h, INK.3): the knobs, the pieces, the expert rows' preparation (F32 / BF16 / Q8_0 and
 # IQ4_NL / Q2_0 / IQ3_S / IQ3_XXS / IQ4_XS), and the three paths' bit-exactness (-b 1 == -b nb, 1-3 threads) on its
 # own harness, then the same op against tests/moe_test.py's numpy reference (OMP_NUM_THREADS threads)
 $(B)/moe_test: tests/moe_test.c src/moe.h src/threads.c src/threads.h src/kquants.h src/iquants.h src/iq_grids.h \
 		src/kernels_avx512.h src/kernels_neon.h
 	@mkdir -p $(@D)
-	$(CC) -O2 $(CPPFLAGS) -Wno-parentheses -DMOE_REAL_KERNELS $< src/threads.c $(LDLIBS) -o $@
+	$(CC) -O2 -march=native $(CPPFLAGS) -Wno-parentheses -DMOE_REAL_KERNELS $< src/threads.c $(LDLIBS) -o $@
 $(B)/moe_ink_test: tests/moe_ink_test.c src/moe.h src/inkling_model.h src/internal.h $(LIB:%=$(B)/native/%.o)
 	@mkdir -p $(@D)
 	$(CC) -O2 $(CPPFLAGS) -Wno-parentheses $< $(LIB:%=$(B)/native/%.o) $(LDLIBS) -o $@
@@ -213,6 +215,11 @@ moe-test: $(B)/moe_test
 	@echo "moe_test: 1..4 threads, harness only"
 	@for t in 1 2 3 4; do OMP_NUM_THREADS=$$t $(B)/moe_test >/dev/null || exit 1; done
 	@echo "moe_test: PASS"
+# The old per-row Inkling FFN path (dequantize every weight row, dot it in fp32: what src/inkling.h's ink_moe did)
+# against the shared op, on Inkling's expert types and shapes (dim 2304, expert ffn 1152, top-8 of 64, Q2_0 +
+# IQ4_NL and IQ3_S + IQ4_NL blocks): seconds per batch at 1 / 8 / 32 / 128 rows, one thread and four
+moe-bench: $(B)/moe_test
+	OMP_NUM_THREADS=4 $(B)/moe_test --bench
 # the V4H prototype kernels (docs/v4h.md) vs their scalar definition, and their micro-benchmark against IQ3_S/r and
 # IQ4_XS (build/v4h_bench -b [NB [D [K [REPS]]]], OMP_NUM_THREADS threads); AVX-512 VNNI only, not part of make test
 $(B)/v4h_bench: tests/kernels/v4h_bench.c src/kernels_avx512.h src/iquants.h src/iq_grids.h src/kquants.h

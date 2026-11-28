@@ -22,6 +22,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <math.h>
+#include <time.h>
 
 int rq_iq_gather = 0; // (the globals src/internal.h defines; the headers below read them)
 int rq_actq_sim = 0;
@@ -312,6 +313,16 @@ REF_EXACT static void ref_sel(const MoeSpec *s, const float *lg, int *idx, float
         wsum += p[bi];
     }
     for (int j = 0; j < K; j++) wt[j] = (s->renorm ? wt[j] / (wsum + 1e-20f) : wt[j]) * s->route_scale;
+    if (s->sort_id) // (the ascending-id combine order, as moe_select's)
+        for (int i = 1; i < K; i++)
+            for (int j = i; j > 0 && idx[j - 1] > idx[j]; j--) {
+                int t = idx[j];
+                idx[j] = idx[j - 1];
+                idx[j - 1] = t;
+                float u = wt[j];
+                wt[j] = wt[j - 1];
+                wt[j - 1] = u;
+            }
 }
 
 REF_EXACT static float ref_act(const MoeSpec *s, float g, float u) {
@@ -547,7 +558,160 @@ out:
     return 0;
 }
 
+// ---- the benchmark: the old per-row path (dequantize every weight row, dot it in fp32: inkling.h's ink_rows) vs the
+// shared op, on Inkling's expert types and shapes. Both run the same router / top-k (moe_router_row + moe_select), so
+// the difference is the experts: the old path decompresses each weight row once per *row of the batch*, the op once per
+// (expert, 16-row block) per *slot*, and then reuses it for every row of that expert's group.
+
+static double now_s(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double)t.tv_sec + (double)t.tv_nsec * 1e-9;
+}
+
+static void bench_old_row(const MoeSpec *s, const float *x, float *out, int type_gu, int type_dn, const float *router) {
+    // one row through the old path: the router, the top-k, then per expert: gu rows dequantized + fp32 dots, SiTU, the
+    // down rows dequantized + fp32 dots. (Exactly ink_rows: ink_dq_row then ink_dot, the 16-lane tree.)
+    int D = s->dim, I = s->ffn, E = s->n_experts, K = s->n_used;
+    static float lg[MOE_EXPERTS_MAX], gu[2 * 4096], act[4096], y[4096], wrow[4096];
+    int idx[64];
+    float wt[64];
+    for (int e = 0; e < E; e++) lg[e] = moe_f32_dot(router + (size_t)e * D, 0, x, D);
+    moe_select(s, lg, idx, wt);
+    for (int j = 0; j < D; j++) out[j] = 0;
+    const uint8_t *gb = s->gu.w.b, *db = s->down.w.b;
+    size_t gb_r = moe_file_row_bytes(type_gu, D), db_r = moe_file_row_bytes(type_dn, I);
+    for (int i2 = 0; i2 < K; i2++) {
+        int e = idx[i2];
+        const uint8_t *g = gb + (size_t)e * 2 * I * gb_r, *d = db + (size_t)e * D * db_r;
+        for (int i = 0; i < 2 * I; i++) {
+            iq_dequant_row(type_gu, g + (size_t)i * gb_r, D, wrow);
+            gu[i] = moe_f32_dot(wrow, 0, x, D);
+        }
+        for (int i = 0; i < I; i++) act[i] = moe_act1(s, gu[i], gu[I + i]);
+        for (int i = 0; i < D; i++) {
+            iq_dequant_row(type_dn, d + (size_t)i * db_r, I, wrow);
+            y[i] = moe_f32_dot(wrow, 0, act, I);
+        }
+        for (int i = 0; i < D; i++) out[i] = out[i] + wt[i2] * y[i];
+    }
+}
+
+static int bench(void) {
+    // Inkling-2-Mini's expert shapes and its two down types; E = 64 experts (128 would be 286 MB of blocks: the cost is
+    // driven by the 8 active experts and their sizes, the router's 128 rows cost ~0.2% and E = 64 keeps the run small)
+    enum { DIM = 2304, FFN = 1152, E = 64, K = 8 };
+    static const struct { int gu, dn; const char *name; } cfgs[] = {
+        { GGML_Q2_0, GGML_IQ4_NL, "Q2_0 gate_up + IQ4_NL down (blk.0's)" },
+        { GGML_IQ3_S, GGML_IQ4_NL, "IQ3_S gate_up + IQ4_NL down (most layers')" },
+    };
+    int nth = rq_nthreads(); // (the pool's thread count, before any rq_set_threads below)
+    if (nth > 4) nth = 4;
+    printf("\nmoe_bench: dim %d, expert ffn %d, %d experts, top-%d, %d threads\n", DIM, FFN, E, K, nth);
+    int fails0 = 0;
+    for (size_t c = 0; c < sizeof(cfgs) / sizeof(cfgs[0]); c++) {
+        int tgu = cfgs[c].gu, tdn = cfgs[c].dn;
+        Model m;
+        model_make(&m, DIM, FFN, E, K, 1, 0, 0, 1, 1, 0, 1); // (F32 rows: replaced by the types' blocks below)
+        uint8_t *blk[2] = { NULL, NULL };
+        int rows[2] = { 2 * FFN, DIM }, cols[2] = { DIM, FFN }, tp[2] = { tgu, tdn };
+        for (int w = 0; w < 2; w++) {
+            size_t bb = (size_t)lq_block_bytes(tp[w]), rb = (size_t)(cols[w] / lq_unit(tp[w])) * bb;
+            size_t total = rb * (size_t)E * rows[w];
+            blk[w] = malloc(total);
+            if (!blk[w]) {
+                fprintf(stderr, "moe_bench: no memory for %zu MB\n", total >> 20);
+                model_free(&m);
+                return 1;
+            }
+            for (size_t i = 0; i < total; i++) blk[w][i] = (uint8_t)rnd();
+            for (size_t i = 0; i < total / bb; i++) { // (finite scales: a corrupt block would be refused at load)
+                uint8_t *b = blk[w] + i * bb;
+                uint16_t h = 0x2800; // ~0.031
+                if (tp[w] == GGML_IQ4_NL) {
+                    memcpy(b, &h, 2);
+                    memcpy(b + 18, &h, 2);
+                } else if (tp[w] == GGML_Q2_0) memcpy(b, &h, 2);
+                else memcpy(b + bb - 2, &h, 2);
+            }
+        }
+        m.s.gu.w = (QuantizedTensor) { .b = blk[0], .type = tgu };
+        m.s.down.w = (QuantizedTensor) { .b = blk[1], .type = tdn };
+        printf("\n%s  (%zu MB of blocks)\n", cfgs[c].name, ((size_t)E * rows[0] * (cols[0] / lq_unit(tgu)) * lq_block_bytes(tgu) +
+                                                             (size_t)E * rows[1] * (cols[1] / lq_unit(tdn)) * lq_block_bytes(tdn)) >> 20);
+        printf("  %4s %9s %9s %8s %9s %9s\n", "rows", "old (s)", "op 1t (s)", "speedup", "op 4t (s)", "vs old 4t");
+        for (int nb = 1; nb <= 128; nb = nb == 1 ? 8 : nb == 8 ? 32 : nb * 4) {
+            size_t ld = moe_ld(DIM);
+            float *x = calloc((size_t)nb * ld, sizeof(float));
+            for (size_t i = 0; i < (size_t)nb * ld; i++) x[i] = i % ld < DIM ? rf() : 0.0f;
+            int8_t *xq = malloc((size_t)nb * ld);
+            float *xs = malloc((size_t)nb * ld / 32 * sizeof(float));
+            int32_t *corr = calloc((size_t)nb * ld / 32, sizeof(int32_t));
+            float *xf = calloc((size_t)nb * ld / 32, sizeof(float));
+            int32_t *c16 = calloc((size_t)nb * ld / 16 + 2, sizeof(int32_t));
+            float *out = malloc((size_t)nb * ld * sizeof(float));
+            for (int b = 0; b < nb; b++) t_quantize(xq + (size_t)b * ld, xs + (size_t)b * (ld / 32), x + (size_t)b * ld, DIM);
+            int reps = nb == 1 ? 6 : nb == 8 ? 4 : 2;
+            // the old path
+            double t0 = now_s(), tb = 1e9;
+            for (int r = 0; r < reps; r++) {
+                double a = now_s();
+                for (int b = 0; b < nb; b++) bench_old_row(&m.s, x + (size_t)b * ld, out + (size_t)b * ld, tgu, tdn, m.s.router);
+                double d = now_s() - a;
+                if (d < tb) tb = d;
+            }
+            double t_old = tb;
+            // the op
+            MoeIn in = { .x32 = x, .ldx32 = (int)ld, .xq = &(QuantizedTensor) { .q = xq, .s = xs }, .ldxq = (int)ld,
+                         .corr = corr, .xf = xf, .c16 = c16 };
+            MoeWork wk;
+            if (!moe_work_alloc(&wk, &m.s, nb)) {
+                fprintf(stderr, "moe_bench: moe_work_alloc failed\n");
+                fails0++;
+                goto next;
+            }
+            double tn = 1e9, tn4 = 1e9;
+            for (int r = 0; r < reps; r++) {
+                double a = now_s();
+                run_op(&m.s, &wk, &in, out, (int)ld, 1);
+                double d = now_s() - a;
+                if (d < tn) tn = d;
+            }
+            for (int r = 0; r < reps && nth > 1; r++) {
+                double a = now_s();
+                run_op(&m.s, &wk, &in, out, (int)ld, nth);
+                double d = now_s() - a;
+                if (d < tn4) tn4 = d;
+            }
+            rq_set_threads(1);
+            moe_work_free(&wk);
+            char s4[32] = "-", x4[32] = "-";
+            if (tn4 < 1e8) {
+                snprintf(s4, sizeof(s4), "%.4f", tn4);
+                snprintf(x4, sizeof(x4), "%.2fx", t_old / tn4);
+            }
+            printf("  %4d %9.4f %9.4f %7.2fx %9s %9s\n", nb, t_old, tn, t_old / tn, s4, x4);
+            (void)t0;
+        next:
+            free(x);
+            free(xq);
+            free(xs);
+            free(corr);
+            free(xf);
+            free(c16);
+            free(out);
+        }
+        for (int w = 0; w < 2; w++) free(blk[w]);
+        model_free(&m);
+    }
+    return fails0;
+}
+
 int main(int argc, char **argv) {
+    if (argc > 1 && !strcmp(argv[1], "--bench")) {
+        int f = bench();
+        return f ? 1 : 0;
+    }
     const char *dump = argc > 1 ? argv[1] : NULL;
     // 1. the pieces
     {
@@ -604,6 +768,28 @@ int main(int argc, char **argv) {
         float lg3[8] = { -1, 0.5f, 0.5f, -1, -1, -1, -1, -1 };
         moe_select(&sg, lg3, idx, wt);
         OK(idx[0] == 1 && idx[1] == 2);
+        // the ascending-id combine order (sort_id): the weights follow their experts
+        MoeSpec so = { .n_experts = 8, .n_used = 3, .score = MOE_SCORE_SIGMOID, .renorm = 0, .route_scale = 1, .sort_id = 1 };
+        float lg4[8] = { 0.1f, 2.0f, 0.2f, 3.0f, 0.3f, 2.5f, 0.4f, 0.5f };
+        int i1[3];
+        float w1[3], w0[3];
+        moe_select(&so, lg4, i1, w1);
+        so.sort_id = 0;
+        moe_select(&so, lg4, idx, w0);
+        OK(i1[0] < i1[1] && i1[1] < i1[2]); // ascending ids
+        for (int j = 0; j < 3; j++) { // the same experts in a different order, each with its own weight
+            int f = 0;
+            while (idx[f] != i1[j]) f++;
+            OK(w1[j] == w0[f]);
+        }
+        // and the op's whole FFN in ascending order == the top-k order's (same experts, same weights, 1 ulp of sum order)
+        {
+            Model m2;
+            model_make(&m2, 64, 32, 8, 3, 1, 1, 0, 1, 1, 0, 1);
+            m2.s.sort_id = 1;
+            check_spec(&m2, 5, "sort-id");
+            model_free(&m2);
+        }
     }
     if (fails) { fprintf(stderr, "moe_test: %d failures (the pieces)\n", fails); return 1; }
     printf("moe_test: pieces ok\n");

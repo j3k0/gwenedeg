@@ -485,21 +485,26 @@ static void ink_moe(InkRow *r, float *out, const float *h) {
 
 static void ink_kv_block(const RqSeq *s, InkScratch *S, uint64_t loff, int g, int b, int npos) {
     // one (kv head, block of ATT_P positions) of a cache that is not fp32 as fp32 tiles in the fp32 layout (the npos
-    // positions needed): a 16-bit cache exactly (kv_block_f32), a q8 / q4 cache as the engine's own fp32 attention
-    // converts it (kvq_block_f32). S->kf / S->vf: the block's tiles from tile 0
+    // positions needed): a 16-bit cache exactly (kv_block_f32), a 16-bit-dot cache's K' / V' by kv_block_dot (the dot
+    // cache's V layout is the position-pair one), a q8 / q4 cache as the engine's fp32 attention converts it
+    // (kvq_block_f32; the q8 / q4 store is the same with and without KV_DOT). S->kf / S->vf: the block's tiles from
+    // tile 0
     int hd = S->hd, nkv = S->nkv;
     int ntl = (npos + ATT_T - 1) / ATT_T;
-    size_t ts = (size_t)ATT_T * hd, o0 = kv_tile(0, g, nkv, hd), bsk = (size_t)nkv * ATT_P / ATT_T * kv_tile_bytes(s->kvt, hd, 0),
-           bsv = (size_t)nkv * ATT_P / ATT_T * kv_tile_bytes(s->kvt, hd, 1);
+    size_t o0 = kv_tile(0, g, nkv, hd), bsk = (size_t)nkv * ATT_P / ATT_T * kv_tile_bytes(s->kvt, hd, 0),
+           bsv = (size_t)nkv * ATT_P / ATT_T * kv_tile_bytes(s->kvt, hd, 1), o = o0 + kv_tile(b * ATT_P, 0, 1, hd);
     if (kv_quant(s->kvt)) {
         kvq_block_f32(s->kvt, S->kf, S->vf, (const uint8_t *)s->key_cache + seq_kvb(s, loff + o0, 0) + (size_t)b * bsk,
                       (const uint8_t *)s->value_cache + seq_kvb(s, loff + o0, 1) + (size_t)b * bsv, ntl, hd);
         return;
     }
-    size_t o = o0 + kv_tile(b * ATT_P, 0, 1, hd); // (head g's block b: o0's tiles plus b blocks' worth)
+    if (s->att & KV_DOT) {
+        kv_block_dot(s->kvt, S->kf, S->vf, (const uint16_t *)((const char *)s->key_cache + seq_kvb(s, loff + o, 0)),
+                     (const uint16_t *)((const char *)s->value_cache + seq_kvb(s, loff + o, 1)), ntl, hd);
+        return;
+    }
     kv_block_f32(s->kvt, S->kf, S->vf, (const uint16_t *)((const char *)s->key_cache + seq_kvb(s, loff + o, 0)),
                  (const uint16_t *)((const char *)s->value_cache + seq_kvb(s, loff + o, 1)), ntl, hd);
-    (void)ts;
 }
 
 static void ink_attn(InkRow *r, const float *xq, const float *xk, const float *xv, float *ao) {

@@ -1,0 +1,2010 @@
+[
+ {
+  "name": "plain_user",
+  "kwargs": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hello!"
+    }
+   ]
+  },
+  "text": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hello!<|end_message|>",
+  "ids": [
+   200002,
+   200004,
+   34182,
+   279,
+   154554,
+   150628,
+   25,
+   220,
+   15,
+   13,
+   24,
+   200010,
+   200000,
+   200004,
+   32269,
+   0,
+   200010
+  ],
+  "last_token": "<|end_message|>"
+ },
+ {
+  "name": "system_user",
+  "kwargs": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "You are terse."
+    },
+    {
+     "role": "user",
+     "content": "Hello!"
+    }
+   ]
+  },
+  "text": "<|message_system|><|content_text|>You are terse.<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hello!<|end_message|>",
+  "ids": [
+   200002,
+   200004,
+   1735,
+   149914,
+   172044,
+   13,
+   200010,
+   200002,
+   200004,
+   34182,
+   279,
+   154554,
+   150628,
+   25,
+   220,
+   15,
+   13,
+   24,
+   200010,
+   200000,
+   200004,
+   32269,
+   0,
+   200010
+  ],
+  "last_token": "<|end_message|>"
+ },
+ {
+  "name": "multi_turn_thinking",
+  "kwargs": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "2+2?"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "Simple arithmetic.",
+     "content": "4"
+    },
+    {
+     "role": "user",
+     "content": "And 3+3?"
+    }
+   ]
+  },
+  "text": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>2+2?<|end_message|><|message_model|><|content_thinking|>Simple arithmetic.<|end_message|><|message_model|><|content_text|>4<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>And 3+3?<|end_message|>",
+  "ids": [
+   200002,
+   200004,
+   34182,
+   279,
+   154554,
+   150628,
+   25,
+   220,
+   15,
+   13,
+   24,
+   200010,
+   200000,
+   200004,
+   17,
+   10,
+   17,
+   30,
+   200010,
+   200001,
+   200008,
+   32153,
+   169292,
+   13,
+   200010,
+   200001,
+   200004,
+   19,
+   200010,
+   200006,
+   200000,
+   200004,
+   1790,
+   220,
+   18,
+   10,
+   18,
+   30,
+   200010
+  ],
+  "last_token": "<|end_message|>"
+ },
+ {
+  "name": "multi_turn_no_thinking",
+  "kwargs": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "2+2?"
+    },
+    {
+     "role": "assistant",
+     "content": "4"
+    },
+    {
+     "role": "user",
+     "content": "And 3+3?"
+    }
+   ]
+  },
+  "text": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>2+2?<|end_message|><|message_model|><|content_text|>4<|end_message|><|content_model_end_sampling|><|message_user|><|content_text|>And 3+3?<|end_message|>",
+  "ids": [
+   200002,
+   200004,
+   34182,
+   279,
+   154554,
+   150628,
+   25,
+   220,
+   15,
+   13,
+   24,
+   200010,
+   200000,
+   200004,
+   17,
+   10,
+   17,
+   30,
+   200010,
+   200001,
+   200004,
+   19,
+   200010,
+   200006,
+   200000,
+   200004,
+   1790,
+   220,
+   18,
+   10,
+   18,
+   30,
+   200010
+  ],
+  "last_token": "<|end_message|>"
+ },
+ {
+  "name": "tools_call_result",
+  "kwargs": {
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the weather",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "add",
+      "description": "",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "b": {
+         "type": "integer"
+        },
+        "a": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "reasoning_content": "Need the tool.",
+     "content": "",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "unit": "c",
+         "city": "Paris"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "call_1",
+     "content": "{\"temp\": 21}"
+    }
+   ]
+  },
+  "text": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Get the weather\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"type\":\"string\"},\"unit\":{\"enum\":[\"c\",\"f\"],\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"},\"type\":\"function\"},{\"description\":\"\",\"name\":\"add\",\"parameters\":{\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"integer\"}},\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Weather in Paris?<|end_message|><|message_model|><|content_thinking|>Need the tool.<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\",\"unit\":\"c\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>get_weather<|content_text|>{\"temp\": 21}<|end_message|>",
+  "ids": [
+   200002,
+   2251,
+   62,
+   76529,
+   200024,
+   58,
+   90,
+   1,
+   70469,
+   1,
+   25,
+   1,
+   2131,
+   149876,
+   154046,
+   1,
+   11,
+   1,
+   930,
+   1,
+   25,
+   1,
+   832,
+   62,
+   30847,
+   1,
+   11,
+   1,
+   71968,
+   1,
+   25,
+   90,
+   1,
+   71961,
+   1,
+   25,
+   90,
+   1,
+   2958,
+   1,
+   25,
+   90,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   1485,
+   1,
+   92,
+   11,
+   1,
+   2095,
+   1,
+   25,
+   90,
+   1,
+   32529,
+   1,
+   25,
+   58,
+   1,
+   66,
+   1,
+   11,
+   1,
+   69,
+   1,
+   60,
+   11,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   1485,
+   1,
+   92,
+   92,
+   11,
+   1,
+   69812,
+   1,
+   25,
+   58,
+   1,
+   2958,
+   1,
+   60,
+   11,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   3156,
+   1,
+   92,
+   11,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   36404,
+   1,
+   92,
+   11,
+   90,
+   1,
+   70469,
+   1,
+   25,
+   68723,
+   11,
+   1,
+   930,
+   1,
+   25,
+   1,
+   966,
+   1,
+   11,
+   1,
+   71968,
+   1,
+   25,
+   90,
+   1,
+   71961,
+   1,
+   25,
+   90,
+   1,
+   64,
+   1,
+   25,
+   90,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   4252,
+   1,
+   92,
+   11,
+   1,
+   65,
+   1,
+   25,
+   90,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   4252,
+   1,
+   92,
+   92,
+   11,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   3156,
+   1,
+   92,
+   11,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   36404,
+   1,
+   92,
+   60,
+   200010,
+   200002,
+   200004,
+   34182,
+   279,
+   154554,
+   150628,
+   25,
+   220,
+   15,
+   13,
+   24,
+   200010,
+   200000,
+   200004,
+   35120,
+   149881,
+   152717,
+   30,
+   200010,
+   200001,
+   200008,
+   33175,
+   149876,
+   151955,
+   13,
+   200010,
+   200001,
+   832,
+   62,
+   30847,
+   200049,
+   90,
+   1,
+   930,
+   1,
+   25,
+   1,
+   832,
+   62,
+   30847,
+   1,
+   11,
+   1,
+   70747,
+   1,
+   25,
+   90,
+   1,
+   2958,
+   1,
+   25,
+   1,
+   3967,
+   1,
+   11,
+   1,
+   2095,
+   1,
+   25,
+   1,
+   66,
+   1,
+   92,
+   92,
+   200010,
+   200006,
+   200003,
+   832,
+   62,
+   30847,
+   200004,
+   90,
+   1,
+   3286,
+   1,
+   25,
+   220,
+   68251,
+   92,
+   200010
+  ],
+  "last_token": "<|end_message|>"
+ },
+ {
+  "name": "tools_call_result_then_answer_pending_name",
+  "kwargs": {
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the weather",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "add",
+      "description": "",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "b": {
+         "type": "integer"
+        },
+        "a": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "Weather in Paris?"
+    },
+    {
+     "role": "assistant",
+     "content": "Let me check.",
+     "tool_calls": [
+      {
+       "id": "call_1",
+       "type": "function",
+       "function": {
+        "name": "get_weather",
+        "arguments": {
+         "unit": "c",
+         "city": "Paris"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "name": "get_weather",
+     "content": "21 C"
+    }
+   ]
+  },
+  "text": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Get the weather\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"type\":\"string\"},\"unit\":{\"enum\":[\"c\",\"f\"],\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"},\"type\":\"function\"},{\"description\":\"\",\"name\":\"add\",\"parameters\":{\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"integer\"}},\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Weather in Paris?<|end_message|><|message_model|><|content_text|>Let me check.<|end_message|><|message_model|>get_weather<|content_invoke_tool_json|>{\"name\":\"get_weather\",\"args\":{\"city\":\"Paris\",\"unit\":\"c\"}}<|end_message|><|content_model_end_sampling|><|message_tool|>get_weather<|content_text|>21 C<|end_message|>",
+  "ids": [
+   200002,
+   2251,
+   62,
+   76529,
+   200024,
+   58,
+   90,
+   1,
+   70469,
+   1,
+   25,
+   1,
+   2131,
+   149876,
+   154046,
+   1,
+   11,
+   1,
+   930,
+   1,
+   25,
+   1,
+   832,
+   62,
+   30847,
+   1,
+   11,
+   1,
+   71968,
+   1,
+   25,
+   90,
+   1,
+   71961,
+   1,
+   25,
+   90,
+   1,
+   2958,
+   1,
+   25,
+   90,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   1485,
+   1,
+   92,
+   11,
+   1,
+   2095,
+   1,
+   25,
+   90,
+   1,
+   32529,
+   1,
+   25,
+   58,
+   1,
+   66,
+   1,
+   11,
+   1,
+   69,
+   1,
+   60,
+   11,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   1485,
+   1,
+   92,
+   92,
+   11,
+   1,
+   69812,
+   1,
+   25,
+   58,
+   1,
+   2958,
+   1,
+   60,
+   11,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   3156,
+   1,
+   92,
+   11,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   36404,
+   1,
+   92,
+   11,
+   90,
+   1,
+   70469,
+   1,
+   25,
+   68723,
+   11,
+   1,
+   930,
+   1,
+   25,
+   1,
+   966,
+   1,
+   11,
+   1,
+   71968,
+   1,
+   25,
+   90,
+   1,
+   71961,
+   1,
+   25,
+   90,
+   1,
+   64,
+   1,
+   25,
+   90,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   4252,
+   1,
+   92,
+   11,
+   1,
+   65,
+   1,
+   25,
+   90,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   4252,
+   1,
+   92,
+   92,
+   11,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   3156,
+   1,
+   92,
+   11,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   36404,
+   1,
+   92,
+   60,
+   200010,
+   200002,
+   200004,
+   34182,
+   279,
+   154554,
+   150628,
+   25,
+   220,
+   15,
+   13,
+   24,
+   200010,
+   200000,
+   200004,
+   35120,
+   149881,
+   152717,
+   30,
+   200010,
+   200001,
+   200004,
+   2918,
+   149991,
+   150918,
+   13,
+   200010,
+   200001,
+   832,
+   62,
+   30847,
+   200049,
+   90,
+   1,
+   930,
+   1,
+   25,
+   1,
+   832,
+   62,
+   30847,
+   1,
+   11,
+   1,
+   70747,
+   1,
+   25,
+   90,
+   1,
+   2958,
+   1,
+   25,
+   1,
+   3967,
+   1,
+   11,
+   1,
+   2095,
+   1,
+   25,
+   1,
+   66,
+   1,
+   92,
+   92,
+   200010,
+   200006,
+   200003,
+   832,
+   62,
+   30847,
+   200004,
+   68251,
+   149929,
+   200010
+  ],
+  "last_token": "<|end_message|>"
+ },
+ {
+  "name": "tools_only_declare",
+  "kwargs": {
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the weather",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    },
+    {
+     "type": "function",
+     "function": {
+      "name": "add",
+      "description": "",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "b": {
+         "type": "integer"
+        },
+        "a": {
+         "type": "integer"
+        }
+       }
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ]
+  },
+  "text": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Get the weather\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"type\":\"string\"},\"unit\":{\"enum\":[\"c\",\"f\"],\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"},\"type\":\"function\"},{\"description\":\"\",\"name\":\"add\",\"parameters\":{\"properties\":{\"a\":{\"type\":\"integer\"},\"b\":{\"type\":\"integer\"}},\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hi<|end_message|>",
+  "ids": [
+   200002,
+   2251,
+   62,
+   76529,
+   200024,
+   58,
+   90,
+   1,
+   70469,
+   1,
+   25,
+   1,
+   2131,
+   149876,
+   154046,
+   1,
+   11,
+   1,
+   930,
+   1,
+   25,
+   1,
+   832,
+   62,
+   30847,
+   1,
+   11,
+   1,
+   71968,
+   1,
+   25,
+   90,
+   1,
+   71961,
+   1,
+   25,
+   90,
+   1,
+   2958,
+   1,
+   25,
+   90,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   1485,
+   1,
+   92,
+   11,
+   1,
+   2095,
+   1,
+   25,
+   90,
+   1,
+   32529,
+   1,
+   25,
+   58,
+   1,
+   66,
+   1,
+   11,
+   1,
+   69,
+   1,
+   60,
+   11,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   1485,
+   1,
+   92,
+   92,
+   11,
+   1,
+   69812,
+   1,
+   25,
+   58,
+   1,
+   2958,
+   1,
+   60,
+   11,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   3156,
+   1,
+   92,
+   11,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   36404,
+   1,
+   92,
+   11,
+   90,
+   1,
+   70469,
+   1,
+   25,
+   68723,
+   11,
+   1,
+   930,
+   1,
+   25,
+   1,
+   966,
+   1,
+   11,
+   1,
+   71968,
+   1,
+   25,
+   90,
+   1,
+   71961,
+   1,
+   25,
+   90,
+   1,
+   64,
+   1,
+   25,
+   90,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   4252,
+   1,
+   92,
+   11,
+   1,
+   65,
+   1,
+   25,
+   90,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   4252,
+   1,
+   92,
+   92,
+   11,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   3156,
+   1,
+   92,
+   11,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   36404,
+   1,
+   92,
+   60,
+   200010,
+   200002,
+   200004,
+   34182,
+   279,
+   154554,
+   150628,
+   25,
+   220,
+   15,
+   13,
+   24,
+   200010,
+   200000,
+   200004,
+   4896,
+   200010
+  ],
+  "last_token": "<|end_message|>"
+ },
+ {
+  "name": "system_only",
+  "kwargs": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    }
+   ]
+  },
+  "text": "<|message_system|><|content_text|>S<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>",
+  "ids": [
+   200002,
+   200004,
+   50,
+   200010,
+   200002,
+   200004,
+   34182,
+   279,
+   154554,
+   150628,
+   25,
+   220,
+   15,
+   13,
+   24,
+   200010
+  ],
+  "last_token": "<|end_message|>"
+ },
+ {
+  "name": "empty_messages",
+  "kwargs": {
+   "messages": []
+  },
+  "text": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>",
+  "ids": [
+   200002,
+   200004,
+   34182,
+   279,
+   154554,
+   150628,
+   25,
+   220,
+   15,
+   13,
+   24,
+   200010
+  ],
+  "last_token": "<|end_message|>"
+ },
+ {
+  "name": "ends_with_assistant",
+  "kwargs": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    },
+    {
+     "role": "assistant",
+     "content": "Hello"
+    }
+   ]
+  },
+  "text": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hi<|end_message|><|message_model|><|content_text|>Hello<|end_message|><|content_model_end_sampling|>",
+  "ids": [
+   200002,
+   200004,
+   34182,
+   279,
+   154554,
+   150628,
+   25,
+   220,
+   15,
+   13,
+   24,
+   200010,
+   200000,
+   200004,
+   4896,
+   200010,
+   200001,
+   200004,
+   32269,
+   200010,
+   200006
+  ],
+  "last_token": "<|content_model_end_sampling|>"
+ },
+ {
+  "name": "content_parts",
+  "kwargs": {
+   "messages": [
+    {
+     "role": "user",
+     "content": [
+      {
+       "type": "text",
+       "text": "a"
+      },
+      {
+       "type": "text",
+       "text": "b"
+      }
+     ]
+    }
+   ]
+  },
+  "text": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>a<|end_message|><|message_user|><|content_text|>b<|end_message|>",
+  "ids": [
+   200002,
+   200004,
+   34182,
+   279,
+   154554,
+   150628,
+   25,
+   220,
+   15,
+   13,
+   24,
+   200010,
+   200000,
+   200004,
+   64,
+   200010,
+   200000,
+   200004,
+   65,
+   200010
+  ],
+  "last_token": "<|end_message|>"
+ },
+ {
+  "name": "tool_args_nested_unicode",
+  "kwargs": {
+   "tools": [
+    {
+     "type": "function",
+     "function": {
+      "name": "get_weather",
+      "description": "Get the weather",
+      "parameters": {
+       "type": "object",
+       "properties": {
+        "city": {
+         "type": "string"
+        },
+        "unit": {
+         "type": "string",
+         "enum": [
+          "c",
+          "f"
+         ]
+        }
+       },
+       "required": [
+        "city"
+       ]
+      }
+     }
+    }
+   ],
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    },
+    {
+     "role": "assistant",
+     "content": null,
+     "tool_calls": [
+      {
+       "id": "c9",
+       "type": "function",
+       "function": {
+        "name": "add",
+        "arguments": {
+         "z": {
+          "b": 1,
+          "a": [
+           1.5,
+           null,
+           true,
+           "é\n"
+          ]
+         },
+         "A": "é\n ",
+         "a": 1e-07
+        }
+       }
+      }
+     ]
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "c9",
+     "content": "3"
+    }
+   ]
+  },
+  "text": "<|message_system|>tool_declare<|content_xml|>[{\"description\":\"Get the weather\",\"name\":\"get_weather\",\"parameters\":{\"properties\":{\"city\":{\"type\":\"string\"},\"unit\":{\"enum\":[\"c\",\"f\"],\"type\":\"string\"}},\"required\":[\"city\"],\"type\":\"object\"},\"type\":\"function\"}]<|end_message|><|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>x<|end_message|><|message_model|>add<|content_invoke_tool_json|>{\"name\":\"add\",\"args\":{\"A\":\"é\\n \",\"a\":1e-07,\"z\":{\"b\":1,\"a\":[1.5,null,true,\"é\\n\"]}}}<|end_message|><|content_model_end_sampling|><|message_tool|>add<|content_text|>3<|end_message|>",
+  "ids": [
+   200002,
+   2251,
+   62,
+   76529,
+   200024,
+   58,
+   90,
+   1,
+   70469,
+   1,
+   25,
+   1,
+   2131,
+   149876,
+   154046,
+   1,
+   11,
+   1,
+   930,
+   1,
+   25,
+   1,
+   832,
+   62,
+   30847,
+   1,
+   11,
+   1,
+   71968,
+   1,
+   25,
+   90,
+   1,
+   71961,
+   1,
+   25,
+   90,
+   1,
+   2958,
+   1,
+   25,
+   90,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   1485,
+   1,
+   92,
+   11,
+   1,
+   2095,
+   1,
+   25,
+   90,
+   1,
+   32529,
+   1,
+   25,
+   58,
+   1,
+   66,
+   1,
+   11,
+   1,
+   69,
+   1,
+   60,
+   11,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   1485,
+   1,
+   92,
+   92,
+   11,
+   1,
+   69812,
+   1,
+   25,
+   58,
+   1,
+   2958,
+   1,
+   60,
+   11,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   3156,
+   1,
+   92,
+   11,
+   1,
+   1008,
+   1,
+   25,
+   1,
+   36404,
+   1,
+   92,
+   60,
+   200010,
+   200002,
+   200004,
+   34182,
+   279,
+   154554,
+   150628,
+   25,
+   220,
+   15,
+   13,
+   24,
+   200010,
+   200000,
+   200004,
+   87,
+   200010,
+   200001,
+   966,
+   200049,
+   90,
+   1,
+   930,
+   1,
+   25,
+   1,
+   966,
+   1,
+   11,
+   1,
+   70747,
+   1,
+   25,
+   90,
+   1,
+   32,
+   1,
+   25,
+   1,
+   5164,
+   59,
+   77,
+   718,
+   101,
+   1,
+   11,
+   1,
+   64,
+   1,
+   25,
+   16,
+   68,
+   12,
+   68620,
+   11,
+   1,
+   89,
+   1,
+   25,
+   90,
+   1,
+   65,
+   1,
+   25,
+   16,
+   11,
+   1,
+   64,
+   1,
+   25,
+   58,
+   16,
+   13,
+   20,
+   11,
+   2451,
+   11,
+   1750,
+   11,
+   1,
+   5164,
+   59,
+   77,
+   1,
+   60,
+   92,
+   92,
+   92,
+   200010,
+   200006,
+   200003,
+   966,
+   200004,
+   18,
+   200010
+  ],
+  "last_token": "<|end_message|>"
+ },
+ {
+  "name": "tool_error_no_name_known",
+  "kwargs": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "x"
+    },
+    {
+     "role": "tool",
+     "tool_call_id": "zzz",
+     "content": "e"
+    }
+   ]
+  },
+  "text": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>x<|end_message|><|message_tool|><|content_text|>e<|end_message|>",
+  "ids": [
+   200002,
+   200004,
+   34182,
+   279,
+   154554,
+   150628,
+   25,
+   220,
+   15,
+   13,
+   24,
+   200010,
+   200000,
+   200004,
+   87,
+   200010,
+   200003,
+   200004,
+   68,
+   200010
+  ],
+  "last_token": "<|end_message|>"
+ },
+ {
+  "name": "effort_none",
+  "kwargs": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "reasoning_effort": "none"
+  },
+  "text": "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Hi<|end_message|>",
+  "ids": [
+   200002,
+   200004,
+   34182,
+   279,
+   154554,
+   150628,
+   25,
+   220,
+   15,
+   200010,
+   200000,
+   200004,
+   4896,
+   200010
+  ],
+  "last_token": "<|end_message|>"
+ },
+ {
+  "name": "effort_minimal",
+  "kwargs": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "reasoning_effort": "minimal"
+  },
+  "text": "<|message_system|><|content_text|>Thinking effort level: 0.1<|end_message|><|message_user|><|content_text|>Hi<|end_message|>",
+  "ids": [
+   200002,
+   200004,
+   34182,
+   279,
+   154554,
+   150628,
+   25,
+   220,
+   15,
+   13,
+   16,
+   200010,
+   200000,
+   200004,
+   4896,
+   200010
+  ],
+  "last_token": "<|end_message|>"
+ },
+ {
+  "name": "effort_low",
+  "kwargs": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "reasoning_effort": "low"
+  },
+  "text": "<|message_system|><|content_text|>Thinking effort level: 0.2<|end_message|><|message_user|><|content_text|>Hi<|end_message|>",
+  "ids": [
+   200002,
+   200004,
+   34182,
+   279,
+   154554,
+   150628,
+   25,
+   220,
+   15,
+   13,
+   17,
+   200010,
+   200000,
+   200004,
+   4896,
+   200010
+  ],
+  "last_token": "<|end_message|>"
+ },
+ {
+  "name": "effort_medium",
+  "kwargs": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "reasoning_effort": "medium"
+  },
+  "text": "<|message_system|><|content_text|>Thinking effort level: 0.7<|end_message|><|message_user|><|content_text|>Hi<|end_message|>",
+  "ids": [
+   200002,
+   200004,
+   34182,
+   279,
+   154554,
+   150628,
+   25,
+   220,
+   15,
+   13,
+   22,
+   200010,
+   200000,
+   200004,
+   4896,
+   200010
+  ],
+  "last_token": "<|end_message|>"
+ },
+ {
+  "name": "effort_high",
+  "kwargs": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "reasoning_effort": "high"
+  },
+  "text": "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|><|message_user|><|content_text|>Hi<|end_message|>",
+  "ids": [
+   200002,
+   200004,
+   34182,
+   279,
+   154554,
+   150628,
+   25,
+   220,
+   15,
+   13,
+   24,
+   200010,
+   200000,
+   200004,
+   4896,
+   200010
+  ],
+  "last_token": "<|end_message|>"
+ },
+ {
+  "name": "effort_xhigh",
+  "kwargs": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "reasoning_effort": "xhigh"
+  },
+  "text": "<|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|><|message_user|><|content_text|>Hi<|end_message|>",
+  "ids": [
+   200002,
+   200004,
+   34182,
+   279,
+   154554,
+   150628,
+   25,
+   220,
+   15,
+   13,
+   68436,
+   200010,
+   200000,
+   200004,
+   4896,
+   200010
+  ],
+  "last_token": "<|end_message|>"
+ },
+ {
+  "name": "effort_max",
+  "kwargs": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "reasoning_effort": "max"
+  },
+  "text": "<|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|><|message_user|><|content_text|>Hi<|end_message|>",
+  "ids": [
+   200002,
+   200004,
+   34182,
+   279,
+   154554,
+   150628,
+   25,
+   220,
+   15,
+   13,
+   68436,
+   200010,
+   200000,
+   200004,
+   4896,
+   200010
+  ],
+  "last_token": "<|end_message|>"
+ },
+ {
+  "name": "effort_0",
+  "kwargs": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "reasoning_effort": 0
+  },
+  "text": "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Hi<|end_message|>",
+  "ids": [
+   200002,
+   200004,
+   34182,
+   279,
+   154554,
+   150628,
+   25,
+   220,
+   15,
+   200010,
+   200000,
+   200004,
+   4896,
+   200010
+  ],
+  "last_token": "<|end_message|>"
+ },
+ {
+  "name": "effort_0.5",
+  "kwargs": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "reasoning_effort": 0.5
+  },
+  "text": "<|message_system|><|content_text|>Thinking effort level: 0.5<|end_message|><|message_user|><|content_text|>Hi<|end_message|>",
+  "ids": [
+   200002,
+   200004,
+   34182,
+   279,
+   154554,
+   150628,
+   25,
+   220,
+   15,
+   13,
+   20,
+   200010,
+   200000,
+   200004,
+   4896,
+   200010
+  ],
+  "last_token": "<|end_message|>"
+ },
+ {
+  "name": "effort_0.99",
+  "kwargs": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "reasoning_effort": 0.99
+  },
+  "text": "<|message_system|><|content_text|>Thinking effort level: 0.99<|end_message|><|message_user|><|content_text|>Hi<|end_message|>",
+  "ids": [
+   200002,
+   200004,
+   34182,
+   279,
+   154554,
+   150628,
+   25,
+   220,
+   15,
+   13,
+   68436,
+   200010,
+   200000,
+   200004,
+   4896,
+   200010
+  ],
+  "last_token": "<|end_message|>"
+ },
+ {
+  "name": "effort_0.123",
+  "kwargs": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "reasoning_effort": 0.123
+  },
+  "text": "<|message_system|><|content_text|>Thinking effort level: 0.123<|end_message|><|message_user|><|content_text|>Hi<|end_message|>",
+  "ids": [
+   200002,
+   200004,
+   34182,
+   279,
+   154554,
+   150628,
+   25,
+   220,
+   15,
+   13,
+   70904,
+   200010,
+   200000,
+   200004,
+   4896,
+   200010
+  ],
+  "last_token": "<|end_message|>"
+ },
+ {
+  "name": "effort_0.3333333333333333",
+  "kwargs": {
+   "messages": [
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "reasoning_effort": 0.3333333333333333
+  },
+  "text": "<|message_system|><|content_text|>Thinking effort level: 0.3333333333333333<|end_message|><|message_user|><|content_text|>Hi<|end_message|>",
+  "ids": [
+   200002,
+   200004,
+   34182,
+   279,
+   154554,
+   150628,
+   25,
+   220,
+   15,
+   13,
+   73886,
+   73886,
+   73886,
+   73886,
+   73886,
+   18,
+   200010,
+   200000,
+   200004,
+   4896,
+   200010
+  ],
+  "last_token": "<|end_message|>"
+ },
+ {
+  "name": "effort_none_sys_after",
+  "kwargs": {
+   "messages": [
+    {
+     "role": "system",
+     "content": "S"
+    },
+    {
+     "role": "user",
+     "content": "Hi"
+    }
+   ],
+   "reasoning_effort": "none"
+  },
+  "text": "<|message_system|><|content_text|>S<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Hi<|end_message|>",
+  "ids": [
+   200002,
+   200004,
+   50,
+   200010,
+   200002,
+   200004,
+   34182,
+   279,
+   154554,
+   150628,
+   25,
+   220,
+   15,
+   200010,
+   200000,
+   200004,
+   4896,
+   200010
+  ],
+  "last_token": "<|end_message|>"
+ }
+]

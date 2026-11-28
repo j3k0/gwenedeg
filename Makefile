@@ -26,7 +26,7 @@ LDLIBS  += -lm -lpthread
 # of the forward passes is in forward.c (docs/library.md)
 LIB = model gguf forward tokenizer sampler chat threads spec seqfile
 # gwenedeg serve (an OpenAI-compatible HTTP server; serve.h): linked into the gwenedeg binary, not part of the library
-SRV = json constrain http engine serve tools
+SRV = json constrain http engine serve tools chat_ink
 HDR = $(wildcard src/*.h)
 Q8  = models/Qwen3-0.6B-q8.bin
 B   = build
@@ -80,6 +80,13 @@ $(B)/tools_test: tests/tools_test.c src/serve.h src/json.h $(LIB:%=$(B)/native/%
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB:%=$(B)/native/%.o) $(B)/native/json.o $(B)/native/tools.o $(LDLIBS) -o $@
 
 tools-test: $(B)/tools_test
+
+# Inkling-2's chat template renderer vs the jinja2 goldens (tests/ink_chat_test.c, tests/golden/inkling/chat_golden.json; no model)
+$(B)/ink_chat_test: tests/ink_chat_test.c src/serve.h src/json.h $(B)/native/json.o $(B)/native/tools.o $(B)/native/chat_ink.o $(LIB:%=$(B)/native/%.o)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB:%=$(B)/native/%.o) $(B)/native/json.o $(B)/native/tools.o $(B)/native/chat_ink.o $(LDLIBS) -o $@
+
+ink-chat-test: $(B)/ink_chat_test
+	$(B)/ink_chat_test tests/golden/inkling/chat_golden.json
 
 # the batched decode benchmark (tests/bench_batch.c; scripts/bench_batch.sh)
 $(B)/bench_batch: tests/bench_batch.c src/gwenedeg.h $(LIB:%=$(B)/native/%.o)

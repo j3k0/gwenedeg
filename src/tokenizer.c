@@ -20,6 +20,7 @@
 #include "internal.h"
 #include "unicode_tables.h"
 #include "unicode_nfc.h"
+#include "unicode_ink.h"
 
 static inline uint64_t bytes_hash(const unsigned char *s, int n) {
     uint64_t h = 1469598103934665603ull; // FNV-1a, then a murmur3 finalizer for the low bits
@@ -217,10 +218,12 @@ void build_tokenizer_gguf(Tokenizer *t, const Gguf *g, int vocab_size) {
     const char *model = gguf_get_str(g, "tokenizer.ggml.model", &n);
     if (!model || n != 4 || memcmp(model, "gpt2", 4)) gguf_fail(g, "tokenizer.ggml.model must be gpt2 (byte-level BPE)%s", NULL);
     const char *pre = gguf_get_str(g, "tokenizer.ggml.pre", &n);
-    int m35 = pre && n == 6 && !memcmp(pre, "qwen35", 6);
-    if (!m35 && (!pre || n != 5 || memcmp(pre, "qwen2", 5)))
-        gguf_fail(g, "tokenizer.ggml.pre must be qwen2 or qwen35 (the pre-tokenizers gwenedeg implements)%s", NULL);
-    t->marks35 = m35;
+    int kind = pre && n == 6 && !memcmp(pre, "qwen35", 6) ? TOK_PRE_QWEN35
+             : pre && n == 8 && !memcmp(pre, "inkling2", 8) ? TOK_PRE_INKLING2
+             : pre && n == 5 && !memcmp(pre, "qwen2", 5) ? TOK_PRE_QWEN2 : -1;
+    if (kind < 0)
+        gguf_fail(g, "tokenizer.ggml.pre must be qwen2, qwen35 or inkling2 (the pre-tokenizers gwenedeg implements)%s", NULL);
+    t->pre = kind;
     const GgufKV *tk = gguf_get_array(g, "tokenizer.ggml.tokens", GV_STR);
     const GgufKV *ty = gguf_get_array(g, "tokenizer.ggml.token_type", GV_I32);
     const GgufKV *mg = gguf_get_array(g, "tokenizer.ggml.merges", GV_STR);
@@ -336,7 +339,7 @@ void free_tokenizer(Tokenizer *t) {
 // Qwen3.5's (tokenizer.ggml.pre qwen35) has [\p{L}\p{M}]+ for the letter run and [^\s\p{L}\p{M}\p{N}] for the
 // punctuation run; its optional prefix [^\r\n\p{L}\p{N}] admits a mark, but a mark there is followed by the
 // letter run anyway, which takes it too. So that regex is this one with every mark read as a letter, and
-// Qwen2's with every mark read as "other": uchar_at maps UCLS_M by the tokenizer's variant (marks35)
+// Qwen2's with every mark read as "other": uchar_at maps UCLS_M by the tokenizer's variant (the tokenizer's pre kind)
 
 typedef struct { uint32_t cp; int len; int cls; } UChar;
 
@@ -438,6 +441,137 @@ static const unsigned char *pretok_next(const unsigned char *p, const unsigned c
     while (r < end) {
         UChar w = uchar_at(r, end, m35);
         if (w.cls != UCLS_WS) break;
+        if (w.cp == '\r' || w.cp == '\n') last_nl = r + w.len;
+        last_start = r;
+        r += w.len;
+    }
+    if (last_nl) return last_nl;
+    if (r == end || last_start == p) return r;
+    return last_start;
+}
+
+// --- pre-tokenizer: Inkling-2's Split regex (tokenizer.json, behavior Isolated; no normalizer at all)
+//   [^\r\n\p{L}\p{N}]?[U]*[Lw]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?                       (alt1)
+//   |[^\r\n\p{L}\p{N}]?[U]+[Lw]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?                      (alt2)
+//   |\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+
+// with U = [\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}] and Lw = [\p{Ll}\p{Lm}\p{Lo}\p{M}]. Classes (unicode_ink.h, probed from HF):
+// L = Ll (only in Lw), U = Lu Lt (only in U), B = Lm Lo (in both), M = marks (in both; also "other" for the punctuation
+// run, and the optional prefix), N, S = \s, O = other. The backtracking order of the engine is: alt1 with the prefix, alt1
+// without, alt2 with, alt2 without. Verified against HF (tests: -m tokenize on the golden corpus, tools/gen_unicode_tables.py --ink)
+
+static inline int ink_cls_of(uint32_t cp) {
+    if (cp < 0x80) {
+        if (cp >= 'a' && cp <= 'z') return IK_L;
+        if (cp >= 'A' && cp <= 'Z') return IK_U;
+        if (cp >= '0' && cp <= '9') return IK_N;
+        if (cp == ' ' || (cp >= '\t' && cp <= '\r')) return IK_S;
+        return IK_O;
+    }
+    int lo = 0, hi = IK_NRANGES - 1;
+    while (lo <= hi) {
+        int mid = (lo + hi) >> 1;
+        if (cp < ik_lo[mid]) hi = mid - 1;
+        else if (cp > (ik_hi_cls[mid] & 0xffffff)) lo = mid + 1;
+        else return ik_hi_cls[mid] >> 24;
+    }
+    return IK_O;
+}
+
+typedef struct { uint32_t cp; int len; int cls; } IkChar;
+
+static inline IkChar ink_at(const unsigned char *p, const unsigned char *end) {
+    // (an invalid byte is U+FFFD: one "other" character)
+    IkChar c;
+    c.cp = utf8_cp(p, end, &c.len);
+    c.cls = ink_cls_of(c.cp);
+    return c;
+}
+
+static inline int ink_is_u(int k) { return k == IK_U || k == IK_B || k == IK_M; }
+static inline int ink_is_w(int k) { return k == IK_L || k == IK_B || k == IK_M; }
+static inline int ink_is_punct(int k) { return k == IK_O || k == IK_M; }
+
+static const unsigned char *ink_alt1(const unsigned char *i, const unsigned char *end) {
+    // U* Lw+ starting at i: the end of the match, or NULL
+    const unsigned char *k = i, *lastb = NULL; // lastb: the last B/M character of the U run
+    while (k < end) {
+        IkChar c = ink_at(k, end);
+        if (!ink_is_u(c.cls)) break;
+        if (c.cls != IK_U) lastb = k;
+        k += c.len;
+    }
+    if (k < end && ink_at(k, end).cls == IK_L) { // Lw+ from k
+        for (;;) {
+            if (k >= end) return k;
+            IkChar c = ink_at(k, end);
+            if (!ink_is_w(c.cls)) return k;
+            k += c.len;
+        }
+    }
+    // U* backtracks: Lw+ takes the last B/M character of the run (it ends the match; its length is its own)
+    return lastb ? lastb + ink_at(lastb, end).len : NULL;
+}
+
+static const unsigned char *ink_alt2(const unsigned char *i, const unsigned char *end) {
+    // U+ Lw* starting at i (only reached when alt1 matches nowhere here): the end of the match, or NULL
+    const unsigned char *k = i;
+    while (k < end) {
+        IkChar c = ink_at(k, end);
+        if (!ink_is_u(c.cls)) break;
+        k += c.len;
+    }
+    if (k == i) return NULL;
+    while (k < end) {
+        IkChar c = ink_at(k, end);
+        if (!ink_is_w(c.cls)) break;
+        k += c.len;
+    }
+    return k;
+}
+
+static inline const unsigned char *ink_contr(const unsigned char *e, const unsigned char *end) {
+    if (e < end && *e == '\'') {
+        int n = contraction_len(e + 1, end);
+        if (n) return e + 1 + n;
+    }
+    return e;
+}
+
+static const unsigned char *pretok_next_ink(const unsigned char *p, const unsigned char *end) {
+    // end of the regex match starting at p (p < end)
+    IkChar c = ink_at(p, end);
+    const unsigned char *q = p + c.len, *e;
+    int pref = c.cls == IK_O || c.cls == IK_M || (c.cls == IK_S && c.cp != '\r' && c.cp != '\n');
+    int lett = c.cls == IK_L || c.cls == IK_U || c.cls == IK_B || c.cls == IK_M;
+    for (int alt = 1; alt <= 2; alt++) {
+        if (pref && q < end && (e = alt == 1 ? ink_alt1(q, end) : ink_alt2(q, end))) return ink_contr(e, end);
+        if (lett && (e = alt == 1 ? ink_alt1(p, end) : ink_alt2(p, end))) return ink_contr(e, end);
+    }
+    if (c.cls == IK_N) { // \p{N}{1,3}
+        e = q;
+        for (int k = 1; k < 3 && e < end; k++) {
+            IkChar d = ink_at(e, end);
+            if (d.cls != IK_N) break;
+            e += d.len;
+        }
+        return e;
+    }
+    // ' ?[^\s\p{L}\p{N}]+[\r\n/]*'
+    e = c.cp == ' ' ? q : p;
+    if (e < end && ink_is_punct(ink_at(e, end).cls)) {
+        while (e < end) {
+            IkChar d = ink_at(e, end);
+            if (!ink_is_punct(d.cls)) break;
+            e += d.len;
+        }
+        while (e < end && (*e == '\r' || *e == '\n' || *e == '/')) e++;
+        return e;
+    }
+    // c is whitespace: \s*[\r\n]+ | \s+(?!\S) | \s+, as pretok_next
+    const unsigned char *last_nl = NULL, *last_start = p, *r = p;
+    while (r < end) {
+        IkChar w = ink_at(r, end);
+        if (w.cls != IK_S) break;
         if (w.cp == '\r' || w.cp == '\n') last_nl = r + w.len;
         last_start = r;
         r += w.len;
@@ -712,7 +846,7 @@ static int encode_segment(const Tokenizer *t, const unsigned char *p, const unsi
                           int *n_tokens) {
     // text between added tokens: NFC, pre-tokenize, then BPE each chunk; 0 if out of memory
     unsigned char *norm = NULL;
-    const unsigned char *q = nfc_check(p, end);
+    const unsigned char *q = t->pre == TOK_PRE_INKLING2 ? end : nfc_check(p, end); // (Inkling-2: no normalizer)
     if (q < end) {
         int n;
         norm = nfc_normalize(p, q, end, &n);
@@ -724,8 +858,16 @@ static int encode_segment(const Tokenizer *t, const unsigned char *p, const unsi
         end = norm + n;
     }
     while (p < end) {
-        q = pretok_next(p, end, t->marks35);
-        bpe_chunk(t, p, (int)(q - p), s, tokens, n_tokens);
+        if (t->pre == TOK_PRE_INKLING2) {
+            q = pretok_next_ink(p, end);
+            // ignore_merges: a chunk that is a token is that token (51 tokens no merge produces)
+            int id = vocab_lookup(t, p, (int)(q - p));
+            if (id >= 0) tokens[(*n_tokens)++] = id;
+            else bpe_chunk(t, p, (int)(q - p), s, tokens, n_tokens);
+        } else {
+            q = pretok_next(p, end, t->pre == TOK_PRE_QWEN35);
+            bpe_chunk(t, p, (int)(q - p), s, tokens, n_tokens);
+        }
         p = q;
     }
     free(norm);

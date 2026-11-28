@@ -249,7 +249,7 @@ static void gguf_config_ink(const Gguf *g, Config *c, float *rope_theta, int *ro
     for (int i = 0; i < 5; i++) {
         snprintf(key, sizeof(key), "inkling2_loop.%s", names[i]);
         if (!gguf_get_int(g, key, &v[i])) gguf_fail(g, "metadata %s missing", key);
-        if (v[i] < 1 || v[i] > (1 << 20)) gguf_fail(g, "metadata %s out of range", key);
+        if (v[i] < 1 || v[i] > (i == 0 ? 4096 : (1 << 20))) gguf_fail(g, "metadata %s out of range", key);
     }
     if (v[3] != v[4]) gguf_fail(g, "attention key_length != value_length is not supported%s", NULL);
     const char *hk[2] = { "attention.head_count", "attention.head_count_kv" };
@@ -266,6 +266,8 @@ static void gguf_config_ink(const Gguf *g, Config *c, float *rope_theta, int *ro
         hv[i] = p[0];
     }
     if (hv[0] % hv[1]) gguf_fail(g, "head_count is not a multiple of head_count_kv%s", NULL);
+    if (hv[0] > (1 << 20) / v[3] || hv[1] > (1 << 20) / v[3])
+        gguf_fail(g, "head_count x head dimension is too large%s", NULL);
     for (int i = 0; i < 2; i++) { // (the sliding layers' key / value lengths, if present: the same)
         snprintf(key, sizeof(key), "inkling2_loop.attention.%s_length_swa", i ? "value" : "key");
         int64_t swa;

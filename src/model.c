@@ -389,6 +389,7 @@ static void ink_config(RqModel *m) {
     ink->conv_k = ink_int(g, "shortconv.l_cache", 2, 8);
     ink->blk_size = ink_int(g, "attn_res.block_size", 1, L);
     ink->d_rel = ink_int(g, "attention.relative_length", 1, 1 << 16);
+    if (m->config.n_heads > (1 << 20) / ink->d_rel) gguf_fail(g, "attention.relative_length x head_count is too large%s", NULL);
     ink->rel_ext = ink_int(g, "attention.relative_extent", 1, 1 << 20);
     ink->loop_start = ink_int(g, "loop.start", 0, L - 1);
     ink->loop_end = ink_int(g, "loop.end", ink->loop_start + 1, L);
@@ -1508,6 +1509,7 @@ static void load_tokenizer_only(RqModel *m, const char *path, Loader *ld) {
         m->gguf.err = e;
         gguf_parse(&m->gguf);
         gguf_config(&m->gguf, &m->config, &m->rope_theta, &m->rope_dim, &m->hy);
+        ink_config(m); // (also marks tokenizer-only models as Inkling for RqModelInfo)
         m->chat = gguf_chat_variant(&m->gguf);
         m->samp_set = gguf_sampling(&m->gguf, &m->samp_temp, &m->samp_topp, &m->samp_topk);
         build_tokenizer_gguf(&m->tok, &m->gguf, m->config.vocab_size);
@@ -2048,6 +2050,7 @@ int rq_dequant_rows(const RqModel *m, const char *name, size_t nlen, long r0, lo
 int rq_repack_info(const RqModel *m, RqRepackInfo *ri) {
     memset(ri, 0, sizeof(*ri));
     if (!m || !m->has_weights) return RQ_ERR_STATE;
+    if (m->ink) return RQ_ERR_ARG; // (no forward passes to time yet; its weights are not prep_mats roles)
     ri->available = iq_repack_type(GGML_IQ3_S) != GGML_IQ3_S;
     ri->weights = m->mem.weights;
     static const int types[RQ_REPACK_TYPES] = { GGML_IQ3_S, GGML_IQ3_XXS, GGML_IQ1_S, GGML_IQ1_M };

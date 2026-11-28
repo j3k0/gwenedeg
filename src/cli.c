@@ -787,6 +787,9 @@ static void repack_report(const char *path, RqModelOpts o) {
     o.repack = 0;
     RqModel *m = rq_model_load(path, &o, err, sizeof(err));
     if (!m) die(err);
+    RqModelInfo ri_info;
+    rq_model_info(m, &ri_info);
+    if (ri_info.inkling) { rq_model_free(m); die("--repack-info: inkling2_loop has no forward pass to time yet"); }
     RqRepackInfo ri;
     double c1, c4, w0 = 0, t1, t4, w;
     rq_repack_info(m, &ri);
@@ -1017,6 +1020,9 @@ int main(int argc, char *argv[]) {
         RqModelOpts o = { 0, 1, 0 };
         RqModel *m = rq_model_load(checkpoint_path, &o, err, sizeof(err));
         if (!m) die(err);
+        RqModelInfo mi;
+        rq_model_info(m, &mi);
+        if (mi.inkling && !strcmp(mode, "render")) die("inkling2_loop: -m render is not wired yet (use -m tokenize)");
         enable_thinking = thinking_default(m, enable_thinking, thinking_given, effort, effort_given, 0);
         // (-m render: the library's rendering for -r as given, e.g. Thinking-2507 with thinking off as gwenedeg serve
         // renders a constrained request; the chat forces the variant's mode: thinking_for)

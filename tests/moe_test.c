@@ -202,6 +202,7 @@ typedef struct {
     float *q8s[3];
     size_t rows[3], cols[3];
     int is_q8;         // 1: the experts are prepared int8 rows (0: F32 rows in the "file")
+    int widen;         // (the spec's: the op dequantizes its blocks to F32 and dots in fp32)
     float *shf[3];     // the shared expert's prepared F32 rows
 } Model;
 
@@ -219,6 +220,7 @@ static void model_make(Model *m, int dim, int ffn, int E, int K, int fused, int 
     s->route_scale = situ ? 8.0f : 1.0f;
     s->situ_beta = 4.0f; s->situ_lin_beta = 25.0f;
     m->is_q8 = is_q8;
+    m->widen = 0; // (a widen spec sets it after model_make: the spec's gu / down widen)
     m->router = malloc((size_t)E * dim * sizeof(float));
     for (int i = 0; i < E * dim; i++) m->router[i] = rf();
     s->router = m->router;
@@ -339,13 +341,17 @@ REF_EXACT static void ref_mat(const Model *m, int w, int e, const float *h, floa
     size_t k = m->cols[w];
     int8_t hq[8192];
     float hs[256];
-    if (m->is_q8) t_quantize(hq, hs, h, (int)k);
+    if (m->is_q8 && !m->widen) t_quantize(hq, hs, h, (int)k);
     for (size_t i = 0; i < m->rows[w]; i++) {
+        size_t r = (size_t)e * m->rows[w] + i;
         if (!m->is_q8)
-            t_f32_rows(out + i, m->f32[w] + ((size_t)e * m->rows[w] + i) * k, h, (int)k, 0, 1);
-        else
-            out[i] = t_dot8(m->q8[w] + ((size_t)e * m->rows[w] + i) * k, m->q8s[w] + ((size_t)e * m->rows[w] + i) * (k / 32),
-                            hq, hs, (int)k);
+            t_f32_rows(out + i, m->f32[w] + r * k, h, (int)k, 0, 1);
+        else if (m->widen) { // (widen: the int8 row dequantized to F32, then the fp32 dot - the op's arithmetic)
+            static float wrow[8192];
+            for (size_t j = 0; j < k; j++) wrow[j] = (float)m->q8[w][r * k + j] * m->q8s[w][r * (k / 32) + j / 32];
+            t_f32_rows(out + i, wrow, h, (int)k, 0, 1);
+        } else
+            out[i] = t_dot8(m->q8[w] + r * k, m->q8s[w] + r * (k / 32), hq, hs, (int)k);
     }
     (void)s;
 }
@@ -424,6 +430,12 @@ static int run_op(const MoeSpec *s, MoeWork *wk, MoeIn *in, float *out, int ldo,
 }
 
 // ---- the drivers
+
+static int same_or_nan(float a, float b) {
+    // equal bits, or both NaN (random block bytes can produce a NaN, whose sign is not a value: the two paths build
+    // it from different expressions)
+    return memcmp(&a, &b, 4) == 0 || (a != a && b != b);
+}
 
 static int all_equal(const float *a, const float *b, int n) { return memcmp(a, b, (size_t)n * sizeof(float)) == 0; }
 
@@ -639,6 +651,9 @@ static int bench(void) {
         m.s.down.w = (QuantizedTensor) { .b = blk[1], .type = tdn };
         printf("\n%s  (%zu MB of blocks)\n", cfgs[c].name, ((size_t)E * rows[0] * (cols[0] / lq_unit(tgu)) * lq_block_bytes(tgu) +
                                                              (size_t)E * rows[1] * (cols[1] / lq_unit(tdn)) * lq_block_bytes(tdn)) >> 20);
+        for (int widen = 1; widen >= 0; widen--) { // (1: the Inkling spec's arithmetic - dequantize a block once, dot
+            m.s.gu.widen = m.s.down.widen = widen; //  in fp32; 0: the engine's int8 kernels on repacked blocks)
+        printf("  %s\n", widen ? "block dequantized to F32 + fp32 dot (what Inkling runs)" : "engine int8 kernels (widen = 0)");
         printf("  %4s %9s %9s %8s %9s %9s\n", "rows", "old (s)", "op 1t (s)", "speedup", "op 4t (s)", "vs old 4t");
         for (int nb = 1; nb <= 128; nb = nb == 1 ? 8 : nb == 8 ? 32 : nb * 4) {
             size_t ld = moe_ld(DIM);
@@ -700,6 +715,7 @@ static int bench(void) {
             free(xf);
             free(c16);
             free(out);
+        }
         }
         for (int w = 0; w < 2; w++) free(blk[w]);
         model_free(&m);
@@ -910,6 +926,15 @@ int main(int argc, char **argv) {
         model_make(&m, 64, 32, 4, 4, 1, 0, 0, 0, 0, 1, 1);
         check_spec(&m, 9, "f32-fused-kE");
         model_free(&m);
+        // (widen: the prepared int8 rows dequantized to F32 per 16-row block and dotted in fp32 - Inkling's arithmetic,
+        // which must be the per-row dequantize-then-dot bits for every row)
+        model_make(&m, 96, 64, 12, 3, 1, 1, 1, 1, 1, 1, 0);
+        m.s.gu.widen = m.s.down.widen = 1;
+        m.widen = 1;
+        check_spec(&m, 1, "widen-fused-sh");
+        check_spec(&m, 7, "widen-fused-sh");
+        check_spec(&m, 64, "widen-fused-sh");
+        model_free(&m);
     }
     if (fails) { fprintf(stderr, "moe_test: %d failures (the op)\n", fails); return 1; }
     printf("moe_test: the op ok\n");
@@ -948,6 +973,63 @@ int main(int argc, char **argv) {
             char tag[64];
             snprintf(tag, sizeof(tag), "kernels-%s-%d", iq_type(type) ? "iq" : "k", type);
             check_rows_only(&m, nb, tag);
+            // the Inkling arithmetic on the same blocks: the op dequantizes a 16-row block once and dots in fp32 -
+            // identical, bit for bit, to dequantizing every row and dotting it (the old per-row path), for every row
+            {
+                int dim2 = dim, nb2 = 4;
+                size_t ld2 = moe_ld(dim2);
+                float *x2 = calloc((size_t)nb2 * ld2, sizeof(float)), *o2 = calloc((size_t)nb2 * ld2, sizeof(float));
+                for (size_t i = 0; i < (size_t)nb2 * ld2; i++) x2[i] = i % ld2 < (size_t)dim2 ? rf() : 0.0f;
+                m.s.gu.widen = m.s.down.widen = 1;
+                m.widen = 1;
+                MoeIn in2 = { .x32 = x2, .ldx32 = (int)ld2, .xq = &(QuantizedTensor) { 0 }, .ldxq = (int)ld2,
+                              .corr = NULL, .xf = NULL, .c16 = NULL };
+                MoeWork wk2;
+                if (moe_work_alloc(&wk2, &m.s, nb2) && run_op(&m.s, &wk2, &in2, o2, (int)ld2,1)) {
+                    for (int b = 0; b < nb2; b++) { // the old path, row by row
+                        float ref2[4096], y2[4096], gu2[4096], h2[2048], wrow[4096];
+                        int D = m.s.dim, I = m.s.ffn;
+                        size_t gb_r = moe_file_row_bytes(type, D), db_r = moe_file_row_bytes(type, I);
+                        for (int i = 0; i < D; i++) ref2[i] = 0;
+                        float lg2[MOE_EXPERTS_MAX];
+                        moe_router_row(&m.s, x2 + (size_t)b * ld2, lg2);
+                        int idx2[64];
+                        float wt2[64];
+                        moe_select(&m.s, lg2, idx2, wt2);
+                        for (int j = 0; j < m.s.n_used; j++) {
+                            int e = idx2[j];
+                            const uint8_t *g = blk[0] + (size_t)e * 2 * I * gb_r;
+                            for (int i = 0; i < 2 * I; i++) {
+                                iq_dequant_row(type, g + (size_t)i * gb_r, D, wrow);
+                                gu2[i] = moe_f32_dot(wrow, 0, x2 + (size_t)b * ld2, D);
+                            }
+                            for (int i = 0; i < I; i++) h2[i] = moe_act1(&m.s, gu2[i], gu2[I + i]);
+                            const uint8_t *d = blk[2] + (size_t)e * D * db_r;
+                            for (int i = 0; i < D; i++) {
+                                iq_dequant_row(type, d + (size_t)i * db_r, I, wrow);
+                                y2[i] = moe_f32_dot(wrow, 0, h2, I);
+                            }
+                            for (int i = 0; i < D; i++) ref2[i] = ref2[i] + wt2[j] * y2[i];
+                        }
+                        int nd2 = 0;
+                        for (int i = 0; i < D; i++)
+                            if (!same_or_nan(ref2[i], o2[(size_t)b * ld2 + i])) nd2++;
+                        if (nd2) {
+                            for (int i = 0; i < D; i++)
+                                if (!same_or_nan(ref2[i], o2[(size_t)b * ld2 + i]))
+                                    fprintf(stderr, "    i %d op %.9g ref %.9g\n", i, o2[(size_t)b * ld2 + i], ref2[i]);
+                            fprintf(stderr, "  %s widen row %d: %d/%d values differ\n", tag, b, nd2, D);
+                            OK(0);
+                        }
+                    }
+                } else {
+                    fprintf(stderr, "FAIL %s: widen job\n", tag);
+                    fails++;
+                }
+                moe_work_free(&wk2);
+                free(x2);
+                free(o2);
+            }
             for (int w = 0; w < 3; w++) free(blk[w]);
             model_free(&m);
         }

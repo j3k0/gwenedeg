@@ -195,15 +195,16 @@ $(B)/iq64_test: tests/kernels/iq64_test.c src/kernels_avx512.h src/iquants.h src
 	$(CC) $(CFLAGS) -fopenmp $< -o $@
 iq64-test: $(B)/iq64_test
 	$(B)/iq64_test
-# (-O2 -march=native, not -Ofast: the harness states the op's pieces as literal expressions, which -Ofast would
-# contract in the *test's* copy. The engine's -Ofast builds are covered by ink_fwd_check.py and compare_bins.sh.)
+# (-O2 -march=native -ffp-contract=off, not -Ofast: the harness states the op's pieces and its references as literal
+# expressions, which -Ofast (or -O2's default ffp-contract=fast) would fuse in the *test's* copy and the op's pinned
+# attribute would not. The engine's -Ofast builds are covered by ink_fwd_check.py and compare_bins.sh.)
 # The MoE FFN op (src/moe.h, INK.3): the knobs, the pieces, the expert rows' preparation (F32 / BF16 / Q8_0 and
 # IQ4_NL / Q2_0 / IQ3_S / IQ3_XXS / IQ4_XS), and the three paths' bit-exactness (-b 1 == -b nb, 1-3 threads) on its
 # own harness, then the same op against tests/moe_test.py's numpy reference (OMP_NUM_THREADS threads)
 $(B)/moe_test: tests/moe_test.c src/moe.h src/threads.c src/threads.h src/kquants.h src/iquants.h src/iq_grids.h \
 		src/kernels_avx512.h src/kernels_neon.h
 	@mkdir -p $(@D)
-	$(CC) -O2 -march=native $(CPPFLAGS) -Wno-parentheses -DMOE_REAL_KERNELS $< src/threads.c $(LDLIBS) -o $@
+	$(CC) -O2 -march=native -ffp-contract=off $(CPPFLAGS) -Wno-parentheses -DMOE_REAL_KERNELS $< src/threads.c $(LDLIBS) -o $@
 $(B)/moe_ink_test: tests/moe_ink_test.c src/moe.h src/inkling_model.h src/internal.h $(LIB:%=$(B)/native/%.o)
 	@mkdir -p $(@D)
 	$(CC) -O2 $(CPPFLAGS) -Wno-parentheses $< $(LIB:%=$(B)/native/%.o) $(LDLIBS) -o $@

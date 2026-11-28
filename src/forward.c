@@ -2903,6 +2903,8 @@ static void trl_scratch(const RqModel *m, int nb, size_t *ks, size_t *ds) {
 
 typedef struct { RqCtx *c; RqSeq *s; int pos; float *logits, *hidden; } DecodeJob;
 
+#include "layers.h"
+
 // phases of a decode job: per layer 4 (qkv + attention, wo, w1 + w3, w2), the classifier, the KV
 // tile pre-fault every ATT_T positions (an MTP view: + its eh_proj GEMV); dependency counters: per (layer, kv head) its
 // qkv items done, and its attention blocks done
@@ -3130,11 +3132,7 @@ static void decode_worker(void *arg, int tid, int nt) {
             else
                 matvec_rows(c->xb, &c->aq, c->aq_corr, c->aq_xf, c->aq_c16, w->wo + al, all_heads_dim, lo * 16, hi * 16);
         PH_EPILOGUE
-            for (int i = 0; i < dim; i++)
-                c->x[i] += c->xb[i];
-            rmsnorm(c->xb, c->x, w->rms_ffn_weight + l * dim, dim);
-            quantize_act(m, &c->xq, c->xb, dim);
-            matvec_prep(c->xq_corr, c->xq_xf, c->xq_c16, &c->xq, 0, dim);
+            glue_ffn_norm_dec(c, w, l);
         PH_END
 
         // Now for FFN in PyTorch we have: self.w2(F.silu(self.w1(x)) * self.w3(x)): per item,
@@ -3145,12 +3143,7 @@ static void decode_worker(void *arg, int tid, int nt) {
         }
         PH_BEGIN(hidden / ff, 1)
         for (int i0 = lo * ff; i0 < hi * ff; i0 += ff) {
-            matvec_rows(c->hb, &c->xq, c->xq_corr, c->xq_xf, c->xq_c16, w->w1 + l, dim, i0, i0 + ff);
-            matvec_rows(c->hb2, &c->xq, c->xq_corr, c->xq_xf, c->xq_c16, w->w3 + l, dim, i0, i0 + ff);
-            swiglu(c->hb + i0, c->hb2 + i0, ff);
-            QuantizedTensor hg = qsub(&c->hq, i0);
-            quantize_act(m, &hg, c->hb + i0, ff);
-            matvec_prep(c->hq_corr, c->hq_xf, c->hq_c16, &c->hq, i0, ff);
+            ffn_dense_gate_dec(c, w, l, i0, ff);
         }
         PH_END_NOEPI
 
@@ -3249,17 +3242,6 @@ int rq_decode_hidden(RqCtx *c, RqSeq *s, int token, float **logits, float *hidde
 }
 
 // ---------------------------------------------------------------------------------- batched passes
-
-static inline QuantizedTensor qrow(QuantizedTensor *t, int b, int ld) {
-    // row b of a batch of quantized rows with row stride ld (a multiple of GS)
-    return (QuantizedTensor) { .q = t->q + (size_t)b * ld, .s = t->s + (size_t)b * ld / GS, .p = NULL };
-}
-
-static void act_prep_row(QuantizedTensor *xq, int k, int32_t *corr, float *xf, int32_t *c16, int b) {
-    // the GEMM activation prep of quantized row b (k values; the Gemm strides): matvec_prep
-    matvec_prep(corr + (size_t)b * (k / GS), xf ? xf + (size_t)b * (k / GS) : NULL, c16 ? c16 + (size_t)b * (k / 16) : NULL,
-                xq, 0, k);
-}
 
 // A batched pass: n rows in segments (rows of one sequence at consecutive positions), planned by
 // rq_forward_batch into the context's row / tile / row-block / logits-row arrays
@@ -3598,15 +3580,8 @@ static void prefill_worker(void *arg, int tid, int nt) {
 
         // residual, ffn rmsnorm, quantize
         PH_BEGIN(n, rch)
-        for (int b = lo; b < hi; b++) {
-            float *x = c->x_b + (size_t)b * dim, *xb = c->xb_b + (size_t)b * xs;
-            QuantizedTensor xq = qrow(&c->xq_b, b, xs);
-            for (int i = 0; i < dim; i++)
-                x[i] += xb[i];
-            rmsnorm(xb, x, w->rms_ffn_weight + l * dim, dim);
-            quantize_act(m, &xq, xb, dim);
-            act_prep_row(&xq, dim, c->bq_corr, c->bq_xf, c->bq_c16, b);
-        }
+        for (int b = lo; b < hi; b++)
+            glue_ffn_norm_pf(c, w, l, b);
         PH_END_NOEPI
         PPROF(PF_NORM);
 
@@ -3627,12 +3602,8 @@ static void prefill_worker(void *arg, int tid, int nt) {
         PPROF(PF_FFN13);
 
         PH_BEGIN(n, rch)
-        for (int b = lo; b < hi; b++) {
-            QuantizedTensor hq = qrow(&c->hq_b, b, hidden);
-            swiglu(c->hb_b + (size_t)b * hidden, c->hb2_b + (size_t)b * hidden, hidden);
-            quantize_act(m, &hq, c->hb_b + (size_t)b * hidden, hidden);
-            act_prep_row(&hq, hidden, c->bh_corr, c->bh_xf, c->bh_c16, b);
-        }
+        for (int b = lo; b < hi; b++)
+            ffn_dense_act_pf(c, b);
         PH_END_NOEPI
         PPROF(PF_SWIGLU);
 
@@ -4157,16 +4128,7 @@ static void batch_decode_worker(void *arg, int tid, int nt) {
         }
         PH_BEGIN(hidden / ff, 1)
         for (int i0 = lo * ff; i0 < hi * ff; i0 += ff) {
-            rows_mm(c, w->w1 + l, c->hb_b, hidden, &c->xq_b, xs, c->bq_corr, c->bq_xf, c->bq_c16, n, dim, i0, i0 + ff);
-            rows_mm(c, w->w3 + l, c->hb2_b, hidden, &c->xq_b, xs, c->bq_corr, c->bq_xf, c->bq_c16, n, dim, i0, i0 + ff);
-            for (int b = 0; b < n; b++) {
-                float *hb = c->hb_b + (size_t)b * hidden;
-                swiglu(hb + i0, c->hb2_b + (size_t)b * hidden + i0, ff);
-                QuantizedTensor hr = qrow(&c->hq_b, b, hidden), hg = qsub(&hr, i0);
-                quantize_act(m, &hg, hb + i0, ff);
-                matvec_prep(c->bh_corr + (size_t)b * (hidden / GS), c->bh_xf ? c->bh_xf + (size_t)b * (hidden / GS) : NULL,
-                            c->bh_c16 ? c->bh_c16 + (size_t)b * (hidden / 16) : NULL, &hr, i0, ff);
-            }
+            ffn_dense_gate_bd(c, w, l, n, i0, ff);
         }
         PH_END_NOEPI
         PPROF(PF_BDFFN13);

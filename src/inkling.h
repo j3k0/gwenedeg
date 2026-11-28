@@ -434,7 +434,7 @@ struct InkMoeOp {
     MoeSpec spec;         // the layer's spec (moe_spec_inkling, rebuilt per application)
     MoeWork wk;           // the op's buffers (moe_work_alloc; nb rows)
     RqSync sync;          // the op's phases, run single-threaded from inside one worker phase
-    int init, nb, dim;    // sizeof the op's buffers
+    int init, nb, dim;    // sizeof the op's buffers (nb: rows allocated)
     float *ffi;           // [nb][dim] the rows' FFN inputs (the normed mixes)
     QuantizedTensor fq;   // [nb][dim] the same, quantized per GS (the expert matmuls' activations)
     int32_t *fcorr; float *fxf; int32_t *fc16;
@@ -497,11 +497,16 @@ static int ink_moe_run(InkMoeOp *M, RqCtx *c, const InkLayer *L, int l, int nb, 
     if (!moe_spec_ok(&M->spec))
         return RQ_ERR_STATE;
     int nph = moe_phases(&M->spec);
-    if (M->wk.nb < nb) {
+    // the op's buffers: (re)allocated when this pass needs more rows, or a layer's shapes differ from the ones they
+    // were sized for. wk.nb is then set to *this* run's rows: a pass after a longer chunk (a decode step after a
+    // prefill) must not process the stale rows the bigger buffer still holds.
+    if (!M->wk.nb || M->nb < nb || M->wk.dim != dim || M->wk.ffn != M->spec.ffn || M->wk.K != M->spec.n_used ||
+        M->wk.E != M->spec.n_experts || M->wk.nsh != (M->spec.sh ? 1 : 0)) {
         moe_work_free(&M->wk);
         if (!moe_work_alloc(&M->wk, &M->spec, nb))
             return RQ_ERR_NOMEM;
     }
+    M->wk.nb = nb;
     if (!M->sync.nph || M->sync.nph < nph) { // (the phase counters: sized for the op's phases, one thread)
         rq_sync_free(&M->sync);
         memset(&M->sync, 0, sizeof(M->sync));

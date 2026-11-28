@@ -507,3 +507,190 @@ static void attn_pf(RqCtx *c, TransformerWeights *w, const AttnSpec *ts, int al,
     PPROF(PF_WO);
     *kp = k_;
 }
+
+// DeltaNet, batch decode: the original single phase verbatim. cb = a * ncl selects the same dependency
+// counters; every segment's rows retain their order in dn_prep and dn_rec_run. Row quantization remains in
+// batch_decode_worker, after this op and before ssm_out, as before.
+static void dn_bd(RqCtx *c, TransformerWeights *w, int li, int ss, int a, int ncl, int tid, BatchDecJob *job,
+                  int *kp) {
+    const RqModel *m = c->m;
+    const Config *p = &m->config;
+    const Hybrid *hy = &m->hy;
+    RqSync *S = &c->sync;
+    const PfSeg *seg = c->seg;
+    int n = job->n, k_ = *kp;
+    int dim = p->dim, xs = m->xs, lw = hy->on ? lin_width(hy) : 0;
+    int cb = a * ncl;
+    // Qwen3.5's linear attention over all rows, as decode_worker's: item 0 alpha / beta (counter cb), then per
+    // value head its v / z rows (h < nk: and key head h's q / k rows) and, per row, dn_prep (counter cb + 1 + h),
+    // then per (head, block) dn_rec (after the preps of h and h % nk) over the rows (each on its sequence), the
+    // last block of a head to finish runs dn_out on every row
+    // (the rows are quantized by the next phase)
+    int nblk = dn_nblk(hy);
+    int nab = ab_items(w->wa + li, w->wb + li, hy->nv); // (F32 alpha / beta: items 0 .. nab - 1 on the fp32 rows)
+    PH_BEGIN_DYN(nab + hy->nv + hy->nv * nblk, 1)
+    for (int it = lo; it < hi; it++) {
+        float *lb = c->lin_b;
+        if (it < nab) {
+            float *ab = lb + hy->conv_dim + hy->vdim;
+            if (nab == 1) {
+                rows_mm(c, w->wa + li, ab, lw, &c->xq_b, xs, c->bq_corr, c->bq_xf, c->bq_c16, n, dim, 0, hy->nv);
+                rows_mm(c, w->wb + li, ab + hy->nv, lw, &c->xq_b, xs, c->bq_corr, c->bq_xf, c->bq_c16, n, dim, 0, hy->nv);
+            } else {
+                int r0, r1, beta;
+                QuantizedTensor *t = (QuantizedTensor *)ab_item(w->wa + li, w->wb + li, hy->nv, it, &r0, &r1, &beta);
+                for (int b = 0; b < n && t->f; b++)
+                    f32_rows(ab + (size_t)b * lw + beta * hy->nv, t->f, c->xb_b + (size_t)b * xs, dim, r0, r1);
+                if (!t->f)
+                    rows_mm(c, t, ab + beta * hy->nv, lw, &c->xq_b, xs, c->bq_corr, c->bq_xf, c->bq_c16, n, dim, r0, r1);
+            }
+            rq_count(S, cb, 1);
+            continue;
+        }
+        int iv = it - (nab - 1); // (the items below numbered as with one alpha / beta item)
+        if (iv <= hy->nv) {
+            int h = iv - 1, i0 = h * hy->dv;
+            int r0[3] = { h * hy->dk, hy->nk * hy->dk + h * hy->dk, 2 * hy->nk * hy->dk + h * hy->dv }, rn[3] = { hy->dk, hy->dk, hy->dv };
+            for (int t = h < hy->nk ? 0 : 2; t < 3; t++)
+                rows_mm(c, w->wqkv + li, lb, lw, &c->xq_b, xs, c->bq_corr, c->bq_xf, c->bq_c16, n, dim, r0[t], r0[t] + rn[t]);
+            rows_mm(c, w->wz + li, lb + hy->conv_dim, lw, &c->xq_b, xs, c->bq_corr, c->bq_xf, c->bq_c16, n, dim, i0, i0 + hy->dv);
+            rq_wait_count(S, cb, nab);
+            for (int b = 0; b < n; b++) { // (a segment's rows in order: the conv state)
+                RqSeq *sq = seg[c->row_seg[b]].seq;
+                int pos = c->row_pos[b];
+                dn_prep(m, li, h, sq->ssm + (size_t)ss * m->ssm_layer, pos == 0, dn_ck(sq, ss, pos), lb + (size_t)b * lw);
+            }
+            rq_count(S, cb + 1 + h, 1);
+            continue;
+        }
+        int h = (iv - 1 - hy->nv) / nblk, jb = (iv - 1 - hy->nv) % nblk, i0 = h * hy->dv;
+        rq_wait_count(S, cb + 1 + h, 1);
+        if (h >= hy->nk) // (its key head's q / k)
+            rq_wait_count(S, cb + 1 + h % hy->nk, 1);
+        for (int i = 0; i < job->nseg; i++) { // (a segment's rows in order: the recurrence)
+            const PfSeg *sg = &seg[i];
+            RqSeq *sq = sg->seq;
+            dn_rec_run(m, h, jb, sq->ssm + (size_t)ss * m->ssm_layer, sg->pos0 == 0, lb + (size_t)sg->b0 * lw, lw,
+                       c->xb_b + (size_t)sg->b0 * xs + i0, xs, sg->n, &sq->ckw, (size_t)ss * m->ssm_layer);
+        }
+        if (rq_count(S, cb + 1 + hy->nv + h, 1) < nblk)
+            continue;
+        for (int b = 0; b < n; b++)
+            dn_out(m, li, h, lb + (size_t)b * lw, c->xb_b + (size_t)b * xs + i0);
+    }
+    PH_END_NOEPI
+    PPROF(PF_BDQKV);
+    // (the outputs are quantized per row by the next phase's items: xq_b is read by the items above)
+
+    *kp = k_;
+}
+
+// Qwen attention, batch decode: the original combined q/k/v + QK-norm/RoPE/store + attention phase,
+// including row-block splits, att_combine and the last-kv-head output quantization. cb = a * ncl and all
+// counters are unchanged. AttnSpec supplies the Qwen gate kind and the application's KV slot.
+static void attn_bd(RqCtx *c, TransformerWeights *w, const AttnSpec *ts, int al, int a, int ncl, int tid,
+                    BatchDecJob *job, int *kp) {
+    const RqModel *m = c->m;
+    const Config *p = &m->config;
+    RqSync *S = &c->sync;
+    const PfSeg *seg = c->seg;
+    int n = job->n, k_ = *kp;
+    int dim = p->dim, hd = p->head_dim, xs = m->xs, nkv = p->n_kv_heads, nh = p->n_heads;
+    int kv_dim = nkv * hd, kv_mul = nh / nkv, ahd = nh * hd;
+    int qh = m->qh, qd = nh * qh, rd = m->rope_dim;
+    // q / k / v items per kv head, qr rows each (Qwen3.5: a query head's rows are [q | gate], 2 hd)
+    int qr = hd % BD_QKV_ROWS ? hd : BD_QKV_ROWS, ng = (kv_mul * qh + 2 * hd) / qr;
+    int nrb = job->nrb, nat = job->split ? c->row_it0[nrb] : nrb; // attention items per kv head
+    size_t bs = (size_t)nkv * ATT_P * hd, pst = ATT_PSTRIDE(hd);
+    float *att = c->att_b + (size_t)tid * att_scores_floats((size_t)m->att_rows * kv_mul, c->att_nb);
+    float *part = c->att_pb + (size_t)tid * m->att_rows * kv_mul * c->att_nb * pst;
+    float *conv = c->att_conv + (size_t)tid * 2 * ATT_P * hd;
+    int cb = a * ncl; // this layer's dependency counters
+    uint64_t loff = ts->kv * (uint64_t)kv_dim; // (times the sequence's kv_len)
+    attn_spec_qwen_only(ts);
+    // q / k / v over all rows in items of qr weight rows (the kv head's query heads, its key head, its
+    // value head: ng items per kv head); the last of a kv head's items to finish runs its QK-norm +
+    // RoPE and the K / V stores of every row, then the attention items of that kv head may start
+    PH_BEGIN_DYN(nkv * ng + nkv * nat, 1)
+    for (int it = lo; it < hi; it++) {
+        // (the attention items of each kv head interleaved after the next head's q / k / v items instead:
+        // ~5-10% slower at 8 decode rows, 8 and 14 threads)
+        if (it < nkv * ng) {
+            int g = it / ng, r = (it % ng) * qr, nq = kv_mul * qh; // r: row offset in [q heads | k | v] of head g
+            if (r < nq)
+                rows_mm(c, w->wq + al, c->q_b, qd, &c->xq_b, xs, c->bq_corr, c->bq_xf, c->bq_c16, n, dim, g * nq + r, g * nq + r + qr);
+            else if (r < nq + hd)
+                rows_mm(c, w->wk + al, c->k_b, kv_dim, &c->xq_b, xs, c->bq_corr, c->bq_xf, c->bq_c16, n, dim, g * hd + r - nq,
+                        g * hd + r - nq + qr);
+            else
+                rows_mm(c, w->wv + al, c->v_b, kv_dim, &c->xq_b, xs, c->bq_corr, c->bq_xf, c->bq_c16, n, dim, g * hd + r - nq - hd,
+                        g * hd + r - nq - hd + qr);
+            if (rq_count(S, cb + g, 1) < ng)
+                continue;
+            for (int b = 0; b < n; b++) {
+                RqSeq *sq = seg[c->row_seg[b]].seq;
+                const float *cs = c->rope_b + (size_t)b * hd;
+                float *kr = c->k_b + (size_t)b * kv_dim + g * hd;
+                qk_norm_rope(c->q_b + (size_t)b * qd + g * nq, kv_mul, qh, w->q_norm_weights + al * hd, hd, cs, rd);
+                att_q_rot(sq->att, c->q_b + (size_t)b * qd + g * nq, kv_mul, qh, hd);
+                qk_norm_rope(kr, 1, hd, w->k_norm_weights + al * hd, hd, cs, rd);
+                kv_store(sq->att, (char *)sq->key_cache + seq_kvb(sq, loff * sq->kv_len, 0),
+                         (char *)sq->value_cache + seq_kvb(sq, loff * sq->kv_len, 1), c->row_pos[b], g, nkv, hd, kr,
+                         c->v_b + (size_t)b * kv_dim + g * hd);
+            }
+            rq_count(S, cb + nkv + g, 1);
+            continue;
+        }
+        // attention item: kv head g, row block u (rows b0..b1-1 of one segment, each row's kv_mul query heads
+        // in one call: the K / V read once for them), block j of its longest row if split
+        int a = it - nkv * ng, g = a / nat, i = a % nat, u = i, j = 0;
+        if (job->split) {
+            int lo_ = 0, hi_ = nrb; // the row block whose items hold i: row_it0[u] <= i < row_it0[u + 1]
+            while (hi_ - lo_ > 1) {
+                int mid = (lo_ + hi_) / 2;
+                if (c->row_it0[mid] <= i) lo_ = mid; else hi_ = mid;
+            }
+            u = lo_;
+            j = i - c->row_it0[u];
+        }
+        rq_wait_count(S, cb + nkv + g, 1);
+        RqSeq *sq = seg[c->rb_seg[u]].seq;
+        const char *kl = (const char *)sq->key_cache + seq_kvb(sq, loff * sq->kv_len, 0) + seq_kvb(sq, kv_tile(0, g, nkv, hd), 0);
+        const char *vl = (const char *)sq->value_cache + seq_kvb(sq, loff * sq->kv_len, 1) + seq_kvb(sq, kv_tile(0, g, nkv, hd), 1);
+        int b0 = c->rb_b0[u], b1 = c->rb_b1[u], nv = 0, nbk = (c->row_pos[b1 - 1] + 1 + ATT_P - 1) / ATT_P;
+        const float *qv[ATT_NV_MAX];
+        float *ov[ATT_NV_MAX], *pv[ATT_NV_MAX];
+        int npv[ATT_NV_MAX];
+        for (int b = b0; b < b1; b++)
+            for (int r = 0; r < kv_mul; r++, nv++) {
+                qv[nv] = c->q_b + (size_t)b * qd + (g * kv_mul + r) * qh;
+                ov[nv] = c->xb_b + (size_t)b * xs + (g * kv_mul + r) * hd;
+                pv[nv] = c->att_sp + ((size_t)b * nh + g * kv_mul + r) * job->nbmax * pst;
+                npv[nv] = c->row_pos[b] + 1;
+            }
+        if (job->split && nbk > 1) { // block j's partial results; the last block of (row block, kv head) combines
+            attention_part(sq->att, nv, qv, ov, pv, npv, j, j + 1, kl, vl, bs, hd, m->att_scale, att, conv);
+            if (rq_count(S, cb + 2 * nkv + n + u * nkv + g, 1) < nbk)
+                continue;
+            for (int r = 0; r < nv; r++) // (each row over its own blocks)
+                att_combine(ov[r], (npv[r] + ATT_P - 1) / ATT_P, pv[r], pst, hd);
+        } else {
+            attention_kv(sq->att, nv, qv, ov, npv, kl, vl, bs, hd, m->att_scale, att, part, conv);
+        }
+        att_o_unrot(sq->att, ov, nv, hd);
+        if (rq_count(S, cb + 2 * nkv + u, 1) < nkv)
+            continue;
+        // the row block's last kv head: its rows' attention output quantized for wo (xq_b: every qkv item is done)
+        for (int b = b0; b < b1; b++) {
+            QuantizedTensor xq = qrow(&c->xq_b, b, xs);
+            if (ts->gate == ATTN_GATE_QROWS)
+                for (int h = 0; h < nh; h++)
+                    attn_gate(c->xb_b + (size_t)b * xs + h * hd, c->q_b + (size_t)b * qd + h * qh + hd, hd);
+            quantize_act(m, &xq, c->xb_b + (size_t)b * xs, ahd);
+            act_prep_row(&xq, ahd, c->bq_corr, c->bq_xf, c->bq_c16, b);
+        }
+    }
+    PH_END_NOEPI
+    PPROF(PF_BDQKV);
+    *kp = k_;
+}

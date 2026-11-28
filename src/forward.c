@@ -959,7 +959,8 @@ void embed_row(float *x, const QuantizedTensor *t, int token, int dim) {
         return;
     }
     if (t->b && iq_type(t->type)) { // Q2_K, i-quants (Saluki: an IQ1_M token_embd): ggml's dequantization (iquants.h)
-        iq_dequant_row(t->type, t->b + (size_t)token * (dim / QK_K) * iq_block_bytes(t->type), dim, x);
+        // IQ4_NL / Q2_0 have 64-value units, not the other i-quants' 256-value super-blocks (review finding 1).
+        iq_dequant_row(t->type, t->b + (size_t)token * (dim / iq_unit(t->type)) * iq_block_bytes(t->type), dim, x);
         return;
     }
     if (t->b && t->type != GGML_Q8_0) {

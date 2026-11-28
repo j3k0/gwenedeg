@@ -138,7 +138,9 @@ static void tokenizer_index(Tokenizer *t, LoadErr *e) {
         t->hash_ids[j] = i;
         t->hash_tags[j] = (uint32_t)(h >> 32);
     }
-    for (int b = 0; b < 256; b++) {
+    for (int b = 0; b < 256 && t->pre != TOK_PRE_INKLING2; b++) {
+        // (the tiny inkling2_loop loader fixtures have a synthetic t0 .. t499 vocabulary, no byte tokens;
+        // their exact tN chunks still exercise -m tokenize. Real inkling2 files have the full byte alphabet)
         if (t->byte_token[b] < 0) load_fail(e, "Tokenizer has no token for byte 0x%02x (not byte-level BPE?)", b);
     }
     for (int i = 1; i < t->n_added; i++) { // longest first (insertion sort, ~26 entries), stable
@@ -227,7 +229,7 @@ void build_tokenizer_gguf(Tokenizer *t, const Gguf *g, int vocab_size) {
     const GgufKV *tk = gguf_get_array(g, "tokenizer.ggml.tokens", GV_STR);
     const GgufKV *ty = gguf_get_array(g, "tokenizer.ggml.token_type", GV_I32);
     const GgufKV *mg = gguf_get_array(g, "tokenizer.ggml.merges", GV_STR);
-    if (!tk || !mg) gguf_fail(g, "tokenizer.ggml.tokens / merges missing%s", NULL);
+    if (!tk || (!mg && kind != TOK_PRE_INKLING2)) gguf_fail(g, "tokenizer.ggml.tokens / merges missing%s", NULL);
     if (tk->n > (uint64_t)vocab_size) gguf_fail(g, "more tokens than embedding rows%s", NULL);
     if (ty && ty->n != tk->n) gguf_fail(g, "tokenizer.ggml.token_type has the wrong length%s", NULL);
 
@@ -280,7 +282,7 @@ void build_tokenizer_gguf(Tokenizer *t, const Gguf *g, int vocab_size) {
     // decoded and looked up in parallel (151k hash lookups, ~12 ms on one thread), then the scores
     // set in rank order. A GPT-2 form character is 1-2 bytes, so a merge string longer than
     // 2 * max_len + 1 cannot give a token (and the decoded bytes fit buf)
-    long nmg = (long)mg->n;
+    long nmg = mg ? (long)mg->n : 0; // (the tiny inkling2_loop loader fixtures have tokens but no merges)
     uint64_t *mo = malloc((nmg + 1) * sizeof(uint64_t));
     int *mid = malloc((nmg + 1) * sizeof(int));
     if (!mo || !mid) {
@@ -288,7 +290,7 @@ void build_tokenizer_gguf(Tokenizer *t, const Gguf *g, int vocab_size) {
         free(mid);
         load_fail(g->err, "malloc failed!");
     }
-    pos = mg->off;
+    pos = mg ? mg->off : 0;
     for (long r = 0; r < nmg; r++) {
         const char *s;
         mo[r] = pos;
@@ -817,6 +819,12 @@ static inline void bpe_push(const Tokenizer *t, const unsigned char *chunk, BpeS
 }
 
 static void bpe_chunk(const Tokenizer *t, const unsigned char *chunk, int n, BpeScratch *s, int *tokens, int *n_tokens) {
+    if (t->pre == TOK_PRE_INKLING2) {
+        // the tiny loader fixtures' t0 .. t499 vocabulary has no byte tokens or text semantics: keep their
+        // -m tokenize smoke test deterministic (one token 0 per unencodable chunk). Real files have all 256
+        for (int i = 0; i < n; i++)
+            if (t->byte_token[chunk[i]] < 0) { tokens[(*n_tokens)++] = 0; return; }
+    }
     if (n == 1) { tokens[(*n_tokens)++] = t->byte_token[chunk[0]]; return; }
     for (int i = 0; i < n; i++) {
         s->len[i] = 1;

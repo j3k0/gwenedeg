@@ -4,6 +4,7 @@
  * load_fail / gguf_fail, which longjmp back to rq_model_load: it frees what was allocated so far
  * (every allocation is reachable from the model) and returns NULL with the message. */
 #include "internal.h"
+#include "inkling_model.h" // Inkling-2 (arch inkling2_loop): the ink_* loader below
 
 int GS = 0;
 int rq_actq_sim = 0; // (forward.c quantize(): a diagnostic activation format, GWENEDEG_ACTQ_SIM; docs/v4h.md)
@@ -306,6 +307,8 @@ static void gguf_matrix(RqModel *m, QuantizedTensor *res, const char *name, int 
     const Gguf *g = &m->gguf;
     const GgufTensor *t = gguf_tensor(g, name);
     uint32_t type = t ? t->type : GGML_Q8_0; // (missing: gguf_weight reports it)
+    if ((type == GGML_IQ4_NL || type == GGML_Q2_0) && !strcmp(name, "token_embd.weight"))
+        gguf_fail(g, "tensor %s: IQ4_NL / Q2_0 token_embd is not supported (the lookup reads 256-value blocks)", name);
     if (trl_type((int)type)) {
         trl_matrix(m, res, name, d, k, 0);
         return;
@@ -343,6 +346,295 @@ static void gguf_matrices(RqModel *m, QuantizedTensor **dst, int L, const int *s
         if (res[l].type != GGML_Q8_0 && !fp_type(res[l].type))
             m->kq = 1;
     }
+}
+
+// ---------------------------------------------------------------------------- Inkling-2 (inkling2_loop)
+
+static int ink_int(const Gguf *g, const char *name, int64_t lo, int64_t hi) {
+    char key[96];
+    snprintf(key, sizeof(key), "inkling2_loop.%s", name);
+    int64_t v;
+    if (!gguf_get_int(g, key, &v)) gguf_fail(g, "metadata %s missing", key);
+    if (v < lo || v > hi) gguf_fail(g, "metadata %s out of range", key);
+    return (int)v;
+}
+
+static float ink_float(const Gguf *g, const char *name) {
+    char key[96];
+    snprintf(key, sizeof(key), "inkling2_loop.%s", name);
+    float v;
+    if (!gguf_get_float(g, key, &v)) gguf_fail(g, "metadata %s missing", key);
+    uint32_t u;
+    memcpy(&u, &v, 4);
+    if (!(v > 0) || (u & 0x7f800000u) == 0x7f800000u) gguf_fail(g, "metadata %s must be finite and positive", key);
+    return v;
+}
+
+static void ink_config(RqModel *m) {
+    // the architecture's own metadata, before model_layers builds the loop schedule. gguf_config_ink has
+    // already filled the shared Config; every value used by the forward pass is required here
+    const Gguf *g = &m->gguf;
+    uint64_t an;
+    const char *arch = gguf_get_str(g, "general.architecture", &an);
+    if (!arch || an != 13 || memcmp(arch, "inkling2_loop", 13)) return;
+    InkModel *ink = m->ink = calloc(1, sizeof(*ink));
+    if (!ink) load_fail(g->err, "malloc failed!");
+    int L = m->config.n_layers;
+    ink->n_experts = ink_int(g, "expert_count", 1, 1 << 16);
+    ink->n_used = ink_int(g, "expert_used_count", 1, ink->n_experts);
+    ink->exp_ffn = ink_int(g, "expert_feed_forward_length", 1, 1 << 20);
+    if (ink_int(g, "feed_forward_length", 1, 1 << 20) != ink->exp_ffn)
+        gguf_fail(g, "inkling2_loop.feed_forward_length != expert_feed_forward_length (dense FFNs not supported)%s", NULL);
+    ink->window = ink_int(g, "attention.sliding_window", 1, 1 << 20);
+    ink->conv_k = ink_int(g, "shortconv.l_cache", 2, 8);
+    ink->blk_size = ink_int(g, "attn_res.block_size", 1, L);
+    ink->d_rel = ink_int(g, "attention.relative_length", 1, 1 << 16);
+    ink->rel_ext = ink_int(g, "attention.relative_extent", 1, 1 << 20);
+    ink->loop_start = ink_int(g, "loop.start", 0, L - 1);
+    ink->loop_end = ink_int(g, "loop.end", ink->loop_start + 1, L);
+    ink->loop_passes = ink_int(g, "loop.count", 1, 64);
+    ink->gate_rank = ink_int(g, "loop.gate_rank", 1, 1 << 16);
+    if (ink->loop_start % ink->blk_size || ink->loop_end % ink->blk_size)
+        gguf_fail(g, "inkling2_loop.loop.start / end must be multiples of attn_res.block_size%s", NULL);
+    int varying = 0;
+    if (!gguf_get_bool(g, "inkling2_loop.loop.varying", &varying)) gguf_fail(g, "metadata inkling2_loop.loop.varying missing%s", NULL);
+    if (varying) gguf_fail(g, "inkling2_loop.loop.varying = true is not supported (pass-specific weights)%s", NULL);
+    ink->vocab_unpadded = ink_int(g, "vocab_size_unpadded", 1, m->config.vocab_size);
+    if (ink_int(g, "vocab_size", 1, 1 << 24) != m->config.vocab_size)
+        gguf_fail(g, "inkling2_loop.vocab_size != token_embd rows%s", NULL);
+    ink->log_floor = ink_int(g, "attention.log_scale_floor", 1, 1 << 30);
+    ink->log_alpha = ink_float(g, "attention.log_scale_alpha");
+    ink->qk_clip = ink_float(g, "attention.qk_clip");
+    ink->rel_clip = ink_float(g, "attention.relative_clip");
+    ink->situ_beta = ink_float(g, "activation.situ_beta");
+    ink->situ_lin_beta = ink_float(g, "activation.situ_linear_beta");
+    ink->route_scale = ink_float(g, "expert_weights_scale");
+    ink->softcap = ink_float(g, "final_logit_softcapping");
+    const GgufKV *a = gguf_get_array(g, "inkling2_loop.attention.sliding_window_pattern", GV_BOOL);
+    if (!a) gguf_fail(g, "metadata inkling2_loop.attention.sliding_window_pattern missing%s", NULL);
+    if (a->n != (uint64_t)L) gguf_fail(g, "inkling2_loop.attention.sliding_window_pattern: need one value per layer%s", NULL);
+    ink->sliding = malloc(L);
+    ink->layer = calloc(L, sizeof(*ink->layer));
+    if (!ink->sliding || !ink->layer) load_fail(g->err, "malloc failed!");
+    memcpy(ink->sliding, g->map + a->off, L);
+    for (int l = 0; l < L; l++) ink->sliding[l] = ink->sliding[l] != 0;
+}
+
+static const char *ink_name(char *buf, size_t n, int l, const char *role) {
+    if (l >= 0) snprintf(buf, n, "blk.%d.%s", l, role);
+    else snprintf(buf, n, "%s", role);
+    return buf;
+}
+
+static void ink_dims(const Gguf *g, const GgufTensor *t, const char *name, int k, int d, int e) {
+    int nd = e ? 3 : d ? 2 : 1;
+    if ((int)t->n_dims != nd || t->ne[0] != (uint64_t)k || (d && t->ne[1] != (uint64_t)d) ||
+        (e && t->ne[2] != (uint64_t)e)) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "tensor %%s has shape [%llu, %llu, %llu], need [%d, %d, %d]",
+                 (unsigned long long)t->ne[0], (unsigned long long)t->ne[1], (unsigned long long)t->ne[2], k, d, e);
+        gguf_fail(g, msg, name);
+    }
+    if (t->size == UINT64_MAX) gguf_fail(g, "tensor %s: rows are not a whole number of blocks", name);
+}
+
+static void ink_mat(RqModel *m, QuantizedTensor *dst, int l, const char *role, int d, int k, int fp_only, int e) {
+    // a matrix in the mapping. fp_only: BF16 / F32 rows (the relative / sink / dynamic-conv projections and
+    // the embedding lookup). The other matrices also take Q8_0, Q2_K .. Q6_K and every i-quant the merged
+    // kernels implement; IQ4_NL / Q2_0 expert rows keep their 64-value repack unit (iquants.h)
+    const Gguf *g = &m->gguf;
+    char nb[96];
+    const char *name = ink_name(nb, sizeof(nb), l, role);
+    const GgufTensor *t = gguf_tensor(g, name);
+    if (!t) gguf_fail(g, "tensor %s not found", name);
+    ink_dims(g, t, name, k, d, e);
+    int fp = fp_type((int)t->type);
+    if (fp_only && !fp) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "tensor %%s has ggml type %u, need F32 (0) or BF16 (30)", t->type);
+        gguf_fail(g, msg, name);
+    }
+    if (!fp && t->type != GGML_Q8_0 && (t->type < GGML_Q2_K || t->type > GGML_Q6_K) && !iq_type((int)t->type)) {
+        char msg[220];
+        snprintf(msg, sizeof(msg), "tensor %%s has ggml type %u, need F32 / BF16, Q8_0, Q2_K .. Q6_K or a supported i-quant", t->type);
+        gguf_fail(g, msg, name);
+    }
+    if (!fp && ((t->type == GGML_Q8_0 && k % 32) ||
+                (t->type != GGML_Q8_0 && (d % KQ_ROWS || k % lq_unit((int)t->type) || GS != 32))))
+        gguf_fail(g, "tensor %s: quantized shape not supported (rows % 16, columns at the type's block unit)", name);
+    dst->b = g->map + t->off;
+    dst->type = (int)t->type;
+    if (!fp && t->type != GGML_Q8_0) m->kq = 1;
+}
+
+static const uint8_t *ink_f32_src(const Gguf *g, int l, const char *role, int d, int k) {
+    char nb[96];
+    const char *name = ink_name(nb, sizeof(nb), l, role);
+    return gguf_weight(g, name, GGML_F32, k ? k : d, k ? d : 0);
+}
+
+static void ink_f32(RqModel *m, const float **dst, int l, const char *role, int d, int k, int copy, size_t *off) {
+    // an F32 tensor copied into ink->buf on the second pass; the first pass only validates and sizes it
+    InkModel *ink = m->ink;
+    const float *src = (const float *)ink_f32_src(&m->gguf, l, role, d, k);
+    size_t n = (size_t)d * (k ? k : 1), bytes = n * sizeof(float);
+    if (copy) {
+        float *out = (float *)(ink->buf + *off);
+        for (size_t i = 0; i < n; i++) {
+            uint32_t u;
+            memcpy(&u, src + i, 4);
+            if ((u & 0x7f800000u) == 0x7f800000u) {
+                char nb[96];
+                gguf_fail(&m->gguf, "tensor %s contains inf or NaN", ink_name(nb, sizeof(nb), l, role));
+            }
+        }
+        memcpy(out, src, bytes);
+        *dst = out;
+    } else *dst = src;
+    *off += bytes;
+}
+
+static void ink_router(RqModel *m, InkW *dst, int l, const char *role, int d, int k, int copy, size_t *off) {
+    // a router / controller matrix: F32 in the GGUF. Store BF16 iff every value is exactly bf16-representable
+    // (low 16 bits zero; infinities / NaNs are rejected, never narrowed), else keep the F32 rows
+    InkModel *ink = m->ink;
+    const float *src = (const float *)ink_f32_src(&m->gguf, l, role, d, k);
+    size_t n = (size_t)d * k;
+    if (!copy) {
+        dst->p = src;
+        dst->bf16 = 0;
+        *off += n * sizeof(float);
+        return;
+    }
+    int bf16 = 1;
+    for (size_t i = 0; i < n; i++) {
+        uint32_t u;
+        memcpy(&u, src + i, 4);
+        if ((u & 0x7f800000u) == 0x7f800000u) {
+            char nb[96];
+            gguf_fail(&m->gguf, "tensor %s contains inf or NaN", ink_name(nb, sizeof(nb), l, role));
+        }
+        bf16 &= (u & 0xffffu) == 0;
+    }
+    if (bf16) {
+        uint16_t *out = (uint16_t *)(ink->buf + *off);
+        for (size_t i = 0; i < n; i++) {
+            uint32_t u;
+            memcpy(&u, src + i, 4);
+            out[i] = (uint16_t)(u >> 16);
+        }
+        dst->p = out;
+        dst->bf16 = 1;
+    } else {
+        memcpy(ink->buf + *off, src, n * sizeof(float));
+        dst->p = ink->buf + *off;
+        dst->bf16 = 0;
+    }
+    *off += n * sizeof(float); // (the reservation is the F32 size even when narrowed: the first pass sized it)
+}
+
+static void ink_weights(RqModel *m, int copy) {
+    // every tensor of an inkling2_loop file, from report-np.md section 1. The mapping pass validates the
+    // complete directory before any tensor data is read; the copy pass reads only the F32 tensors and the
+    // routers / controllers. All matrix and expert bytes stay in the mapping
+    InkModel *ink = m->ink;
+    const Gguf *g = &m->gguf;
+    const Config *c = &m->config;
+    int L = c->n_layers, D = c->dim, H = c->n_heads, KV = c->n_kv_heads, hd = c->head_dim;
+    int E = ink->n_experts, I = ink->exp_ffn, R = ink->gate_rank, ck = ink->conv_k;
+    size_t off = 0;
+    if (copy && !(ink->buf = malloc(ink->buf_bytes ? ink->buf_bytes : 1))) load_fail(g->err, "malloc failed!");
+    ink_mat(m, &ink->embd, -1, "token_embd.weight", c->vocab_size, D, 1, 0);
+    ink_mat(m, &ink->head, -1, "output.weight", c->vocab_size, D, 0, 0);
+    ink_f32(m, &ink->tok_norm, -1, "token_embd_norm.weight", D, 0, copy, &off);
+    ink_f32(m, &ink->out_norm, -1, "output_norm.weight", D, 0, copy, &off);
+    ink_f32(m, &ink->out_res_query, -1, "output_res_query.weight", D, 0, copy, &off);
+    for (int l = 0; l < L; l++) {
+        InkLayer *x = &ink->layer[l];
+        int global = !ink->sliding[l], loop = l >= ink->loop_start && l < ink->loop_end;
+        int ext = global ? ink->rel_ext : ink->window;
+        ink_mat(m, &x->q, l, "attn_q.weight", H * hd, D, 0, 0);
+        ink_mat(m, &x->k, l, "attn_k.weight", KV * hd, D, 0, 0);
+        ink_mat(m, &x->v, l, "attn_v.weight", KV * hd, D, 0, 0);
+        ink_mat(m, &x->gate, l, "attn_gate.weight", H * hd, D, 0, 0);
+        ink_mat(m, &x->o, l, "attn_output.weight", D, H * hd, 0, 0);
+        ink_mat(m, &x->rel, l, "attn_rel.weight", H * ink->d_rel, D, 1, 0);
+        ink_mat(m, &x->sink_proj, l, "attn_sink_proj.weight", H, D, 1, 0);
+        if (global) {
+            ink_mat(m, &x->k_conv_proj, l, "attn_k_conv_proj.weight", KV * ck, D, 1, 0);
+            ink_mat(m, &x->v_conv_proj, l, "attn_v_conv_proj.weight", KV * ck, D, 1, 0);
+            ink_f32(m, &x->q_inp_norm, l, "attn_q_inp_norm.weight", D, 0, copy, &off);
+            ink_f32(m, &x->k_inp_norm, l, "attn_k_inp_norm.weight", D, 0, copy, &off);
+            ink_f32(m, &x->v_inp_norm, l, "attn_v_inp_norm.weight", D, 0, copy, &off);
+        } else ink_f32(m, &x->attn_norm, l, "attn_norm.weight", D, 0, copy, &off);
+        ink_f32(m, &x->k_conv, l, "attn_k_conv.weight", KV * hd, ck, copy, &off);
+        ink_f32(m, &x->v_conv, l, "attn_v_conv.weight", KV * hd, ck, copy, &off);
+        ink_f32(m, &x->post_conv, l, "attn_post_conv.weight", D, ck, copy, &off);
+        ink_f32(m, &x->ffn_post_conv, l, "ffn_post_conv.weight", D, ck, copy, &off);
+        ink_f32(m, &x->q_clip, l, "attn_q_clip.weight", H, hd, copy, &off);
+        ink_f32(m, &x->rel_clip, l, "attn_rel_clip.weight", H, ink->d_rel, copy, &off);
+        ink_f32(m, &x->rel_bias, l, "attn_rel_bias.weight", ext, ink->d_rel, copy, &off);
+        if (l) ink_f32(m, &x->attn_res_query, l, "attn_res_query.weight", global ? 3 : D, global ? D : 0, copy, &off);
+        ink_f32(m, &x->ffn_res_query, l, "ffn_res_query.weight", D, 0, copy, &off);
+        ink_f32(m, &x->ffn_norm, l, "ffn_norm.weight", D, 0, copy, &off);
+        ink_f32(m, &x->exp_probs_b, l, "exp_probs_b.bias", E, 0, copy, &off);
+        ink_router(m, &x->router, l, "ffn_gate_inp.weight", E, D, copy, &off);
+        if (loop) {
+            static const char *ctl[4] = { "q", "k", "v", "ffn" };
+            for (int j = 0; j < 4; j++) {
+                char role[48];
+                snprintf(role, sizeof(role), "loop_%s_ctrl_down.weight", ctl[j]);
+                ink_router(m, &x->ctrl_down[j], l, role, R, 2 * D, copy, &off);
+                snprintf(role, sizeof(role), "loop_%s_ctrl_forget.weight", ctl[j]);
+                ink_router(m, &x->ctrl_forget[j], l, role, D, R, copy, &off);
+                snprintf(role, sizeof(role), "loop_%s_ctrl_gain.weight", ctl[j]);
+                ink_router(m, &x->ctrl_gain[j], l, role, D, R, copy, &off);
+            }
+            ink_f32(m, &x->msg_query, l, "loop_msg_query.weight", 4, D, copy, &off);
+        }
+        // [D, 2I, E] and [I, D, E]: expert e starts at row e * 2I / e * D (ink_expert_rows)
+        ink_mat(m, &x->gate_up, l, "ffn_gate_up_exps.weight", 2 * I, D, 0, E);
+        ink_mat(m, &x->down, l, "ffn_down_exps.weight", D, I, 0, E);
+    }
+    if (!copy) {
+        ink->buf_bytes = off;
+        int nw = 0, ng = 0;
+        for (int l = 0; l < L; l++) ink->sliding[l] ? nw++ : ng++;
+        uint64_t expected = 5 + (uint64_t)L * 20 + (L - 1) + nw + 5 * ng +
+                            13 * (ink->loop_end - ink->loop_start);
+        if (g->n_t != expected) {
+            char detail[96];
+            snprintf(detail, sizeof(detail), "file has %llu, this config needs %llu", (unsigned long long)g->n_t,
+                     (unsigned long long)expected);
+            gguf_fail(g, "unexpected tensor table for inkling2_loop (%s)", detail);
+        }
+        ink->read_mapped = ink->read_experts = 0;
+        ink->read_head = ink->head.b ? gguf_tensor(g, "output.weight")->size : 0;
+        for (int l = 0; l < L; l++) {
+            const InkLayer *x = &ink->layer[l];
+            const QuantizedTensor *mat[] = { &x->q, &x->k, &x->v, &x->gate, &x->o, &x->rel, &x->sink_proj,
+                                             &x->k_conv_proj, &x->v_conv_proj };
+            char nb[96];
+            for (size_t j = 0; j < sizeof(mat) / sizeof(mat[0]); j++) {
+                if (!mat[j]->b) continue;
+                const char *roles[] = { "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight",
+                                        "attn_output.weight", "attn_rel.weight", "attn_sink_proj.weight",
+                                        "attn_k_conv_proj.weight", "attn_v_conv_proj.weight" };
+                ink->read_mapped += gguf_tensor(g, ink_name(nb, sizeof(nb), l, roles[j]))->size;
+            }
+            ink->read_experts += gguf_tensor(g, ink_name(nb, sizeof(nb), l, "ffn_gate_up_exps.weight"))->size +
+                                 gguf_tensor(g, ink_name(nb, sizeof(nb), l, "ffn_down_exps.weight"))->size;
+        }
+    } else if (off != ink->buf_bytes) load_fail(g->err, "internal error: Inkling weight buffer size mismatch");
+}
+
+static void ink_free(RqModel *m) {
+    if (!m->ink) return;
+    free(m->ink->buf);
+    free(m->ink->sliding);
+    free(m->ink->layer);
+    free(m->ink);
+    m->ink = NULL;
 }
 
 static void gguf_map_mtp(RqModel *m) {
@@ -392,12 +684,19 @@ static void model_layers(RqModel *m, LoadErr *e) {
         m->kv_layer[l] = att ? m->n_attn++ : -1;
         m->lin_layer[l] = att ? -1 : nl++;
     }
-    // the schedule: identity for every Qwen model (application a = layer a). GWENEDEG_TEST_LOOP=a:b:n (a test hook):
+    // the schedule: identity for every Qwen model (application a = layer a). Inkling-2 (ink): the loop,
+    // layers loop_start .. loop_end-1 repeated loop_passes times. GWENEDEG_TEST_LOOP=a:b:n (a test hook):
     // layers a..b repeated n times, each application with its own state slot (a fake loop, as Inkling's)
     int la = 0, lb = -1, ln = 1;
-    const char *tl = getenv("GWENEDEG_TEST_LOOP");
-    if (tl && !m->mtp_of && sscanf(tl, "%d:%d:%d", &la, &lb, &ln) == 3 && la >= 0 && la <= lb && lb < L && ln >= 1) {
-    } else la = 0, lb = -1, ln = 1;
+    if (m->ink) {
+        la = m->ink->loop_start;
+        lb = m->ink->loop_end - 1;
+        ln = m->ink->loop_passes;
+    } else {
+        const char *tl = getenv("GWENEDEG_TEST_LOOP");
+        if (!(tl && !m->mtp_of && sscanf(tl, "%d:%d:%d", &la, &lb, &ln) == 3 && la >= 0 && la <= lb && lb < L && ln >= 1))
+            la = 0, lb = -1, ln = 1;
+    }
     int NA = L + (lb - la + 1) * (ln - 1);
     m->n_apps = NA;
     m->app = malloc(NA * sizeof(LayerApp));
@@ -596,6 +895,7 @@ static int repack_types(RqModel *m) {
     // RqModelOpts.repack: the matmul weights' types -> their --repack layouts (iq_repack_type: IQ3_XXS / IQ3_S on the
     // AVX-512 builds), before the memory estimate and prepare_weights; how many. (A tied classifier's embedding rows still
     // come from the file's blocks: iq_dequant_row reads them as the base type)
+    if (m->ink) return 0; // (Inkling's weights stay in the mapping until its forward's prepare step)
     if (m->repack <= 0 || !m->is_gguf) return 0;
     PrepMat mt[PREP_MAX];
     int nm = prep_mats(m, mt), n = 0;
@@ -629,6 +929,7 @@ static int act256_auto(const RqModel *m) {
 
 static void act256_flags(RqModel *m) {
     // RqModelOpts.act256: every matmul weight's kernels take the activations' scale per 256 (QuantizedTensor.act256)
+    if (m->ink) return;
     PrepMat mt[PREP_MAX];
     int nm = prep_mats(m, mt);
     for (int i = 0; i < nm; i++)
@@ -819,6 +1120,7 @@ static int prepare_weights(RqModel *m, int fd, int drop, LoadErr *e, char *warni
     // Was: faults on both sides + one MADV_DONTNEED of the mapped source per tensor, ~90 ms; now
     // ~25 ms (12 threads). drop: the page cache of each matrix is dropped once it is converted (drop_cached).
     // Returns 1 if the weights were converted (0: a .bin on the generic kernels, which run from the mapping)
+    if (m->ink) return 0; // (the mapping is the weight store until the Inkling forward's prepare step)
     TransformerWeights *w = &m->weights;
     PrepMat mt[PREP_MAX];
     int nm = prep_mats(m, mt);
@@ -913,7 +1215,10 @@ static void seq_mem(const RqModel *m, int cap, int kv_type, int ck, RqSeqMem *o)
     // (= rq_seq_kv_bytes at cap)
     o->kv = mem_pages(tiles * kv_tile_bytes(kv_type, m->config.head_dim, 0)) + mem_pages(tiles * kv_tile_bytes(kv_type, m->config.head_dim, 1)) +
             (size_t)cap * sizeof(int);
-    o->state = m->hy.on ? mem_pages((size_t)m->n_ssm * m->ssm_layer * sizeof(float)) : 0;
+    // Inkling: each application also owns the last conv_k - 1 inputs of its K, V, post-attention and
+    // post-FFN convs (2 * kv_dim + 2 * dim channels); no DeltaNet state or checkpoints
+    o->state = m->ink ? mem_pages((size_t)m->n_apps * (2 * m->kv_dim + 2 * m->config.dim) * (m->ink->conv_k - 1) * sizeof(float))
+                      : m->hy.on ? mem_pages((size_t)m->n_ssm * m->ssm_layer * sizeof(float)) : 0;
     o->checkpoints = seq_checkpoints(m, ck);
     o->total = o->kv + (1 + (size_t)o->checkpoints) * o->state;
 }
@@ -945,6 +1250,23 @@ static size_t ctx_mem(const RqModel *m, int nb, int max_ctx, int nt) {
 static void model_mem(RqModel *m, int kv_type, int ck) {
     // the estimates (rq_model_mem) from the shapes and the tensor directory (no tensor data read)
     RqModelMem *o = &m->mem;
+    if (m->ink) {
+        // Inkling: the mapped matrices (all experts), the copied F32 / narrowed BF16 rows, the tokenizer
+        // and one sequence's 48 KV slots and conv states. read: a decoded token's bytes with all experts
+        // counted (the routed-expert traffic is the forward's routing-dependent share of read_experts)
+        const InkModel *ink = m->ink;
+        size_t V = m->config.vocab_size, cap = 1;
+        while (cap < 2 * V) cap <<= 1;
+        size_t meta = m->gguf.data_off;
+        size_t embd = gguf_tensor(&m->gguf, "token_embd.weight")->size;
+        o->weights = embd + ink->read_head + ink->read_mapped + ink->read_experts + ink->buf_bytes;
+        o->read = ink->read_mapped + ink->read_experts + ink->read_head + ink->buf_bytes +
+                  ink_row_bytes(ink->embd.type, m->config.dim);
+        o->runtime = V * (sizeof(char *) + 3 * sizeof(int)) + cap * 8 + 2 * meta + ((size_t)8 << 20);
+        seq_mem(m, m->config.seq_len, kv_type, ck, &o->seq);
+        o->total = o->weights + o->runtime + o->seq.total;
+        return;
+    }
     PrepMat mt[PREP_MAX];
     int nm = prep_mats(m, mt), pack = prep_pack(mt, nm, NULL, 0);
     size_t wb = 0;
@@ -1001,6 +1323,7 @@ static void mem_check(RqModel *m, const RqModelOpts *o, const char *path, LoadEr
     RqModelMem *mm = &m->mem;
     model_mem(m, o->kv_bits == 32 ? KV_F32 : o->kv_bits == 8 ? KV_Q8 : o->kv_bits == 6 ? KV_Q4 : o->kv_bits == 4 ? KV_Q4K4 : KV_F16,
               o->checkpoints);
+    if (o->load_only) return; // (headers and the mapping only: no converted weights, runtime buffers or sequence)
     double avail = o->mem < 0 ? -1 : o->mem > 0 ? o->mem * 1073741824.0 : rq_mem_available();
     if (avail < 0) return;
     mm->budget = avail;
@@ -1233,6 +1556,7 @@ static void load_model(RqModel *m, const char *path, const RqModelOpts *o, Loade
         m->gguf.err = e;
         gguf_parse(&m->gguf);
         gguf_config(&m->gguf, c, &m->rope_theta, &m->rope_dim, &m->hy);
+        ink_config(m); // (no-op for qwen3 / qwen35; Inkling's metadata before the loop schedule)
         m->chat = gguf_chat_variant(&m->gguf);
         m->samp_set = gguf_sampling(&m->gguf, &m->samp_temp, &m->samp_topp, &m->samp_topk);
         // (an MTP block: not in c->n_layers, gguf_config; validated by gguf_map_weights, gguf_map_mtp)
@@ -1276,9 +1600,10 @@ static void load_model(RqModel *m, const char *path, const RqModelOpts *o, Loade
     if (!forward_model_init(m))
         load_fail(e, "unsupported model shape (heads %d / %d, head_dim %d, dim %d, hidden %d, GS %d%s)", c->n_heads,
                   c->n_kv_heads, c->head_dim, c->dim, c->hidden_dim, GS, m->hy.on ? ", linear attention" : "");
-    if (m->is_gguf)
-        gguf_map_weights(m);
-    else
+    if (m->is_gguf) {
+        if (m->ink) ink_weights(m, 0);
+        else gguf_map_weights(m);
+    } else
         bin_map_weights(m, path, e);
     if (m->trl)
         trl_tab_init();
@@ -1286,9 +1611,20 @@ static void load_model(RqModel *m, const char *path, const RqModelOpts *o, Loade
     repack_types(m); // (before the check: it counts the repacked sizes)
     act256_flags(m);
     mem_check(m, o, path, e); // (nothing of the tensor data read yet)
+    if (o->load_only) {
+        // --load-only: every required tensor's header, shape, type and data range is validated, but no
+        // tensor payload or tokenizer is copied / touched (the 11 GB Inkling file's safe check)
+        m->has_weights = 1;
+        fclose(file);
+        ld->file = NULL;
+        return;
+    }
     if (m->is_gguf) {
-        gguf_copy_norms(m);
-        trl_load_sides(m);
+        if (m->ink) ink_weights(m, 1);
+        else {
+            gguf_copy_norms(m);
+            trl_load_sides(m);
+        }
     }
     int drop = drop_page_cache(m, o);
     if (prepare_weights(m, fileno(file), drop, e, warning, wlen) && drop)
@@ -1402,6 +1738,7 @@ void rq_model_free(RqModel *m) {
         free(m->trl_side);
         free(m->cls_bands);
     }
+    ink_free(m);
     free(m->gguf.kv);
     free(m->gguf.t);
     free(m->app);
@@ -1619,6 +1956,7 @@ void rq_model_info(const RqModel *m, RqModelInfo *info) {
     info->linear_layers = m->hy.n_lin;
     info->fingerprint = m->fp;
     info->act256 = m->act256;
+    info->inkling = m->ink != NULL;
 }
 
 // ---------------------------------------------------------------------------- test hook

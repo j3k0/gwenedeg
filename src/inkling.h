@@ -183,6 +183,7 @@ static void ink_wrows(float *out, const InkW *w, const float *x, int k, int i0, 
 
 typedef struct InkScratch {
     int nrows, maxb, cap, dim, hd, nh, nkv, kv_dim, drel, extmax, convch, lmax;
+    int convoff[4]; // the four convs' offsets in one application's history (convch floats per input)
     float *x;    // [nrows][dim] residual streams
     float *blk;  // [nrows][maxb][dim] pushed blocks
     int *nblk;
@@ -256,6 +257,11 @@ static InkScratch *ink_scratch(RqCtx *c, int nrows, int cap) {
     S->drel = drel;
     S->extmax = extmax;
     S->convch = convch;
+    S->convoff[0] = 0;                     // K     (kv_dim channels)
+    S->convoff[1] = m->kv_dim;             // V     (kv_dim)
+    S->convoff[2] = 2 * m->kv_dim;         // post-attention (dim)
+    S->convoff[3] = 2 * m->kv_dim + dim;   // post-FFN       (dim)
+    S->convch = 2 * m->kv_dim + 2 * dim;   // (the loader's accounting: (2 kv_dim + 2 dim) x (conv_k - 1) floats)
     S->lmax = lmax;
     size_t n = (size_t)S->nrows, d = (size_t)dim;
     S->x = calloc(n * d, sizeof(float));
@@ -313,8 +319,10 @@ static InkScratch *ink_scratch(RqCtx *c, int nrows, int cap) {
 }
 
 // the four short convs' histories of one application in a sequence: K, V, post-attention, post-FFN, conv_k - 1 inputs
+// each, at convoff[0..3]; convch is the sum of the four convs' channels (the loader's accounting:
+// model.c seq_mem's state)
 static inline size_t ink_conv_stride(const InkModel *ink, int convch) {
-    return (size_t)4 * (size_t)(ink->conv_k - 1) * (size_t)convch;
+    return (size_t)(ink->conv_k - 1) * (size_t)convch;
 }
 
 static float *ink_conv_state(RqSeq *s, InkScratch *S, int app) {
@@ -481,9 +489,8 @@ static void ink_attn(InkRow *r, const float *xq, const float *xk, const float *x
     int dim = p->dim, hd = p->head_dim, nh = p->n_heads, nkv = p->n_kv_heads, kv_dim = m->kv_dim;
     int kv_mul = m->kv_mul, k = ink->conv_k, ext = r->ext, pos = r->pos;
     float *q = S->q, *kk = S->kk, *vv = S->vv, *rel = S->rel, *sink = S->sink, *gate = S->gate;
-    int ch = S->convch;
-    float *h_k = r->cht, *h_v = r->cht + (size_t)(k - 1) * ch;
-    float *h_a = r->cht + (size_t)2 * (k - 1) * ch, *h_f = r->cht + (size_t)3 * (k - 1) * ch;
+    float *h_k = r->cht + (size_t)S->convoff[0] * (k - 1), *h_v = r->cht + (size_t)S->convoff[1] * (k - 1);
+    float *h_a = r->cht + (size_t)S->convoff[2] * (k - 1);
     // 1. the projections: q, rel, sink, gate from the q input; k, v from theirs
     ink_rows(q, &L->q, xq, m, &S->act, dim, 0, nh * hd);
     ink_rows(kk, &L->k, xk, m, &S->act, dim, 0, kv_dim);
@@ -711,7 +718,7 @@ static int ink_app(InkRow *R, int nrows, RqSeq *s, int a) {
             ink_control(r, S->tmp2, S->mixb + (size_t)3 * dim, 3);
         ink_rms_w(S->tmp, S->tmp2, L->ffn_norm, dim);
         ink_moe(r, S->mo, S->tmp);
-        float *h_f = r->cht + (size_t)3 * (k - 1) * S->convch;
+        float *h_f = r->cht + (size_t)S->convoff[3] * (k - 1);
         ink_conv(r, S->tmp2, S->mo, L->ffn_post_conv, NULL, dim, 1, h_f);
         for (int j = 0; j < dim; j++)
             S->x[(size_t)i * dim + j] = res[j] + S->tmp2[j];

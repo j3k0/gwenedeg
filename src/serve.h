@@ -97,6 +97,10 @@ void py_json(JBuf *b, const Js *v);
 void py_str(JBuf *b, const char *s, size_t n);
 void py_float(JBuf *b, double x);
 
+// Inkling-2's chat template (src/chat_ink.c): the JSON object {messages, tools, reasoning_effort} rendered to text appended
+// to out; 0, or -1 with the template's error message
+int ink_chat_render(const Js *req, JBuf *out, char *err, size_t errlen);
+
 // the conversation of a chat completion request as gwenedeg serve renders it (`gwenedeg -m render` with "request"); RQ_OK or
 // an error with its message; *thinking: the request's thinking mode
 int serve_render(RqModel *m, const Js *body, RqTokens *out, int *thinking, char *err, size_t errlen);

@@ -245,8 +245,10 @@ typedef struct {
     int *added;             // added tokens (special or not), longest first
     int n_added;
     unsigned char added_first[256]; // 1 if some added token starts with this byte
-    int marks35;            // pre-tokenizer: Qwen3.5's regex (tokenizer.ggml.pre qwen35: \p{M} joins letters), else Qwen2's
+    int pre;                // pre-tokenizer kind, TOK_PRE_*: Qwen2's regex (also the .bin files), Qwen3.5's (tokenizer.ggml.pre qwen35:
+                            // \p{M} joins letters) or Inkling-2's (inkling2: no NFC, case-aware words, ignore_merges)
 } Tokenizer;
+enum { TOK_PRE_QWEN2 = 0, TOK_PRE_QWEN35 = 1, TOK_PRE_INKLING2 = 2 };
 
 #define TMPL_MAX 1024 // bytes of a chat template (the .bin's .template* files are read up to this)
 

@@ -7,7 +7,7 @@
 //   1. the pieces: moe_f32_dot on F32 and BF16 rows; moe_sigmoidf / moe_tanhf / moe_act1 (SwiGLU, SiTU) against
 //      the literal expressions; moe_select's order (ties to the lowest id) and weights for softmax / sigmoid, with
 //      and without a selection bias, renormalized or not, with the route scale;
-//   2. moe_prep_mat: F32 rows copied, BF16 rows widened exactly, Q8_0 blocks -> int8 rows + fp32 scales, and an
+//   2. moe_prep_block: F32 rows copied, BF16 rows widened exactly, Q8_0 blocks -> int8 rows + fp32 scales, and an
 //      expert's row offset;
 //   3. the op against this file's reference (the same flow, one row, explicit loops) on random specs: fused and
 //      two-tensor gate_up, F32 expert rows in the file (prepared per pass) and prepared int8 rows, with / without a
@@ -236,7 +236,7 @@ static void model_make(Model *m, int dim, int ffn, int E, int K, int fused, int 
         MoeMat *mm = w == 0 ? &s->gu : w == 1 ? &s->up : &s->down;
         mm->rows = (int)m->rows[w];
         mm->k = (int)m->cols[w];
-        if (!is_q8) { // F32 rows in the file: the op prepares them per pass (moe_prep_mat)
+        if (!is_q8) { // F32 rows in the file: the op prepares them per pass (moe_prep_block)
             mm->w.b = (const uint8_t *)m->f32[w];
             mm->w.type = GGML_F32;
         } else { // prepared int8 rows + fp32 scales (what a Q8_0 preparation would hand the op)
@@ -607,7 +607,7 @@ int main(int argc, char **argv) {
     }
     if (fails) { fprintf(stderr, "moe_test: %d failures (the pieces)\n", fails); return 1; }
     printf("moe_test: pieces ok\n");
-    // 2. moe_prep_mat: F32, BF16, Q8_0 and an expert's offset
+    // 2. moe_prep_block: F32, BF16, Q8_0 and an expert's offset
     {
         float src[64 * 64];
         for (int i = 0; i < 64 * 64; i++) src[i] = rf();
@@ -615,17 +615,19 @@ int main(int argc, char **argv) {
         uint8_t *buf = malloc(moe_region(&m) + 64);
         OK(buf != NULL);
         QuantizedTensor o;
-        moe_prep_mat(&m, 0, buf, &o);
-        OK(o.f != NULL && o.type == GGML_F32 && memcmp(o.f, src, 32 * 64 * sizeof(float)) == 0);
-        moe_prep_mat(&m, 1, buf, &o);
-        OK(o.f != NULL && memcmp(o.f, src + 32 * 64, 32 * 64 * sizeof(float)) == 0); // expert 1 = rows 32 ..
+        moe_prep_block(&m, 0, 0, buf, &o);
+        OK(o.f != NULL && o.type == GGML_F32 && memcmp(o.f, src, 16 * 64 * sizeof(float)) == 0);
+        moe_prep_block(&m, 0, 1, buf, &o);
+        OK(o.f != NULL && memcmp(o.f, src + 16 * 64, 16 * 64 * sizeof(float)) == 0); // block 1 = rows 16 ..
+        moe_prep_block(&m, 1, 0, buf, &o);                                    // expert 1 = rows 32 ..
+        OK(o.f != NULL && memcmp(o.f, src + 32 * 64, 16 * 64 * sizeof(float)) == 0);
         uint16_t bsrc[64 * 64];
         for (int i = 0; i < 64 * 64; i++) { uint32_t u; memcpy(&u, &src[i], 4); bsrc[i] = (uint16_t)(u >> 16); }
         MoeMat mb = m;
         mb.w.type = GGML_BF16;
         mb.w.b = (const uint8_t *)bsrc;
-        moe_prep_mat(&mb, 0, buf, &o);
-        for (int i = 0; i < 32 * 64; i++) {
+        moe_prep_block(&mb, 0, 0, buf, &o);
+        for (int i = 0; i < 16 * 64; i++) {
             uint32_t u = (uint32_t)bsrc[i] << 16;
             float e;
             memcpy(&e, &u, 4);
@@ -642,9 +644,9 @@ int main(int argc, char **argv) {
         MoeMat mq = m;
         mq.w.type = GGML_Q8_0;
         mq.w.b = q8;
-        moe_prep_mat(&mq, 0, buf, &o);
+        moe_prep_block(&mq, 0, 0, buf, &o);
         OK(o.q != NULL && o.s != NULL);
-        for (int r = 0; r < 32 && fails < 20; r++)
+        for (int r = 0; r < 16 && fails < 20; r++)
             for (int i = 0; i < 64; i++) {
                 size_t blk = (size_t)r * 2 + i / 32;
                 OK(o.q[(size_t)r * 64 + i] == (int8_t)q8[blk * Q8_0_BLOCK + 2 + i % 32]);
@@ -653,9 +655,9 @@ int main(int argc, char **argv) {
         free(q8);
         free(buf);
     }
-    if (fails) { fprintf(stderr, "moe_test: %d failures (moe_prep_mat)\n", fails); return 1; }
-    printf("moe_test: moe_prep_mat ok\n");
-    // 2b. moe_prep_mat on the quantized types: a file's blocks (in the test's own number of blocks for k = 64 / 256
+    if (fails) { fprintf(stderr, "moe_test: %d failures (moe_prep_block)\n", fails); return 1; }
+    printf("moe_test: moe_prep_block ok\n");
+    // 2b. moe_prep_block on the quantized types: a file's blocks (in the test's own number of blocks for k = 64 / 256
     // values) repacked, then dequantized by iq_packed_row / kq_packed_row == iq_dequant_row / kq_dequant_row of the
     // same blocks, and the expert's offset (block multiples) == the same blocks of the expert's rows
     {
@@ -675,7 +677,7 @@ int main(int argc, char **argv) {
             MoeMat m = { .w = { .b = src, .type = type }, .rows = 16, .k = k };
             uint8_t *buf = malloc(moe_region(&m) + 64);
             QuantizedTensor o;
-            moe_prep_mat(&m, 0, buf, &o);
+            moe_prep_block(&m, 0, 0, buf, &o);
             OK(o.kp != NULL && o.act256 == 0);
             for (int r = 0; r < 16; r++) {
                 float a[2048], b2[2048];
@@ -684,7 +686,7 @@ int main(int argc, char **argv) {
                 OK(memcmp(a, b2, (size_t)k * sizeof(float)) == 0);
                 if (memcmp(a, b2, (size_t)k * sizeof(float))) fprintf(stderr, "  type %d r %d a0 %.9g b0 %.9g\n", type, r, a[0], b2[0]);
             }
-            moe_prep_mat(&m, 1, buf, &o); // expert 1 = rows 16 ..
+            moe_prep_block(&m, 1, 0, buf, &o); // expert 1 = rows 16 ..
             for (int r = 0; r < 16; r++) {
                 float a[2048], b2[2048];
                 iq_dequant_row(type, src + (size_t)(16 + r) * rb, k, a);
@@ -695,8 +697,8 @@ int main(int argc, char **argv) {
             free(src);
         }
     }
-    if (fails) { fprintf(stderr, "moe_test: %d failures (moe_prep_mat, quantized)\n", fails); return 1; }
-    printf("moe_test: moe_prep_mat on the quantized types ok\n");
+    if (fails) { fprintf(stderr, "moe_test: %d failures (moe_prep_block, quantized)\n", fails); return 1; }
+    printf("moe_test: moe_prep_block on the quantized types ok\n");
     // 3. the op: the specs x the row counts
     {
         // (fused, F32 rows in the file, no shared expert, SwiGLU, softmax, no bias)

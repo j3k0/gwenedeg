@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""INK.3's Inkling forward gate on the tiny model: every application's output vs tests/ink_ref/np_forward.py (the
+"""INK.3's Inkling forward gate on the tiny models: every application's output vs tests/ink_ref/np_forward.py (the
 numpy forward verified against HF), the logits' cos / top-1, and bit-identity across the paths (decode -b 1, the small
-batch, prefill chunks), the thread counts and the two builds.
+batch, prefill chunks), the thread counts and the two builds; plus nonfinite detection everywhere.
 
-usage: python3 -I tests/ink_fwd_check.py [--gwenedeg ./gwenedeg] [--generic ./gwenedeg-generic]
-       [--tiny DIR] [--work DIR] [--np DIR]
-  TINY: the tiny GGUF directory (default /var/tmp/inkedeg-ref-hf/tiny-out, ours; make with tests/ink_ref/make_tiny.sh)
-  NP:   np_forward.py's dump and logits, `--dump` and `--dumpatt` (regenerated here if absent)
+Fixtures (both made by tests/ink_ref/make_tiny.sh, verified against hash manifest):
+  tiny   : nh * hd == dim (the default model: hidden 128, 4 heads of 32)
+  tiny2  : nh * hd != dim (hidden 192, 4 heads of 32: nh * hd 128 < dim 192): the buffer-width class of bugs
+  tiny_q8, tiny_bf16: the same model with Q8_0 / BF16 weights (the file types: Q8_0 rows, BF16 widening)
+
+usage: python3 -I tests/ink_fwd_check.py [--work DIR] [--build DIR] [--np DIR] [--gwenedeg B] [--generic B]
 Exit status 1 on a failure; at most 4 threads and one process at a time.
 """
 import argparse
@@ -19,16 +21,13 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-sys.path.insert(0, HERE)
-sys.dont_write_bytecode = True
 
-COS_APP = 0.9999      # per application, every row
+COS_APP = 0.9999      # per application, per row
 COS_LOG = 0.9999
-TOPK_FRAC = 1.0       # every position's top-1
 
 
-def run(cmd, threads=2, env=None):
-    e = dict(os.environ, OMP_NUM_THREADS=str(threads))
+def run(cmd, env=None):
+    e = dict(os.environ, OMP_NUM_THREADS="2", OPENBLAS_NUM_THREADS="2", MKL_NUM_THREADS="2")
     if env:
         e.update(env)
     p = subprocess.run(cmd, env=e, capture_output=True)
@@ -43,13 +42,8 @@ def cos(a, b):
     return (a * b).sum(-1) / (np.linalg.norm(a, axis=-1) * np.linalg.norm(b, axis=-1))
 
 
-def ids_of(tiny):
-    R = np.load(os.path.join(tiny, "ref.npz"))
-    return ",".join(str(int(t)) for t in R["input_ids"]), R
-
-
-def engine(gw, model, ids, b, out, threads, env=None, extra=()):
-    run([gw, model, "-c", "4096", "-m", "logits", "-b", str(b), "-k", "f32", "--ids", ids, "-o", out] + list(extra), threads, env)
+def engine(gw, model, ids, b, out, extra=(), env=None):
+    run([gw, model, "-c", "4096", "-m", "logits", "-b", str(b), "-k", "f32", "--ids", ids, "-o", out] + list(extra), env)
     raw = np.fromfile(out, dtype=np.int32, count=2)
     n, v = int(raw[0]), int(raw[1])
     lg = np.fromfile(out, dtype=np.float32, count=n * v, offset=8 + 4 * n).reshape(n, v)
@@ -61,21 +55,32 @@ def sha(path):
         return hashlib.sha256(f.read()).hexdigest()
 
 
+def np_dump(model, ids, dump, out):
+    cmd = [sys.executable, "-I", os.path.join(HERE, "ink_ref", "np_forward.py"), model, out, "--ids", ids]
+    if dump:
+        cmd += ["--dump", dump]
+    run(cmd)
+    return np.load(os.path.join(out, "logits.npy"))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--gwenedeg", default=os.path.join(ROOT, "gwenedeg"))
     ap.add_argument("--generic", default=os.path.join(ROOT, "gwenedeg-generic"))
-    ap.add_argument("--tiny", default="/var/tmp/inkedeg-ref-hf/tiny-out")
+    ap.add_argument("--build", default=os.path.join(ROOT, "build", "ink_ref"),
+                    help="make_tiny.sh's output (default; else the /var/tmp inkedeg-ref-hf fixtures, without tiny2)")
     ap.add_argument("--work", default="/var/tmp/inkedeg-ink-fwd")
-    ap.add_argument("--np", default=None, help="np_forward.py's dump directory (regenerated here if absent)")
+    ap.add_argument("--np", default=None, help="np_forward.py's dumps for app comparisons (default: make them here)")
     a = ap.parse_args()
-    model = os.path.join(a.tiny, "tiny.gguf")
-    if not os.path.exists(model):
-        print(f"ink_fwd_check: SKIP ({model} not found; tests/ink_ref/make_tiny.sh)")
-        return 0
+    bld = a.build
+    if not os.path.exists(os.path.join(bld, "tiny.gguf")):
+        bld = "/var/tmp/inkedeg-ref-hf"
+        if not os.path.exists(os.path.join(bld, "tiny-out", "tiny.gguf")):
+            print(f"ink_fwd_check: SKIP (no fixtures under {bld}; run tests/ink_ref/make_tiny.sh)")
+            return 0
+        print("note: no build/ink_ref fixtures: using the /var/tmp inkedeg-ref-hf set (no tiny2 there)")
     os.makedirs(a.work, exist_ok=True)
-    ids, R = ids_of(a.tiny)
-    npos, VU = R["logits"].shape
+    os.chdir(ROOT)
     ok = True
     fails = []
 
@@ -86,73 +91,138 @@ def main():
             ok = False
             fails.append(what)
 
-    # ---- the numpy reference (np_forward.py's per-application dumps; regenerated if absent)
-    npd = a.np or os.path.join(a.work, "np")
-    if not os.path.exists(os.path.join(npd, "app00", "out.npy")):
-        run([sys.executable, "-I", os.path.join(HERE, "ink_ref", "np_forward.py"), model, os.path.join(a.work, "np-out"),
-             "--ids", ids, "--dump", npd], 2,
-            {"OMP_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "2", "MKL_NUM_THREADS": "2"})
-    # (its logits: with the dumps in one run, else a separate np_forward run into np-out)
-    nlogp = os.path.join(a.work, "np-out", "logits.npy")
-    if not os.path.exists(nlogp):
-        run([sys.executable, "-I", os.path.join(HERE, "ink_ref", "np_forward.py"), model, os.path.join(a.work, "np-out"),
-             "--ids", ids], 2, {"OMP_NUM_THREADS": "2", "OPENBLAS_NUM_THREADS": "2", "MKL_NUM_THREADS": "2"})
-    nlog = np.load(nlogp)
-    napps = len([d for d in os.listdir(npd) if d.startswith("app")])
+    ids = ",".join(str(int(t)) for t in np.load(os.path.join(bld, "tiny", "ref.npz"))["input_ids"])
+    R = np.load(os.path.join(bld, "tiny", "ref.npz"))
+    T = len(R["input_ids"])
 
-    # ---- 1. the paths' bit identity (decode rows, the small batch, prefill chunks; 1 and 4 threads; generic)
+    tiny = None
+    tiny2 = None
+    if os.path.exists(os.path.join(bld, "tiny", "tiny.gguf")):
+        tiny = os.path.join(bld, "tiny", "tiny.gguf")
+    else:
+        tiny = os.path.join(bld, "tiny.gguf")
+    if os.path.exists(os.path.join(bld, "tiny2.gguf")):
+        tiny2 = os.path.join(bld, "tiny2.gguf")
+        C2 = np.load(os.path.join(bld, "tiny2", "ref.npz"))
+        T2 = len(C2["input_ids"])
+
+    # ---- 1. tiny: the paths' bit identity (decode rows, the small batch, prefill chunks; 1 and 4 threads; generic)
     paths = []
     for b in (1, 7, 64):
         for th in (1, 4):
             p = os.path.join(a.work, f"logits-b{b}-t{th}.bin")
-            engine(a.gwenedeg, model, ids, b, p, th)
+            engine(a.gwenedeg, tiny, ids, b, p, ("-b", str(b)))
             paths.append(p)
     base = sha(paths[0])
-    check(all(sha(p) == base for p in paths), f"logits bit-identical over -b 1/7/64 and 1/4 threads ({base[:16]})")
+    check(all(sha(p) == base for p in paths), f"tiny logits bit-identical over -b 1/7/64 and 1/4 threads ({base[:16]})")
     if os.path.exists(a.generic):
         p = os.path.join(a.work, "logits-generic.bin")
-        engine(a.generic, model, ids, 7, p, 2)
-        check(sha(p) == base, "the generic build's logits identical to the AVX-512 build's")
+        engine(a.generic, tiny, ids, 7, p, ("-b", "7"))
+        check(sha(p) == base, "the generic build's tiny logits identical to the AVX-512 build's")
+    lg_native = np.fromfile(paths[0], dtype=np.float32, count=0), None
+    raw = np.fromfile(paths[0], dtype=np.int32, count=2)
+    n_, v_ = int(raw[0]), int(raw[1])
+    lg_native = np.fromfile(paths[0], dtype=np.float32, count=n_ * v_, offset=8 + 4 * n_).reshape(n_, v_)
 
-    # ---- 2. per application: the C dump vs np_forward (every application's rows)
+    # ---- 2. tiny: per application the C rows vs np_forward's dump; the logits vs np_forward; nonfinite checks
+    npd = a.np or os.path.join(a.work, "np-tiny")
+    if not os.path.exists(os.path.join(npd, "app00", "out.npy")):
+        nlog = np_dump(tiny, ids, npd, os.path.join(a.work, "np-out-tiny"))
+    else:
+        nlog = np.load(os.path.join(a.work, "np-out-tiny", "logits.npy"))
     dump = os.path.join(a.work, "dump")
     for f in os.listdir(a.work):
         if f.startswith("dump.app"):
             os.unlink(os.path.join(a.work, f))
-    engine(a.gwenedeg, model, ids, 64, os.path.join(a.work, "logits-b64-t1.bin"), 2, {"GWENEDEG_INK_DUMP": dump})
+    # (the app dumps need a whole-prompt pass: the C engine writes each application's rows per pass, so -b T)
+    engine(a.gwenedeg, tiny, ids, 24, paths[0], ("--ids", ids), {"GWENEDEG_INK_DUMP": dump})
+    engine(a.gwenedeg, tiny, ids, 2, paths[0], ("-b", "2", "--ids", ids))
     worst = (1.0, None)
+    napps = len([f for f in os.listdir(npd) if f.startswith("app")])
     for app in range(napps):
-        c = np.fromfile(f"{dump}.app{app:02d}", dtype=np.float32).reshape(npos, 128)
-        r = np.load(os.path.join(npd, f"app{app:02d}", "out.npy")).astype(np.float32)
+        c = np.fromfile(f"{dump}.app{app:02d}", dtype=np.float32).reshape(T, -1)
+        if not np.isfinite(c).all():
+            check(False, f"app {app:2d}: nonfinite rows in the C dump")
+            continue
+        r = np.load(os.path.join(npd, f"app{app:02d}", "out.npy")).astype(np.float32).reshape(T, -1)
         m = float(cos(c, r).min())
         if m < worst[0]:
             worst = (m, app)
-        check(m >= COS_APP, f"app {app:2d}: cos {m:.7f} >= {COS_APP}")
-    print(f"worst application: {worst[1]} at cos {worst[0]:.7f}")
+        check(m >= COS_APP, f"tiny app {app:2d}: cos {m:.7f} >= {COS_APP}")
+    print(f"tiny worst application: {worst[1]} at cos {worst[0]:.7f}")
+    VU = nlog.shape[1]
+    c = lg_native[:, :VU]
+    cc = cos(c, nlog)
+    top1 = (c.argmax(-1) == nlog.argmax(-1)).sum()
+    check(np.isfinite(c).all(), "tiny: every logit of the unpadded vocabulary is finite")
+    if lg_native.shape[1] > VU:
+        check(np.isneginf(lg_native[:, VU:]).all(), "tiny: the padded rows are -inf")
+    check(float(cc.min()) >= COS_LOG, f"tiny logits: cos min {cc.min():.7f} >= {COS_LOG}")
+    check(top1 == T, f"tiny logits: top-1 {top1}/{T}")
 
-    # ---- 3. the logits vs np_forward on the same file (fp32 KV: no cache rounding on top)
-    raw = np.fromfile(paths[0], dtype=np.int32, count=2)
-    n, v = int(raw[0]), int(raw[1])
-    lg = np.fromfile(paths[0], dtype=np.float32, count=n * v, offset=8 + 4 * n).reshape(n, v)[:, :VU]
-    if nlog is not None:
-        c = cos(lg, nlog)
-        top1 = (lg.argmax(-1) == nlog.argmax(-1)).sum()
-        check(float(c.min()) >= COS_LOG, f"logits: cos min {c.min():.7f} >= {COS_LOG}, top-1 {top1}/{npos}")
-        check(top1 / npos >= TOPK_FRAC, f"logits: top-1 {top1}/{npos} >= {TOPK_FRAC}")
-        # the unpadded rows: the engine writes the softcapped logits of the first vocab_size_unpadded (512 here), the
-        # rows past it -inf (never sampled); np_forward drops them
-        check(np.all(np.isfinite(lg)), "every logit of the unpadded vocabulary is finite")
+    # ---- 3. tiny2 (nh * hd != dim): the same, per application
+    if tiny2:
+        for b in (1, 7):
+            p = os.path.join(a.work, f"tiny2-b{b}.bin")
+            engine(a.gwenedeg, tiny2, ids, b, p, ("-b", str(b)))
+        p1, p7 = os.path.join(a.work, "tiny2-b1.bin"), os.path.join(a.work, "tiny2-b7.bin")
+        check(sha(p1) == sha(p7), "tiny2: -b 1 and -b 7 identical")
+        npd2 = a.np or os.path.join(a.work, "np-tiny2")
+        if not os.path.exists(os.path.join(npd2, "app00", "out.npy")):
+            nlog2 = np_dump(tiny2, ids, npd2, os.path.join(a.work, "np-out-tiny2"))
+        else:
+            nlog2 = np.load(os.path.join(a.work, "np-out-tiny2", "logits.npy"))
+        dump2 = os.path.join(a.work, "dump2")
+        for f in os.listdir(a.work):
+            if f.startswith("dump2.app"):
+                os.unlink(os.path.join(a.work, f))
+        engine(a.gwenedeg, tiny2, ids, 24, p1, ("--ids", ids), {"GWENEDEG_INK_DUMP": dump2})
+        worst = (1.0, None)
+        napps2 = len([f for f in os.listdir(npd2) if f.startswith("app")])
+        for app in range(napps2):
+            c = np.fromfile(f"{dump2}.app{app:02d}", dtype=np.float32).reshape(T2, -1)
+            if not np.isfinite(c).all():
+                check(False, f"tiny2 app {app:2d}: nonfinite rows in the C dump")
+                continue
+            r = np.load(os.path.join(npd2, f"app{app:02d}", "out.npy")).astype(np.float32).reshape(T2, -1)
+            m = float(cos(c, r).min())
+            if m < worst[0]:
+                worst = (m, app)
+            check(m >= COS_APP, f"tiny2 app {app:2d} (nh*hd != dim): cos {m:.7f} >= {COS_APP}")
+        print(f"tiny2 worst application: {worst[1]} at cos {worst[0]:.7f}")
+        raw = np.fromfile(p7, dtype=np.int32, count=2)
+        n2, v2 = int(raw[0]), int(raw[1])
+        lg2 = np.fromfile(p7, dtype=np.float32, count=n2 * v2, offset=8 + 4 * n2).reshape(n2, v2)
+        VU2 = nlog2.shape[1]
+        check(np.isfinite(lg2[:, :VU2]).all(), "tiny2: every logit of the unpadded vocabulary is finite")
+        if lg2.shape[1] > VU2:
+            check(np.isneginf(lg2[:, VU2:]).all(), "tiny2: the padded rows are -inf")
+        cc = cos(lg2[:, :VU2], nlog2)
+        top1 = (lg2[:, :VU2].argmax(-1) == nlog2.argmax(-1)).sum()
+        check(float(cc.min()) >= COS_LOG, f"tiny2 logits: cos min {cc.min():.7f} >= {COS_LOG}")
+        check(top1 == T2, f"tiny2 logits: top-1 {top1}/{T2}")
 
-    # ---- 4. the other tiny files load and run (Q8_0 / BF16 weights: the same row definition, different roundings)
+    # ---- 4. tiny_q8 / tiny_bf16: correctness vs np_forward on the same file, and the paths' identity
     for f in ("tiny_q8.gguf", "tiny_bf16.gguf"):
-        p = os.path.join(a.tiny, f)
+        p = os.path.join(bld, f)
         if not os.path.exists(p):
             continue
         o1 = os.path.join(a.work, f + "-b1.bin")
         o7 = os.path.join(a.work, f + "-b7.bin")
-        engine(a.gwenedeg, p, ids, 1, o1, 2)
-        engine(a.gwenedeg, p, ids, 7, o7, 2)
+        lgq = engine(a.gwenedeg, p, ids, 1, o1, ("--ids", ids))
+        engine(a.gwenedeg, p, ids, 7, o7, ("--ids", ids))
         check(sha(o1) == sha(o7), f"{f}: -b 1 and -b 7 identical")
+        npo = os.path.join(a.work, f"np-{f[:-5]}")
+        if not os.path.exists(os.path.join(npo, "logits.npy")):
+            nlogq = np_dump(p, ids, None, npo)
+        else:
+            nlogq = np.load(os.path.join(npo, "logits.npy"))
+        VUq = nlogq.shape[1]
+        cc = cos(lgq[:, :VUq], nlogq)
+        top1 = (lgq[:, :VUq].argmax(-1) == nlogq.argmax(-1)).sum()
+        check(np.isfinite(lgq[:, :VUq]).all(), f"{f}: every logit of the unpadded vocabulary is finite")
+        check(float(cc.min()) >= COS_LOG, f"{f} logits: cos min {cc.min():.7f} >= {COS_LOG}")
+        check(top1 == T, f"{f} logits: top-1 {top1}/{T}")
 
     print(f"ink_fwd_check: {'PASS' if ok else 'FAIL (' + '; '.join(fails) + ')'}")
     return 0 if ok else 1

@@ -17,6 +17,14 @@ torch.set_num_threads(2)
 torch.manual_seed(SEED)
 
 # ---- config: the exact HF keys (everything not listed keeps the HF default) ----
+# INK_TINY_CFG: a JSON object merged over the keys below (tests/ink_fwd_check.py's tiny2: a shape relation the
+# default model cannot express, e.g. hidden_size > n_heads * head_dim). The default run and its hashed outputs
+# are unchanged (the RNG stream only depends on the shapes).
+import json as _json
+if os.environ.get("INK_TINY_CFG"):
+    CFG_OVR = _json.loads(os.environ["INK_TINY_CFG"])
+else:
+    CFG_OVR = {}
 CFG = dict(
     vocab_size=512, unpadded_vocab_size=500,              # lm_head has 500 rows, the embedding 512
     hidden_size=128, num_hidden_layers=8,
@@ -36,6 +44,7 @@ CFG = dict(
     loop_layer_index_start=2, loop_layer_index_end=6, loop_num_passes=3, loop_gate_rank=16,
     max_position_embeddings=4096, pad_token_id=None, bos_token_id=None, eos_token_id=499,
 )
+CFG.update(CFG_OVR)
 cfg = Inkling2LoopTextConfig(**CFG)
 cfg._attn_implementation = "eager"
 model = M.Inkling2LoopForCausalLM(cfg).float().eval()

@@ -11,6 +11,9 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 MANIFEST = os.path.join(HERE, "hashes.sha256")
 FILES = [
+    "tiny2/tiny.safetensors", "tiny2/config.json", "tiny2/tiny_cfg_kwargs.json", "tiny2/ref.npz",
+    "tiny2/summary.txt", "tiny2.gguf",
+    "np-tiny2/logits.npy", "np-tiny2/app_out.npy", "np-tiny2/app_norms.npy", "np-tiny2/top10.txt",
     "tiny/tiny.safetensors", "tiny/config.json", "tiny/tiny_cfg_kwargs.json", "tiny/ref.npz",
     "tiny/logits_prefill16_decode8.npy", "tiny/summary.txt",
     "tiny.gguf", "tiny_bf16.gguf", "tiny_q8.gguf",

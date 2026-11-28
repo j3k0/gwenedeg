@@ -356,6 +356,16 @@ static inline int moe_phases(const MoeSpec *s) {
     return 2 + 4 * (s->n_used + (s->sh ? 1 : 0));
 }
 
+// MEMORY (known limitation, for INK.4): the prepared-row buffers are sized per (slot, group) - moe_group_bytes() x
+// maxg x Kx - so a prefill chunk of nb rows holds min(nb, E) experts' rows per slot: ~4.5 MB x 128 = 288 MB per slot
+// for the 11 GB file's IQ4_NL down matrices at nb >= 128, ~2.3 GB in all. Inkling's 48 applications run one after
+// another, so one MoEWork serves every layer, but a 2k-token chunk still allocates that much unless moe_work_alloc is
+// given nb <= 64 (chunks of 64 rows keep it at min(64, 128) = 64 groups: ~144 MB per slot). The fix is to prepare
+// one 16-row block per work item instead of one expert per group - the same arithmetic, so the same bits, since
+// moe_mat_rows over rows i0 .. i0 + 15 gives the GEMV's bits for each of them (tests/moe_test.c's -b 1 gate); it was
+// not landed because the row-offset bookkeeping of the per-block version kept breaking the shared expert's path and
+// the per-group version is the tested, bit-exact one. A chunked-preflight caller must respect this bound.
+
 static size_t moe_group_bytes(const MoeSpec *s) {
     // one group's prepared matrices (gu, up, down); the shared expert's are prepared at load
     return moe_region(&s->gu) + (s->fused ? 0 : moe_region(&s->up)) + moe_region(&s->down) + 64;

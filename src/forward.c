@@ -2903,6 +2903,23 @@ static void trl_scratch(const RqModel *m, int nb, size_t *ks, size_t *ds) {
 
 typedef struct { RqCtx *c; RqSeq *s; int pos; float *logits, *hidden; } DecodeJob;
 
+typedef struct {
+    RqCtx *c;
+    int n, nseg, ntile, nrb, nsel;
+    int gemv;    // nsel == 1, logits by the decode GEMV (a last-row selection) into out
+    float *out;  // logits: nsel rows of vocab_size
+    int npop;    // segments starting a new KV cache tile (pop_seg)
+    int nsp;     // row blocks (single rows) whose attention is split over its blocks (rb_sp, att_sp)
+    int nbmax;   // blocks of ATT_P positions of the longest split row (att_sp layout)
+    int nhid;    // rows that want their hidden state without logits (hidden_row: a phase of its own)
+} PrefillJob;
+
+#ifdef GWENEDEG_PROFILE
+#define PPROF(i) do { if (tid == 0) PROF(c, i); } while (0)
+#else
+#define PPROF(i) ((void)0)
+#endif
+
 #include "layers.h"
 
 // phases of a decode job: per layer 4 (qkv + attention, wo, w1 + w3, w2), the classifier, the KV
@@ -3114,27 +3131,12 @@ int rq_decode_hidden(RqCtx *c, RqSeq *s, int token, float **logits, float *hidde
 
 // A batched pass: n rows in segments (rows of one sequence at consecutive positions), planned by
 // rq_forward_batch into the context's row / tile / row-block / logits-row arrays
-typedef struct {
-    RqCtx *c;
-    int n, nseg, ntile, nrb, nsel;
-    int gemv;    // nsel == 1, logits by the decode GEMV (a last-row selection) into out
-    float *out;  // logits: nsel rows of vocab_size
-    int npop;    // segments starting a new KV cache tile (pop_seg)
-    int nsp;     // row blocks (single rows) whose attention is split over its blocks (rb_sp, att_sp)
-    int nbmax;   // blocks of ATT_P positions of the longest split row (att_sp layout)
-    int nhid;    // rows that want their hidden state without logits (hidden_row: a phase of its own)
-} PrefillJob;
 
 // (a linear layer: 10 with its 3 recurrence phases; the hidden rows without logits: 1; an MTP view's input: 2)
 static int prefill_phases(const RqModel *m, int nhid, int nsel) {
     return 10 * m->n_apps + 4 + (nhid > 0) + 2 * (m->mtp_of != NULL) + (m->trl ? 12 * m->n_apps + trl_cls_phases(m, nsel > 0 ? nsel : 1) : 0);
 }
 
-#ifdef GWENEDEG_PROFILE
-#define PPROF(i) do { if (tid == 0) PROF(c, i); } while (0)
-#else
-#define PPROF(i) ((void)0)
-#endif
 
 static void prefill_worker(void *arg, int tid, int nt) {
     // rq_forward_batch's job: per layer 9 phases (the first layer 8): [residual + rmsnorm + quantize per
@@ -3159,11 +3161,7 @@ static void prefill_worker(void *arg, int tid, int nt) {
     int qh = m->qh, qd = p->n_heads * qh, rd = m->rope_dim, lw = hy->on ? lin_width(hy) : 0;
     int rch = n / (4 * nt) > 1 ? n / (4 * nt) : 1; // rows per claim in the per-row phases
     const PfSeg *seg = c->seg;
-    size_t bs = (size_t)nkv * ATT_P * hd;
     uint8_t *scr = c->kq_scr ? c->kq_scr + (size_t)tid * c->kq_scr_bytes : NULL;
-    float *att = c->att_b + (size_t)tid * att_scores_floats((size_t)m->att_rows * kv_mul, c->att_nb);
-    float *part = c->att_pb + (size_t)tid * m->att_rows * kv_mul * c->att_nb * ATT_PSTRIDE(hd);
-    float *conv = c->att_conv + (size_t)tid * 2 * ATT_P * hd;
     Gemm G;
 
     if (m->mtp_of) {
@@ -3226,7 +3224,6 @@ static void prefill_worker(void *arg, int tid, int nt) {
         const LayerApp *ap = &m->app[a];
         int l = ap->phys, al = m->kv_layer[l], li = m->lin_layer[l]; // (weights by phys)
         int ks = ap->kv, ss = ap->lin; // (state slots of the application; counters and order by a)
-        uint64_t loff = ks * (uint64_t)kv_dim; // (times the sequence's kv_len)
 
         if (a > 0) { // residual of the previous layer's ffn, attention rmsnorm + quantize, per row
             PH_BEGIN(n, rch)
@@ -3243,209 +3240,16 @@ static void prefill_worker(void *arg, int tid, int nt) {
             PPROF(PF_NORM);
         }
 
-        if (li >= 0) {
-            // Qwen3.5's linear attention: the qkv / z / alpha / beta GEMMs (one phase, into lin_b rows), then dn_prep per
-            // (segment, channel group: q / k of a key head, v of a value head, dn_prep_item) over the segment's rows in
-            // order (the conv state), dn_rec per (segment, value head, block
-            // of DN_BW v columns) over the rows in order (the block of S, 16 KB, stays in this thread's L1 for the whole
-            // chunk), and per row dn_out + the quantization of the row's outputs for ssm_out
-            float *lb = c->lin_b;
-            MatJob lj[4] = { { c->lin_b, lw, w->wqkv + li, hy->conv_dim }, { c->lin_b + hy->conv_dim, lw, w->wz + li, hy->vdim },
-                             { c->lin_b + hy->conv_dim + hy->vdim, lw, w->wa + li, hy->nv },
-                             { c->lin_b + hy->conv_dim + hy->vdim + hy->nv, lw, w->wb + li, hy->nv } };
-            if (m->trl) { // NariQ: the coded linears, whole (trl_pass)
-                TrlJob tj[4] = { { w->wqkv[li].trl, c->xb_b, xs, lb, lw, NULL }, { w->wz[li].trl, c->xb_b, xs, lb + hy->conv_dim, lw, NULL },
-                                 { w->wa[li].trl, c->xb_b, xs, lb + hy->conv_dim + hy->vdim, lw, NULL },
-                                 { w->wb[li].trl, c->xb_b, xs, lb + hy->conv_dim + hy->vdim + hy->nv, lw, NULL } };
-                trl_pass(c, tid, &k_, tj, 4, n);
-            } else {
-            gemm_plan(c, &G, 4, lj, &c->xq_b, xs, n, dim, c->bq_corr, c->bq_xf, c->bq_c16, nt);
-            G.xa = c->xb_b; // (F32 alpha / beta: the rmsnorm'd rows)
-            G.ldxa = xs;
-            {
-                const void *last = NULL;
-                PH_BEGIN_U(G.it0[G.nj], G.chunk, G.unit)
-                for (int it = lo; it < hi; it++)
-                    gemm_item(&G, it, scr, &last);
-                PH_END_NOEPI
-            }
-            }
-            PPROF(PF_QKV);
-            int npi = dn_prep_items(hy);
-            PH_BEGIN_DYN(job->nseg * npi, 1)
-            for (int it = lo; it < hi; it++) {
-                const PfSeg *sg = &seg[it / npi];
-                RqSeq *sq = sg->seq;
-                int h, t;
-                dn_prep_item(hy, it % npi, &h, &t);
-                float *st = sq->ssm + (size_t)ss * m->ssm_layer;
-                for (int b = sg->b0; b < sg->b0 + sg->n; b++) {
-                    int pos = c->row_pos[b];
-                    dn_prep_part(m, li, h, t, st, pos == 0, dn_ck(sq, ss, pos), lb + (size_t)b * lw,
-                                 b + 1 < sg->b0 + sg->n ? lb + (size_t)(b + 1) * lw : NULL);
-                }
-            }
-            PH_END_NOEPI
-                        PPROF(PF_DNPREP);
-            int nblk = dn_nblk(hy);
-            PH_BEGIN_DYN(job->nseg * hy->nv * nblk, 1)
-            for (int it = lo; it < hi; it++) {
-                const PfSeg *sg = &seg[it / (hy->nv * nblk)];
-                RqSeq *sq = sg->seq;
-                int h = it / nblk % hy->nv, jb = it % nblk, i0 = h * hy->dv;
-                float *st = sq->ssm + (size_t)ss * m->ssm_layer;
-                dn_rec_run(m, h, jb, st, sg->pos0 == 0, lb + (size_t)sg->b0 * lw, lw, c->xb_b + (size_t)sg->b0 * xs + i0, xs, sg->n,
-                           &sq->ckw, (size_t)ss * m->ssm_layer);
-            }
-            PH_END_NOEPI
-            PPROF(PF_DNREC);
-            PH_BEGIN(n, rch)
-            for (int b = lo; b < hi; b++) {
-                for (int h = 0; h < hy->nv; h++)
-                    dn_out(m, li, h, lb + (size_t)b * lw, c->xb_b + (size_t)b * xs + h * hy->dv);
-                QuantizedTensor xr = qrow(&c->xq_b, b, xs);
-                quantize_act(m, &xr, c->xb_b + (size_t)b * xs, hy->vdim);
-                act_prep_row(&xr, hy->vdim, c->bq_corr, c->bq_xf, c->bq_c16, b);
-            }
-            PH_END_NOEPI
-            PPROF(PF_DNOUT);
-            MatJob so = { c->xb_b, xs, w->wso + li, dim };
-            if (m->trl) {
-                TrlJob tj = { w->wso[li].trl, c->xb_b, xs, c->xb_b, xs, NULL };
-                trl_pass(c, tid, &k_, &tj, 1, n);
-            } else {
-            gemm_plan(c, &G, 1, &so, &c->xq_b, xs, n, hy->vdim, c->bq_corr, c->bq_xf, c->bq_c16, nt);
-            {
-                const void *last = NULL;
-                PH_BEGIN_U(G.it0[G.nj], G.chunk, G.unit)
-                for (int it = lo; it < hi; it++)
-                    gemm_item(&G, it, scr, &last);
-                PH_END_NOEPI
-            }
-            }
-            PPROF(PF_WO);
+        layer_app_qwen_only(ap);
+        if (ap->mix == MIX_DN) {
+            dn_prefill(c, w, li, ss, tid, nt, job, &k_);
+        } else if (ap->mix == MIX_ATT) {
+            AttnSpec ts = attn_spec_qwen(m, ks);
+            attn_pf(c, w, &ts, al, a, tid, nt, job, &k_);
         } else {
-        // qkv GEMMs (one phase)
-        MatJob qkv[3] = { { c->q_b, qd, w->wq + al, qd }, { c->k_b, kv_dim, w->wk + al, kv_dim },
-                          { c->v_b, kv_dim, w->wv + al, kv_dim } };
-        if (m->trl) {
-            TrlJob tj[3] = { { w->wq[al].trl, c->xb_b, xs, c->q_b, qd, NULL }, { w->wk[al].trl, c->xb_b, xs, c->k_b, kv_dim, NULL },
-                             { w->wv[al].trl, c->xb_b, xs, c->v_b, kv_dim, NULL } };
-            trl_pass(c, tid, &k_, tj, 3, n);
-        } else {
-        gemm_plan(c, &G, 3, qkv, &c->xq_b, xs, n, dim, c->bq_corr, c->bq_xf, c->bq_c16, nt);
-        {
-            const void *last = NULL;
-            PH_BEGIN_U(G.it0[G.nj], G.chunk, G.unit)
-            for (int it = lo; it < hi; it++)
-                gemm_item(&G, it, scr, &last);
-            PH_END_NOEPI
+            __builtin_unreachable(); // MIX_INK: Inkling's attention, INK.3
         }
-        }
-        PPROF(PF_QKV);
 
-        // QK-norm + RoPE, each row at its own position, and the K / V rows into the cache: one item per
-        // (16-position cache tile of one segment, kv head): its rows' query heads of that kv head, its key
-        // head (+ store) and value head (store). (Per tile only: a short chunk, e.g. 16 rows next to decode
-        // rows, ran on one thread, ~1.5 ms of a 16-row pass at 12 threads)
-        PH_BEGIN(job->ntile * nkv, 1)
-        for (int it = lo; it < hi; it++) {
-            const PfSeg *sg = &seg[c->tile_seg[it / nkv]];
-            RqSeq *sq = sg->seq;
-            char *kl = (char *)sq->key_cache + seq_kvb(sq, loff * sq->kv_len, 0);
-            char *vl = (char *)sq->value_cache + seq_kvb(sq, loff * sq->kv_len, 1);
-            int tb = c->tile_tb[it / nkv], pos0 = sg->pos0, g = it % nkv;
-            int t1 = (tb + 1) * ATT_T < pos0 + sg->n ? (tb + 1) * ATT_T : pos0 + sg->n;
-            for (int t = tb * ATT_T > pos0 ? tb * ATT_T : pos0; t < t1; t++) {
-                int b = sg->b0 + t - pos0;
-                const float *cs = c->rope_b + (size_t)b * hd;
-                float *kr = c->k_b + (size_t)b * kv_dim + g * hd;
-                qk_norm_rope(c->q_b + (size_t)b * qd + g * kv_mul * qh, kv_mul, qh, w->q_norm_weights + al * hd, hd, cs, rd);
-                att_q_rot(sq->att, c->q_b + (size_t)b * qd + g * kv_mul * qh, kv_mul, qh, hd);
-                qk_norm_rope(kr, 1, hd, w->k_norm_weights + al * hd, hd, cs, rd);
-                kv_store(sq->att, kl, vl, t, g, nkv, hd, kr, c->v_b + (size_t)b * kv_dim + g * hd);
-            }
-        }
-        PH_END_NOEPI
-        PPROF(PF_ROPE);
-
-        // causal attention: row b (position pos of its sequence) attends to positions 0..pos of that
-        // sequence, whose K/V are all in its cache now. Work item = (row block: up to att_rows rows of
-        // one segment, kv head): its rows x kv_mul query heads in one attention_kv call (K/V read once
-        // for all of them); a split row block (a single row, few items in the pass) has one item per
-        // (kv head, block of ATT_P positions), the last block of a kv head to finish combines (as in
-        // decode). Longest items first, for the load balance. The last of a row block's kv heads to
-        // finish quantizes its rows for wo (into xq_b: the qkv GEMM is done with it)
-        int ncl = job->nrb + job->nsp * nkv; // dependency counters per layer: row blocks, (split row block, kv head)
-        PH_BEGIN_DYN(c->rb_it0[job->nrb], 1)
-        for (int it = lo; it < hi; it++) {
-            int rb = 0, r1 = job->nrb; // the row block holding item it: rb_it0[rb] <= it < rb_it0[rb + 1]
-            while (r1 - rb > 1) {
-                int mid = (rb + r1) / 2;
-                if (c->rb_it0[mid] <= it) rb = mid; else r1 = mid;
-            }
-            int i = it - c->rb_it0[rb], sp = c->rb_sp[rb];
-            RqSeq *sq = seg[c->rb_seg[rb]].seq;
-            char *kl = (char *)sq->key_cache + seq_kvb(sq, loff * sq->kv_len, 0);
-            char *vl = (char *)sq->value_cache + seq_kvb(sq, loff * sq->kv_len, 1);
-            int b0 = c->rb_b0[rb], b1 = c->rb_b1[rb], nv = 0, nbk = (c->row_pos[b0] + 1 + ATT_P - 1) / ATT_P;
-            int g = sp >= 0 ? i / nbk : i;
-            const float *qv[ATT_NV_MAX];
-            float *ov[ATT_NV_MAX], *pv[ATT_NV_MAX];
-            int npv[ATT_NV_MAX];
-            for (int b = b0; b < b1; b++)
-                for (int r = 0; r < kv_mul; r++, nv++) {
-                    int h = g * kv_mul + r;
-                    qv[nv] = c->q_b + (size_t)b * qd + h * qh;
-                    ov[nv] = c->xb_b + (size_t)b * xs + h * hd;
-                    npv[nv] = c->row_pos[b] + 1;
-                    if (sp >= 0)
-                        pv[nv] = c->att_sp + ((size_t)sp * p->n_heads + h) * job->nbmax * ATT_PSTRIDE(hd);
-                }
-            size_t o = kv_tile(0, g, nkv, hd);
-            if (sp >= 0) { // block j of the single row b0
-                int j = i % nbk;
-                attention_part(sq->att, nv, qv, ov, pv, npv, j, j + 1, kl + seq_kvb(sq, o, 0), vl + seq_kvb(sq, o, 1), bs, hd, m->att_scale,
-                               att, conv);
-                if (rq_count(S, a * ncl + job->nrb + sp * nkv + g, 1) < nbk)
-                    continue;
-                for (int r = 0; r < nv; r++)
-                    att_combine(ov[r], nbk, pv[r], ATT_PSTRIDE(hd), hd);
-            } else {
-                attention_kv(sq->att, nv, qv, ov, npv, kl + seq_kvb(sq, o, 0), vl + seq_kvb(sq, o, 1), bs, hd, m->att_scale, att, part,
-                             conv);
-            }
-            att_o_unrot(sq->att, ov, nv, hd);
-            if (rq_count(S, a * ncl + rb, 1) < nkv)
-                continue;
-            for (int b = b0; b < b1; b++) {
-                QuantizedTensor xq = qrow(&c->xq_b, b, xs);
-                if (m->gated) // (the gate: after every kv head of the row is done)
-                    for (int h = 0; h < p->n_heads; h++)
-                        attn_gate(c->xb_b + (size_t)b * xs + h * hd, c->q_b + (size_t)b * qd + h * qh + hd, hd);
-                quantize_act(m, &xq, c->xb_b + (size_t)b * xs, all_heads_dim);
-                act_prep_row(&xq, all_heads_dim, c->bq_corr, c->bq_xf, c->bq_c16, b);
-            }
-        }
-        PH_END_NOEPI
-        PPROF(PF_ATT);
-
-        MatJob wo = { c->xb_b, xs, w->wo + al, dim };
-        if (m->trl) {
-            TrlJob tj = { w->wo[al].trl, c->xb_b, xs, c->xb_b, xs, NULL };
-            trl_pass(c, tid, &k_, &tj, 1, n);
-        } else {
-        gemm_plan(c, &G, 1, &wo, &c->xq_b, xs, n, all_heads_dim, c->bq_corr, c->bq_xf, c->bq_c16, nt);
-        {
-            const void *last = NULL;
-            PH_BEGIN_U(G.it0[G.nj], G.chunk, G.unit)
-            for (int it = lo; it < hi; it++)
-                gemm_item(&G, it, scr, &last);
-            PH_END_NOEPI
-        }
-        }
-        PPROF(PF_WO);
-        }
 
         // residual, ffn rmsnorm, quantize
         PH_BEGIN(n, rch)

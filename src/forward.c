@@ -314,6 +314,8 @@ static void ck_forget_pending(RqSeq *s) {
 }
 
 void rq_seq_reset(RqSeq *s) {
+    if (s->ink_conv) // (Inkling's conv histories: a fresh sequence starts with none)
+        memset(s->ink_conv, 0, s->ink_conv_n * sizeof(float));
     s->len = 0;
     s->hvalid = 0;
     s->hpos = -1;
@@ -423,6 +425,7 @@ int rq_seq_checkpoint_drop(RqSeq *s, int pos) {
 
 int rq_seq_keep(const RqSeq *s, int n) {
     if (n < 0 || n > s->len) return RQ_ERR_ARG;
+    if (s->m->ink) return n == s->len ? n : 0; // (Inkling's conv histories cannot be rewound: no checkpoints)
     if (!s->m->hy.on || n == s->len) return n;
     int b = ck_best(s, n);
     return b >= 0 ? s->ck[b].pos : 0;
@@ -432,6 +435,13 @@ int rq_seq_truncate(RqSeq *s, int n) {
     // (the cache entries past n are overwritten by the next tokens: positions only ever grow from len). A
     // hybrid model: back to the longest checkpoint <= n, else to 0, unless n == len
     if (n < 0 || n > s->len) return RQ_ERR_ARG;
+    if (s->m->ink) { // (Inkling: no conv-state checkpoints, so a rewind goes back to 0; the histories are zeroed
+        if (n < s->len) {  // by the next pass, ink_pass)
+            n = 0;
+            s->len = 0;
+            return RQ_OK;
+        }
+    }
     if (s->m->hy.on) {
         ck_forget_pending(s);
         if (n < s->len) {
@@ -577,6 +587,7 @@ int rq_seq_copy(RqSeq *dst, const RqSeq *src, int n) {
     // src's length (its current state), else src's longest checkpoint <= n, else 0
     if (!dst || !src || dst == src || dst->m != src->m || dst->att != src->att || n < 0 || n > src->len || n > dst->cap)
         return RQ_ERR_ARG;
+    if (src->m->ink && n != src->len) n = 0; // (Inkling's conv histories: only a whole-length copy; else empty)
     if (src->m->hy.on) {
         int b = n == src->len ? -1 : ck_best(src, n);
         n = n == src->len ? n : b >= 0 ? src->ck[b].pos : 0;
@@ -589,6 +600,15 @@ int rq_seq_copy(RqSeq *dst, const RqSeq *src, int n) {
         rq_parallel(copy_worker, &j);
     }
     memcpy(dst->tokens, src->tokens, (size_t)n * sizeof(int));
+    if (src->m->ink && n > 0) { // the conv histories (their size: a pass's scratch; the same model, so the same)
+        if (dst->ink_conv_n < src->ink_conv_n) {
+            free(dst->ink_conv);
+            dst->ink_conv = malloc(src->ink_conv_n * sizeof(float));
+            dst->ink_conv_n = dst->ink_conv ? src->ink_conv_n : 0;
+            if (!dst->ink_conv) return RQ_ERR_NOMEM;
+        }
+        memcpy(dst->ink_conv, src->ink_conv, src->ink_conv_n * sizeof(float));
+    }
     seq_grow(dst, n);
     // (an MTP view's rows, as a truncation of src: internal.h)
     dst->hvalid = src->hvalid < n ? src->hvalid : n;

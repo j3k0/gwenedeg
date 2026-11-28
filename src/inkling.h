@@ -197,6 +197,7 @@ typedef struct InkScratch {
     int *pblk;   // [nrows] blocks at the end of the previous pass
     float *q, *kk, *vv, *rel, *sink, *gate, *ao, *h, *mo, *ins, *mixb, *tmp, *tmp2, *nst, *g1, *tab, *dyn, *sc, *kf, *vf, *win;
     float *nbuf; // [maxb + 2][dim]: the mixes' normed states
+    float *attp; // [dim]: the attention's W_o output and the post-attention conv's result (the residual)
     float *tmp3; // [2 exp_ffn]: the experts' gate | up rows
     float *ctloo, *ctlfg; // [dim] each: the control's forget / gain rows
     float *ra, *rb, *eact; // lmax: the router's logits, the top-k ids / weights, an expert's hidden values
@@ -213,7 +214,7 @@ static void ink_scratch_free(InkScratch *S) {
     if (!S) return;
     void *b[] = { S->x, S->blk, S->nblk, S->x0, S->b0, S->bank, S->nbank, S->prev, S->pblk, S->q, S->kk, S->vv, S->rel,
                   S->sink, S->gate, S->ao, S->h, S->mo, S->ins, S->mixb, S->tmp, S->tmp2, S->nst, S->g1, S->tab, S->dyn,
-                  S->sc, S->kf, S->vf, S->win, S->nbuf, S->tmp3, S->ctloo, S->ctlfg, S->ra, S->rb, S->eact,
+                  S->sc, S->kf, S->vf, S->win, S->nbuf, S->attp, S->tmp3, S->ctloo, S->ctlfg, S->ra, S->rb, S->eact,
                   S->dump_prefix, S->act.q.q, S->act.q.s, S->act.corr, S->act.xf, S->act.c16, S->act.f };
     if (S->dump_fp) {
         for (int i = 0; i < S->dump_n; i++)
@@ -283,7 +284,8 @@ static InkScratch *ink_scratch(RqCtx *c, int nrows, int cap) {
     S->sink = calloc((size_t)nh, sizeof(float));
     S->gate = calloc((size_t)nh * hd, sizeof(float));
     S->ao = calloc((size_t)nh * hd, sizeof(float)); // (the attention's output is nh * hd wide, not dim)
-    S->h = calloc((size_t)nh * hd, sizeof(float));
+    S->h = calloc((size_t)d, sizeof(float)); // (the glue's x + attention output: dim wide even when nh * hd < dim)
+    S->attp = calloc((size_t)d, sizeof(float));
     S->mo = calloc(d, sizeof(float));
     S->ins = calloc(3 * d, sizeof(float));
     S->mixb = calloc(4 * d, sizeof(float)); // (the messages' 4 rows)
@@ -313,7 +315,7 @@ static InkScratch *ink_scratch(RqCtx *c, int nrows, int cap) {
     if (!S->x || !S->blk || !S->nblk || !S->x0 || !S->b0 || !S->bank || !S->nbank || !S->prev || !S->pblk || !S->q ||
         !S->kk || !S->vv || !S->rel || !S->sink || !S->gate || !S->ao || !S->h || !S->mo || !S->ins || !S->mixb ||
         !S->tmp || !S->tmp2 || !S->nst || !S->g1 || !S->tab || !S->dyn || !S->sc || !S->kf || !S->vf || !S->win ||
-        !S->nbuf || !S->tmp3 || !S->ctloo || !S->ctlfg || !S->ra || !S->rb || !S->eact || !S->act.q.q ||
+        !S->nbuf || !S->tmp3 || !S->attp || !S->ctloo || !S->ctlfg || !S->ra || !S->rb || !S->eact || !S->act.q.q ||
         !S->act.q.s || !S->act.corr || !S->act.xf || !S->act.c16 || !S->act.f) {
         ink_scratch_free(S);
         c->ink = NULL;
@@ -648,7 +650,7 @@ static void ink_attn(InkRow *r, const float *xq, const float *xk, const float *x
     for (int i = 0; i < nh * hd; i++)
         ao[i] = ao[i] * ink_sigmoid(gate[i]);
     ink_rows(S->tmp, &L->o, ao, m, &S->act, nh * hd, 0, dim);
-    ink_conv(r, ao, S->tmp, L->post_conv, NULL, dim, 1, h_a);
+    ink_conv(r, S->attp, S->tmp, L->post_conv, NULL, dim, 1, h_a);
 }
 
 // one application over all rows of the pass, in order
@@ -720,10 +722,10 @@ static int ink_app(InkRow *R, int nrows, RqSeq *s, int a) {
         if (l % ink->blk_size == 0) {
             memcpy(blk + (size_t)nb * dim, x, (size_t)dim * sizeof(float));
             S->nblk[i] = ++nb;
-            res = S->ao;
+            res = S->attp;
         } else {
             for (int j = 0; j < dim; j++)
-                S->h[j] = x[j] + S->ao[j];
+                S->h[j] = x[j] + S->attp[j];
             res = S->h;
         }
         // 6. the FFN: mix([blocks (this layer's push included), res], ffn_res_query), the control, the router + experts,

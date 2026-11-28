@@ -172,13 +172,22 @@ int gguf_get_int(const Gguf *g, const char *key, int64_t *v) {
     return 1;
 }
 
-static int gguf_get_float(const Gguf *g, const char *key, float *v) {
+int gguf_get_float(const Gguf *g, const char *key, float *v) {
     // f32 (or f64, rounded) scalar metadata, 0 if absent
     const GgufKV *kv = gguf_find(g, key);
     if (!kv) return 0;
     if (kv->type == GV_F32) memcpy(v, g->map + kv->off, 4);
     else if (kv->type == GV_F64) { double d; memcpy(&d, g->map + kv->off, 8); *v = (float)d; }
     else gguf_fail(g, "metadata %s is not a float", key);
+    return 1;
+}
+
+int gguf_get_bool(const Gguf *g, const char *key, int *v) {
+    // boolean scalar metadata, 0 if absent; a value of another type fails
+    const GgufKV *kv = gguf_find(g, key);
+    if (!kv) return 0;
+    if (kv->type != GV_BOOL) gguf_fail(g, "metadata %s is not a boolean", key);
+    *v = *(const uint8_t *)(g->map + kv->off) != 0;
     return 1;
 }
 
@@ -229,6 +238,71 @@ const uint8_t *gguf_weight(const Gguf *g, const char *name, uint32_t type, uint6
     return g->map + t->off;
 }
 
+static void gguf_config_ink(const Gguf *g, Config *c, float *rope_theta, int *rope_dim, Hybrid *hy) {
+    // Inkling-2 (inkling2_loop, the looped MoE; PLAN-INKLING.md): the shared shapes into Config here (the
+    // tokenizer-only load stops at this), the architecture's own keys and every tensor by the loader's
+    // ink_* functions (model.c). head_count / head_count_kv are per-layer arrays (uniform in the files
+    // this supports); there is no RoPE (rope.dimension_count 0); the FFN is the routed experts'
+    int64_t v[5];
+    const char *names[] = { "block_count", "embedding_length", "context_length", "attention.key_length", "attention.value_length" };
+    char key[96];
+    for (int i = 0; i < 5; i++) {
+        snprintf(key, sizeof(key), "inkling2_loop.%s", names[i]);
+        if (!gguf_get_int(g, key, &v[i])) gguf_fail(g, "metadata %s missing", key);
+        if (v[i] < 1 || v[i] > (i == 0 ? 4096 : (1 << 20))) gguf_fail(g, "metadata %s out of range", key);
+    }
+    if (v[3] != v[4]) gguf_fail(g, "attention key_length != value_length is not supported%s", NULL);
+    const char *hk[2] = { "attention.head_count", "attention.head_count_kv" };
+    int hv[2];
+    for (int i = 0; i < 2; i++) {
+        snprintf(key, sizeof(key), "inkling2_loop.%s", hk[i]);
+        const GgufKV *a = gguf_get_array(g, key, GV_I32);
+        if (!a) gguf_fail(g, "metadata %s missing", key);
+        if (a->n != (uint64_t)v[0]) gguf_fail(g, "metadata %s: need one value per layer", key);
+        const int32_t *p = (const int32_t *)(g->map + a->off);
+        for (uint64_t l = 1; l < a->n; l++)
+            if (p[l] != p[0]) gguf_fail(g, "metadata %s: per-layer head counts are not supported", key);
+        if (p[0] < 1 || p[0] > (1 << 16)) gguf_fail(g, "metadata %s out of range", key);
+        hv[i] = p[0];
+    }
+    if (hv[0] % hv[1]) gguf_fail(g, "head_count is not a multiple of head_count_kv%s", NULL);
+    if (hv[0] > (1 << 20) / v[3] || hv[1] > (1 << 20) / v[3])
+        gguf_fail(g, "head_count x head dimension is too large%s", NULL);
+    for (int i = 0; i < 2; i++) { // (the sliding layers' key / value lengths, if present: the same)
+        snprintf(key, sizeof(key), "inkling2_loop.attention.%s_length_swa", i ? "value" : "key");
+        int64_t swa;
+        if (gguf_get_int(g, key, &swa) && swa != v[3 + i]) gguf_fail(g, "metadata %s != attention key / value length", key);
+    }
+    float eps = 0;
+    snprintf(key, sizeof(key), "inkling2_loop.attention.layer_norm_rms_epsilon");
+    if (!gguf_get_float(g, key, &eps) || eps != 1e-6f) gguf_fail(g, "%s must be 1e-6 (the engine's RMSNorm)", key);
+    int64_t rd = 0;
+    snprintf(key, sizeof(key), "inkling2_loop.rope.dimension_count");
+    if (gguf_get_int(g, key, &rd) && rd != 0) gguf_fail(g, "RoPE is not part of inkling2_loop (%s != 0)", key);
+    int64_t ffl = 0;
+    snprintf(key, sizeof(key), "inkling2_loop.expert_feed_forward_length");
+    if (!gguf_get_int(g, key, &ffl)) gguf_fail(g, "metadata %s missing", key);
+    if (ffl < 1 || ffl > (1 << 20)) gguf_fail(g, "metadata %s out of range", key);
+    const GgufTensor *emb = gguf_tensor(g, "token_embd.weight");
+    if (!emb || emb->n_dims != 2 || emb->ne[0] != (uint64_t)v[1] || emb->ne[1] > (1 << 24))
+        gguf_fail(g, "tensor token_embd.weight missing or not [embedding_length, vocab]%s", NULL);
+    memset(c, 0, sizeof(*c));
+    c->magic_number = GGUF_MAGIC;
+    c->version = (int)g->version;
+    c->n_layers = (int)v[0];
+    c->dim = (int)v[1];
+    c->hidden_dim = (int)ffl; // the routed experts' FFN length
+    c->n_heads = hv[0];
+    c->n_kv_heads = hv[1];
+    c->seq_len = (int)v[2];
+    c->head_dim = (int)v[3];
+    c->vocab_size = (int)emb->ne[1]; // (padded: the tokenizer's tokens and vocab_size_unpadded are fewer)
+    c->group_size = 32;
+    memset(hy, 0, sizeof(*hy));
+    *rope_theta = 1e6f; // (no RoPE: unused)
+    *rope_dim = 0;
+}
+
 void gguf_config(const Gguf *g, Config *c, float *rope_theta, int *rope_dim, Hybrid *hy) {
     // the hyperparameters from the metadata (llama.cpp's qwen3 / qwen35 keys), checked against what this
     // engine implements: Qwen3 (any RoPE theta: 1e6, the 2507 models 5e6; no RoPE scaling) with RMSNorm
@@ -243,11 +317,15 @@ void gguf_config(const Gguf *g, Config *c, float *rope_theta, int *rope_dim, Hyb
         if (g->kv[i].key_len >= 15 && !memcmp(g->kv[i].key, "prism.hadamard.", 15))
             gguf_fail(g, "Hadamard-folded weights (prism.hadamard.* metadata) are not supported%s", NULL);
     const char *arch = gguf_get_str(g, "general.architecture", &n);
+    if (arch && n == 13 && !memcmp(arch, "inkling2_loop", 13)) { // (Inkling-2: its own config path)
+        gguf_config_ink(g, c, rope_theta, rope_dim, hy);
+        return;
+    }
     int q35 = arch && n == 6 && !memcmp(arch, "qwen35", 6);
     if (!q35 && (!arch || n != 5 || memcmp(arch, "qwen3", 5))) {
         char a[40];
         snprintf(a, sizeof(a), "%.*s", arch ? (int)(n < 32 ? n : 32) : 6, arch ? arch : "(none)");
-        gguf_fail(g, "architecture '%s' is not supported (need qwen3 or qwen35)", a);
+        gguf_fail(g, "architecture '%s' is not supported (need qwen3, qwen35 or inkling2_loop)", a);
     }
     const char *A = q35 ? "qwen35" : "qwen3";
     char key[96];

@@ -787,6 +787,9 @@ static void repack_report(const char *path, RqModelOpts o) {
     o.repack = 0;
     RqModel *m = rq_model_load(path, &o, err, sizeof(err));
     if (!m) die(err);
+    RqModelInfo ri_info;
+    rq_model_info(m, &ri_info);
+    if (ri_info.inkling) { rq_model_free(m); die("--repack-info: inkling2_loop has no forward pass to time yet"); }
     RqRepackInfo ri;
     double c1, c4, w0 = 0, t1, t4, w;
     rq_repack_info(m, &ri);
@@ -898,6 +901,7 @@ int main(int argc, char *argv[]) {
     int mtp_vocab = -1;         // --mtp-vocab (-D mtp: RqMtpOpts.vocab; 0 all; -1: RQ_MTP_VOCAB_DEFAULT)
     int repack = 0, repack_info = 0; // --repack[=LIST] / --no-repack (-1): RqModelOpts.repack; --repack-info
     int act256 = 0;             // --act256 / --no-act256: RqModelOpts.act256 (0: the file's choice)
+    int load_only = 0;          // --load-only: validate the model and tensor headers, then exit
 
     // poor man's C argparse so we can override the defaults above from the command line
     if (argc >= 2) { checkpoint_path = argv[1]; } else { error_usage(); }
@@ -905,6 +909,7 @@ int main(int argc, char *argv[]) {
         // the flags without a value (i - 1: the loop's step is 2)
         if (!strcmp(argv[i], "--act256")) { act256 = 1; i--; continue; }
         if (!strcmp(argv[i], "--no-act256")) { act256 = -1; i--; continue; }
+        if (!strcmp(argv[i], "--load-only")) { load_only = 1; i--; continue; }
         if (!strcmp(argv[i], "--repack") || !strcmp(argv[i], "--no-repack") || !strcmp(argv[i], "--repack-info") ||
             !strncmp(argv[i], "--repack=", 9)) {
             if (argv[i][2] == 'n') repack = -1;
@@ -1015,6 +1020,9 @@ int main(int argc, char *argv[]) {
         RqModelOpts o = { 0, 1, 0 };
         RqModel *m = rq_model_load(checkpoint_path, &o, err, sizeof(err));
         if (!m) die(err);
+        RqModelInfo mi;
+        rq_model_info(m, &mi);
+        if (mi.inkling && !strcmp(mode, "render")) die("inkling2_loop: -m render is not wired yet (use -m tokenize)");
         enable_thinking = thinking_default(m, enable_thinking, thinking_given, effort, effort_given, 0);
         // (-m render: the library's rendering for -r as given, e.g. Thinking-2507 with thinking off as gwenedeg serve
         // renders a constrained request; the chat forces the variant's mode: thinking_for)
@@ -1038,6 +1046,7 @@ int main(int argc, char *argv[]) {
     int dequant = strcmp(mode, "dequant") == 0;
     RqModelOpts o = { ctx_length, 0, dequant, mem, rq_kv_bits(kv_type), page_cache, 0, repack };
     o.act256 = act256;
+    o.load_only = load_only;
     if (repack_info) { // (the model loaded and timed with each choice in turn)
         repack_report(checkpoint_path, o);
         return 0;
@@ -1049,6 +1058,12 @@ int main(int argc, char *argv[]) {
     if (info.warning) fprintf(stderr, "warning: %s\n", info.warning);
     if (repack > 0) rq_repack_note(m);
     if (mem_given) print_memory(m, info.seq_len);
+    if (load_only) {
+        printf("load ok: %s\n", checkpoint_path);
+        rq_model_free(m);
+        return 0;
+    }
+    if (info.inkling) die("inkling2_loop: the forward pass is not implemented yet (use --load-only or -m tokenize)");
     if (dequant) {
         dump_dequant(m, prompt, out_path);
         rq_model_free(m);

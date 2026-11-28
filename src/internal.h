@@ -209,6 +209,8 @@ enum { GV_U8, GV_I8, GV_U16, GV_I16, GV_U32, GV_I32, GV_F32, GV_BOOL, GV_STR, GV
 enum { GGML_F32 = 0, GGML_F16 = 1, GGML_Q8_0 = 8, GGML_I32 = 26, GGML_BF16 = 30 }; // tensor types (ggml numbering) used here
 #define Q8_0_BLOCK 34 // ggml block_q8_0: fp16 scale d, int8 qs[32]; value = qs[i] * d
 
+struct InkModel; // Inkling-2 (arch inkling2_loop): config, weights, schedule (inkling_model.h)
+
 typedef struct { const char *key; uint64_t key_len, off, n; uint32_t type, arr_type; } GgufKV; // off: value / first element
 typedef struct { const char *name; uint64_t name_len, ne[4], off, size; uint32_t type, n_dims; } GgufTensor; // off: in file
 typedef struct {
@@ -313,6 +315,7 @@ struct RqModel {
     float rope_log_theta;       // (float)ln(rope_theta), the form rope_row uses
     int rope_dim;               // rotated dims per head (Qwen3: head_dim; Qwen3.5: 64 of 256, the rest passes through)
     Hybrid hy;                  // Qwen3.5's hybrid layers (hy.on), else all 0
+    struct InkModel *ink;       // Inkling-2 (arch inkling2_loop): its config and weights (inkling_model.h), else NULL
     MtpBlock mtp;               // an MTP block (mtp.layer >= 0; with weights only), not used by the model's forward passes
                                 // (an MTP view's: rq_mtp_load)
     int n_attn;                 // attention layers: those with weights (Qwen3: n_layers)
@@ -377,6 +380,8 @@ RQ_NORETURN void gguf_fail(const Gguf *g, const char *fmt, const char *arg);
 uint64_t gguf_str(const Gguf *g, uint64_t *pos, const char **s, const char *what);
 void gguf_parse(Gguf *g);
 int gguf_get_int(const Gguf *g, const char *key, int64_t *v);
+int gguf_get_bool(const Gguf *g, const char *key, int *v);
+int gguf_get_float(const Gguf *g, const char *key, float *v);
 const char *gguf_get_str(const Gguf *g, const char *key, uint64_t *len);
 const GgufKV *gguf_get_array(const Gguf *g, const char *key, uint32_t type);
 const GgufTensor *gguf_tensor(const Gguf *g, const char *name);

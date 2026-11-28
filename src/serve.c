@@ -1243,6 +1243,11 @@ int serve_main(int argc, char **argv) {
     pthread_mutex_init(&a.mu, NULL);
     a.m = m;
     rq_model_info(m, &a.info);
+    if (a.info.inkling) {
+        fprintf(stderr, "gwenedeg serve: inkling2_loop's forward pass is not implemented yet (load with --load-only in the CLI)\n");
+        rq_model_free(m);
+        return 1;
+    }
     if (a.info.warning) fprintf(stderr, "warning: %s\n", a.info.warning);
     if (rq_chat_check(m, 0, err, sizeof(err)) != RQ_OK || rq_chat_check(m, 1, err, sizeof(err)) != RQ_OK) {
         fprintf(stderr, "gwenedeg serve: the chat templates are missing (%s)\n", err);

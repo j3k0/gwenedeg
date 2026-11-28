@@ -89,6 +89,9 @@ typedef struct {
                         // .act256: what was taken); > 0 on (gwenedeg --act256), < 0 off (--no-act256). Every build and path
                         // gives the same results under either. Never on for NariQ (trellis) files or a hidden size not a
                         // multiple of 256 (> 0: a warning)
+    int load_only;      // validate the metadata and every required tensor header / shape / type, then stop before
+                        // reading tensor payloads or building the tokenizer (gwenedeg --load-only). The memory
+                        // estimate is still computed, but not checked: no sequence or runtime buffers are needed
 } RqModelOpts;
 enum { RQ_REPACK_ALL = 1, RQ_REPACK_IQ3_S = 2, RQ_REPACK_IQ3_XXS = 4 };
 
@@ -155,6 +158,7 @@ typedef struct {
                            // rq_seq_checkpoint_at); 0 for Qwen3
     unsigned long long fingerprint; // of the model file (its size, first MiB, last 64 KiB): the owner of saved sequences
     int act256;            // one activation scale per 256 (RqModelOpts.act256 as taken: the file's choice or forced)
+    int inkling;           // an inkling2_loop model (the looped MoE; loader only until its forward pass lands)
 } RqModelInfo;
 void rq_model_info(const RqModel *m, RqModelInfo *info);
 

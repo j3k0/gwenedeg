@@ -44,6 +44,14 @@
 #ifndef GWENEDEG_MOE_H
 #define GWENEDEG_MOE_H
 
+// (the workers do not call the op yet - INK.3's next step is the three FFN phases on it - so its functions are
+// unused in forward.c until then: MOE_UNUSED keeps -Wall quiet without lying about the code path)
+#if defined(__GNUC__) || defined(__clang__)
+    #define MOE_UNUSED __attribute__((unused))
+#else
+    #define MOE_UNUSED
+#endif
+
 #if defined(__GNUC__) && !defined(__clang__)
     #define MOE_EXACT __attribute__((optimize("fp-contract=off", "no-associative-math", "no-reciprocal-math")))
     #define MOE_SCALAR __attribute__((noinline, optimize("fp-contract=off", "no-associative-math", "no-reciprocal-math", \
@@ -355,7 +363,7 @@ static size_t moe_group_bytes(const MoeSpec *s) {
 
 static void moe_work_free(MoeWork *wk);
 
-static int moe_work_alloc(MoeWork *wk, const MoeSpec *s, int nb) {
+MOE_UNUSED static int moe_work_alloc(MoeWork *wk, const MoeSpec *s, int nb) {
     // the pass's buffers for nb rows. 1, or 0 (no memory / shapes the op does not take)
     if (!moe_spec_ok(s)) return 0;
     memset(wk, 0, sizeof(*wk));
@@ -540,8 +548,8 @@ static void moe_mat_rows(void *ctx, const QuantizedTensor *w, float *out, int ld
                 r->c16 ? r->c16 + (size_t)r->b0 * (k / 16) : NULL, nb, k, i0, i1);
 }
 
-static void moe_run(RqSync *S, void *ctx, const MoeSpec *s, MoeWork *wk, const MoeIn *in, float *out, int ldo, int tid,
-                    int *kp) {
+MOE_UNUSED static void moe_run(RqSync *S, void *ctx, const MoeSpec *s, MoeWork *wk, const MoeIn *in, float *out,
+                               int ldo, int tid, int *kp) {
     // the op: moe_phases(s) phases from *kp on; out[b * ldo + i] = the MoE FFN's output of row b (i < dim).
     // ctx goes to MOE_ROWS_MM / MOE_QUANTIZE (forward.c: the RqCtx c; a test's own)
     const int nb = wk->nb, dim = s->dim, ffn = s->ffn, K = wk->K, Kx = wk->Kx;
@@ -648,7 +656,7 @@ static void moe_run(RqSync *S, void *ctx, const MoeSpec *s, MoeWork *wk, const M
 
 #include "inkling_model.h" // (InkModel / InkLayer: the Inkling-2 spec builder; needs internal.h's QuantizedTensor)
 
-static MoeSpec moe_spec_inkling(const InkModel *ink, int l, int dim) {
+MOE_UNUSED static MoeSpec moe_spec_inkling(const InkModel *ink, int l, int dim) {
     // Inkling-2's FFN (PLAN-INKLING 1.2 item 8, report-hf.md A2-A4): the sigmoid router with exp_probs_b, the top-k
     // on p + bias, the weights renormalized, the route scale 8, the fused gate_up (rows 0 .. I-1 gate, I .. 2I-1 up),
     // SiTU with its two betas, 3-D experts (expert e's rows at e * rows_per_expert: ink_expert_rows), no shared

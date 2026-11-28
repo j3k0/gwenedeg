@@ -210,6 +210,7 @@ enum { GGML_F32 = 0, GGML_F16 = 1, GGML_Q8_0 = 8, GGML_I32 = 26, GGML_BF16 = 30 
 #define Q8_0_BLOCK 34 // ggml block_q8_0: fp16 scale d, int8 qs[32]; value = qs[i] * d
 
 struct InkModel; // Inkling-2 (arch inkling2_loop): config, weights, schedule (inkling_model.h)
+struct InkScratch; // Inkling-2: the forward pass's scratch (inkling.h), kept in the context
 
 typedef struct { const char *key; uint64_t key_len, off, n; uint32_t type, arr_type; } GgufKV; // off: value / first element
 typedef struct { const char *name; uint64_t name_len, ne[4], off, size; uint32_t type, n_dims; } GgufTensor; // off: in file
@@ -477,6 +478,11 @@ struct RqSeq {
     // hprev from such a file loaded whole, else -1. The forward passes leave them as they are (spec.c sets them)
     int hvalid, hpos;
     float *hprev;
+    // Inkling-2 (inkling2_loop): the four short convs' input histories of every layer application (n_apps x
+    // 4 x (conv_k - 1) x S->convch floats, allocated by the first Inkling pass; ink_conv_state in inkling.h). They
+    // cannot be rewound: a rewind has to clear them (rq_seq_truncate: no; a reset / a fresh sequence: zeroed)
+    float *ink_conv;
+    size_t ink_conv_n;
 };
 
 // bytes of a cache offset of e elements (a whole number of tiles: layers, blocks of ATT_P positions, kv_tile) in the

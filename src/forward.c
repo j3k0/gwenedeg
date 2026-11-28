@@ -30,6 +30,9 @@ static void smb_config(RqCtx *c); // (GWENEDEG_SMB, GWENEDEG_BD: below)
 #define TRL_CHMAX 4096 // inputs per activation-side item at most (trl_chunk: max(cblk, 1024); cblk <= 4096 at load)
 static void trl_scratch(const RqModel *m, int nb, size_t *ks, size_t *ds);
 static inline int trl_cls_phases(const RqModel *m, int nsel);
+// Inkling-2's pass (inkling.h, included by layers.h): its scratch is freed with the context (rq_ctx_free)
+struct InkScratch;
+static void ink_scratch_free(struct InkScratch *S);
 
 // rows b0..b0+n-1 of a batched pass: seq's positions pos0..; the segment's logits mode, its hidden rows' output and its
 // MTP view's h input rows (RqSegment.hidden / h_in, NULL: none / zeros)
@@ -115,6 +118,10 @@ struct RqCtx {
     void *probindex;    // sampler scratch (sampler.c: vocab_size candidates)
     void *probindex_t;  // the same per thread (rq_sample_batch), allocated at its first use
     int probindex_nt;
+    // Inkling-2 (inkling2_loop): the pass's scratch (inkling.h), its rows, and the pass's error
+    struct InkScratch *ink;
+    void *ink_rows;
+    int ink_rows_n, ink_err;
     char err[256];      // the last error's details
 #ifdef GWENEDEG_PROFILE
     double pf_time[PF_N], pf_t;
@@ -212,6 +219,7 @@ void rq_seq_free(RqSeq *s) {
         free_big(s->ck[i].st, s->ssm_bytes);
     free(s->tokens);
     free(s->hprev);
+    free(s->ink_conv);
     free(s);
 }
 
@@ -796,6 +804,8 @@ void rq_ctx_free(RqCtx *c) {
                      c->row_pos, c->row_seg, c->seg, c->tile_seg, c->tile_tb, c->rb_seg, c->rb_b0, c->rb_b1, c->sel_row, c->row_it0, c->att_sp, c->rb_it0, c->rb_sp, c->pop_seg, c->probindex, c->probindex_t };
     for (size_t i = 0; i < sizeof(bufs) / sizeof(bufs[0]); i++)
         free(bufs[i]);
+    if (c->ink) ink_scratch_free(c->ink); // (inkling.h)
+    free(c->ink_rows);
     rq_sync_free(&c->sync);
     free(c);
 }
@@ -2965,6 +2975,45 @@ static void decode_norm(RqCtx *c, const Config *p, const TransformerWeights *w, 
     matvec_prep(c->xq_corr, c->xq_xf, c->xq_c16, &c->xq, 0, dim);
 }
 
+// Inkling-2 (inkling2_loop): one pass over n rows of a sequence, as one phase (src/inkling.h's ink_pass runs the rows
+// in order: the same code for decode (n = 1), the small batch and a prefill chunk, so a row's bits never depend on the
+// path). The Qwen phase loops below are not used by such a model.
+typedef struct { RqCtx *c; RqSeq *s; const int *tokens; int n, last; float *logits, *hidden; } InkJob;
+
+static void ink_worker(void *arg, int tid, int nt) {
+    (void)tid;
+    (void)nt;
+    InkJob *job = arg;
+    RqCtx *c = job->c;
+    RqSync *S = &c->sync;
+    int k_ = 0;
+    PH_BEGIN(1, 1)
+        int e = ink_pass(c, job->s, job->tokens, job->n, job->logits, job->hidden, job->last);
+        if (e != RQ_OK)
+            c->ink_err = e;
+    PH_EPILOGUE
+        if (!c->ink_err && job->logits) { // the logits past the unpadded vocabulary: -inf (never sampled)
+            const InkModel *ink = c->m->ink;
+            for (int i = 0; i < (job->last ? 1 : job->n); i++) {
+                float *lg = job->logits + (size_t)i * c->m->config.vocab_size;
+                for (int t = ink->vocab_unpadded; t < c->m->config.vocab_size; t++)
+                    lg[t] = -INFINITY;
+            }
+        }
+    PH_END
+}
+
+static int ink_step(RqCtx *c, RqSeq *s, const int *tokens, int n, float *logits, float *hidden, int last) {
+    // one Inkling job (n rows of s at its length); logits / hidden as ink_pass's, `last`: only the last row's logits
+    // (one row's buffer). The pass's error, if any
+    c->ink_err = 0;
+    if (rq_begin(&c->sync, 1, 0, rq_nthreads(), n == 1 ? rq_spin_dec : rq_spin_pf) != 0)
+        return ctx_fail(c, RQ_ERR_NOMEM, "malloc failed!");
+    InkJob job = { c, s, tokens, n, last, logits, hidden };
+    rq_parallel(ink_worker, &job);
+    return c->ink_err ? c->ink_err : RQ_OK;
+}
+
 static void decode_worker(void *arg, int tid, int nt) {
     (void)nt;
     DecodeJob *job = arg;
@@ -3096,6 +3145,14 @@ static int decode_step(RqCtx *c, RqSeq *s, int token, float *logits, float *hidd
     //   (same results)
     const Config *p = &c->m->config;
     int pos = s->len;
+    if (c->m->ink) { // Inkling-2: one pass (the embedding, the schedule, the final norm and the classifier: inkling.h)
+        int e = ink_step(c, s, &token, 1, logits ? c->logits : NULL, hidden, 0);
+        if (e == RQ_OK) {
+            s->tokens[pos] = token;
+            seq_grow(s, pos + 1);
+        }
+        return e;
+    }
     if (c->m->mtp_of) { // an MTP view: its input row [e | h] into xb, quantized for the eh_proj GEMV (decode_worker)
         mtp_in_row(c->m, c->xb, token, h_in);
         quantize_act(c->m, &c->xq, c->xb, 2 * p->dim);
@@ -3786,6 +3843,20 @@ int rq_forward_batch(RqCtx *c, const RqSegment *sg, int nseg, float *out, float 
     int gemv = nsel == 1 && !any_all && !out;
     if (nsel > 0 && !out && !gemv) return ctx_fail(c, RQ_ERR_ARG, "logits of %d rows need an output buffer", nsel);
     if (gemv) out = c->logits;
+
+    if (m->ink) { // Inkling-2: one sequence per pass (its rows run in order through ink_pass: the same bits as decode)
+        if (nseg > 1) return ctx_fail(c, RQ_ERR_ARG, "inkling2_loop: one sequence per batched pass");
+        RqSeq *s = sg[0].seq;
+        // logits: every row of the segment, or only its last one (into c->logits)
+        float *lg = sg[0].logits == RQ_LOGITS_ALL ? out : sg[0].logits == RQ_LOGITS_LAST ? c->logits : NULL;
+        int e = ink_step(c, s, sg[0].tokens, sg[0].n, lg, sg[0].hidden, sg[0].logits == RQ_LOGITS_LAST);
+        if (e == RQ_OK) {
+            memcpy(s->tokens + s->len, sg[0].tokens, (size_t)sg[0].n * sizeof(int));
+            seq_grow(s, s->len + sg[0].n);
+            if (logits) *logits = nsel ? (nsel == 1 && !any_all && !out ? c->logits : out) : NULL;
+        }
+        return e;
+    }
 
     // the plan: rows, segments, tiles, row blocks, logits rows
     n = 0;

@@ -97,7 +97,7 @@ static inline AttnSpec attn_spec_qwen(const RqModel *m, int kv) {
 }
 
 static inline void layer_app_qwen_only(const LayerApp *ap) {
-    // MIX_* is dispatched at the call; the other kinds have only their Qwen op so far (INK.3 adds the rest).
+    // the Qwen FFN and glue kinds (Inkling's applications never reach this: the workers dispatch on m->ink first)
     if (ap->ffn != FFN_DENSE || ap->glue != GLUE_PLAIN || ap->hook != HOOK_NONE)
         __builtin_unreachable();
 }
@@ -694,3 +694,15 @@ static void attn_bd(RqCtx *c, TransformerWeights *w, const AttnSpec *ts, int al,
     PPROF(PF_BDQKV);
     *kp = k_;
 }
+
+
+// ---- Inkling-2 (inkling2_loop): the attention / conv / message / MoE ops and the whole pass (src/inkling.h)
+//
+// The op variants of report-layers-c.md's AttnSpec extension points are realized here as one pass, not as variants of
+// attn_dec / attn_bd / attn_pf: no RoPE, the Q/K L2 clip with a per-channel scale, V as an unweighted RMS per head, the
+// gate as its own matrix, the distance bias, the sink score, the K/V convs (static and input-dependent), the sliding
+// window, the log-position scale - all of them always on, and the messages, block residuals and mixes around them.
+// A row's bits do not depend on the path it took: ink_pass runs the rows of a chunk in order through one code path
+// (decode, the small batch and a prefill chunk call it with n = 1 / the chunk's rows), which is the bit-exactness
+// rule this file is written for.
+#include "inkling.h"

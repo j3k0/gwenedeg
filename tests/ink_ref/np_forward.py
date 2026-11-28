@@ -16,6 +16,8 @@ ap.add_argument("gguf"); ap.add_argument("out"); ap.add_argument("--ids", requir
 ap.add_argument("--ref"); ap.add_argument("--split", type=int, default=0)
 ap.add_argument("--gu", default="halves"); ap.add_argument("--maxapps", type=int, default=0)
 ap.add_argument("--tapflip", action="store_true"); ap.add_argument("--dynflip", action="store_true")
+ap.add_argument("--dump", default=None, help="write every application's intermediates to DIR (per-application dumps for the C ops)")
+ap.add_argument("--dumpatt", default=None, help="DIR: the attention hook dumps (q/k/v/rel/sink/gate/att/in_q/k/v and att_post_conv)")
 args = ap.parse_args()
 os.makedirs(args.out, exist_ok=True)
 t00 = time.time()
@@ -97,8 +99,10 @@ def dyn_conv(st, attr, x, xin, w, proj, kvh, hd):
         o += h[NCONV - 1 - j:NCONV - 1 - j + T] * tap.reshape(T, -1)
     return (x + o) / np.float32(math.sqrt(2 * NCONV + 1))
 
+LASTATT = {}     # the last attention() call's intermediates (--dumpatt), in call order
 def attention(l, st, p0, xq, xk, xv):
     b = f"blk.{l}."; T = len(xq); H, KVh = NH[l], NKV[l]; glob = not SWA[l]
+    LASTATT.clear()
     q = (xq @ rows(b + "attn_q.weight").T).reshape(T, H, HD)
     k = xk @ rows(b + "attn_k.weight").T; v = xv @ rows(b + "attn_v.weight").T
     if glob:
@@ -127,7 +131,9 @@ def attention(l, st, p0, xq, xk, xv):
     sink = (xq @ rows(b + "attn_sink_proj.weight").T).T[:, :, None]      # [H,T,1]
     a = softmax(np.concatenate([s, sink], -1))[..., :-1]
     o = np.einsum("hts,shd->thd", a, vv).reshape(T, H * HD)
+    LASTATT.update(dict(in_q=xq, in_k=xk, in_v=xv, q=q, k=k, v=v, rel=r, sink=sink[..., 0].T, gate=xq @ rows(b + "attn_gate.weight").T))
     o = o * sigmoid(xq @ rows(b + "attn_gate.weight").T)
+    LASTATT["att"] = o
     return (o @ rows(b + "attn_output.weight").T).astype(np.float32)
 
 def moe(l, h, rec, a):
@@ -149,6 +155,9 @@ def moe(l, h, rec, a):
         dn = rows(b + "ffn_down_exps.weight", int(e) * D, D)
         out[tk] += w[tk, jj][:, None] * (act @ dn.T)
     rec[f"app{a:02d}_topk_idx"] = np.sort(sel, 1)
+    rec[f"app{a:02d}_pr"] = pr
+    rec[f"app{a:02d}_sel"] = sel.copy()
+    rec[f"app{a:02d}_w"] = w.copy()
     return out
 
 def run_chunk(ids, p0, states, rec, tag=""):
@@ -171,6 +180,11 @@ def run_chunk(ids, p0, states, rec, tag=""):
         if glob: n3 = [rms(ins[i], vec(b + f"attn_{c}_inp_norm.weight")) for i, c in enumerate("qkv")]
         else: n3 = [rms(i_, vec(b + "attn_norm.weight")) for i_ in ins]
         ao = attention(l, st, p0, *n3)
+        if args.dumpatt:
+            os.makedirs(args.dumpatt, exist_ok=True)
+            for k_, v_ in LASTATT.items():
+                np.save(f"{args.dumpatt}/{k_}.npy", np.asarray(v_, np.float32))
+            np.save(f"{args.dumpatt}/att_o.npy", np.asarray(ao, np.float32))
         ao = static_conv(st, "ain", ao, rows(b + "attn_post_conv.weight"))
         if l % BS == 0: blocks = np.concatenate([blocks, x[:, None]], 1); res = ao
         else: res = x + ao
@@ -180,6 +194,15 @@ def run_chunk(ids, p0, states, rec, tag=""):
         out = res + static_conv(st, "fin", mo, rows(b + "ffn_post_conv.weight"))
         if msgs is not None: rec[f"app{a:02d}_messages"] = msgs
         rec[f"app{a:02d}_out"] = out
+        if args.dump:
+            d = os.path.join(args.dump, f"app{a:02d}"); os.makedirs(d, exist_ok=True)
+            for k_, v_ in (("in_q", n3[0]), ("in_k", n3[1]), ("in_v", n3[2]), ("att_post_conv", ao), ("res", res),
+                           ("ffn_mix", h), ("moe", mo), ("out", out),
+                           ("q", LASTATT["q"]), ("k", LASTATT["k"]), ("v", LASTATT["v"]), ("rel", LASTATT["rel"]),
+                           ("sink", LASTATT["sink"]), ("gate", LASTATT["gate"]), ("att", LASTATT["att"]),
+                           ("pr", rec[f"app{a:02d}_pr"]), ("sel", rec[f"app{a:02d}_sel"]), ("wt", rec[f"app{a:02d}_w"])):
+                np.save(os.path.join(d, k_ + ".npy"), np.asarray(v_, np.float32))
+            if msgs is not None: np.save(os.path.join(d, "messages.npy"), msgs)
         log(f"{tag}app {a:2d} layer {l:2d} {'G' if glob else 's'} |out| {np.linalg.norm(out, axis=-1).mean():9.3f}  {time.time()-ta:5.1f}s")
         return out, blocks
     a = 0

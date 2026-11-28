@@ -95,6 +95,33 @@ tiled GEMM, `--repack` no longer changes prefill (both layouts decode to the sam
 The scratch is 2 x (k / 32) x 832 bytes per thread (766 KB / 905 KB at k = 17408 for the one-scale / Q2_K tiles; the
 K-quant tile 766 KB), allocated as before.
 
+## IQ4_NL and Q2_0 (INK.2: Inkling-2-Mini's `ffn_down_exps`)
+
+Two block formats without super-blocks (`ggml-common.h`: `block_iq4_nl`, 18 bytes per 32 values: fp16 d + 16 bytes of nibbles
+into `kvalues_iq4nl`, IQ4_XS's codebook; `block_q2_0`, 18 bytes per 64: fp16 d + 16 bytes of 2-bit codes, value j in bits 2 (j % 4)
+of byte j / 4, w = ((int) q - 1) d, so -1, 0, +1, +2; ggml type 42, checked against `ggml-quants.c` `dequantize_row_q2_0` and the
+file's `blk.0.ffn_down_exps`: 2304 rows x 18 blocks x 18 bytes per expert). Their unit here is 64 values (`iq_unit`, `lq_unit`:
+IQ4_NL's is two blocks, 36 bytes), so a matrix needs `k % 64 == 0` (`d % 16 == 0` as before), not `k % 256`: the expert's
+down projection has k = 1152 = 4.5 x 256. Layouts, per 16-row block and unit (`iquants.h`, header comment): IQ4_NL 576 bytes
+(the fp16 d of both groups, then IQ4_XS's nibble chunks), Q2_0 288 bytes (d, then two dwords per row and group in which one shift
+and one mask give a step's four codes), i.e. the file's own sizes, no overhead.
+
+Arithmetic (A 9): Q8_0's, per group g of 32: T = sum v xq (int32, exact), val = val + (D_g xs_g) (float) T, every fp32 operation
+rounded, D_g the block's fp16 d (a Q2_0 block's two groups share it). The AVX-512 kernels (`iq64_blk`: vpshufb on the 16-entry
+table as IQ4_XS, B = 128; Q2_0: B = 1, the raw codes) decode the group's 8 steps, vpdpbusd, remove the bias with c16, and fold
+as `iq512_blk` does; the tiled GEMM reuses `iqx_tile`'s per-32 kernel on records `iq64_unpack_tile` makes (S = 1, D per group), so
+the GEMV, the small batches and the tile give the generic `iq64_dot`'s bits. `--act256` has no per-256 fold at k = 1152: the
+two types use the per-32 definition there too (`iqf_rows` / `iqf_gemm_item` call the same kernels). NEON: the generic C (`iq64_dot`).
+`iq_rows`, `iqf_rows`, `iqx_gemm_item`, `iqf_gemm_item`, `iq_dot` and `iqf_dot` take these types as they take the others, so
+forward.c needed nothing; `model.c` / `gguf.c` accept them (types 20 and 42, `k % 64`). Not done: the token_embd lookup
+(`forward.c` embedding rows use `dim / QK_K`: an IQ4_NL / Q2_0 embedding table would need `iq_unit`), the 3-D expert tensors (INK.3).
+
+Tests: `make iq64-test` (`tests/kernels/iq64_test.c`: dequant goldens `tests/golden/dequant/nl_blocks.{npz,bin}` from
+`tests/make_dequant_golden.py --nl` (an independent numpy dequantization of real Inkling rows and random blocks), the
+repacked layout, `iq_dot` == a dot product written from the file's blocks, then the AVX-512 rows / GEMV / tiled kernels == `iq_dot`,
+k 64 .. 17408 incl. 1152, 1 .. 77 rows, extreme activations) and `tests/check_nl.py` (`synth-nl.gguf`, dim 576 / ffn 1152: logits at
+-b 1 / 7 / 64, 3 and 4 threads, the generic build bitwise equal, cos 0.9996 vs `ref_forward.py`).
+
 ## NEON
 
 `iqn_*` in [src/iquants.h](../src/iquants.h), on the same repacked layouts. `sdot` is s8 x s8, so the kernels take the

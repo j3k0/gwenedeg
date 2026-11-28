@@ -5,7 +5,7 @@ a GGUF v2 / v3 file (layout: src/gguf.c), the tensor data as numpy views of a me
 write_gguf(path, kvs, tensors): a GGUF v3 file from (key, raw value bytes) pairs (raw_kv / copied spans)
 and (name, ne, ggml type, data bytes) tuples.
 dequant(type, data, nrows, ncols): Q8_0 / Q2_K .. Q6_K / the i-quants (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS,
-IQ3_S, IQ4_XS) / F32 / F16 / BF16 rows to float32 with ggml's expressions (dequantize_row_q8_0 / _q3_K / .. / _iq4_xs:
+IQ3_S, IQ4_XS, IQ4_NL) / Q2_0 / F32 / F16 / BF16 rows to float32 with ggml's expressions (dequantize_row_q8_0 / _q3_K / .. / _iq4_xs:
 the same float32 operations as gguf-py, bit for bit; checked against tests/golden/dequant; the i-quant codebooks are read
 from src/iq_grids.h). Used by tests/make_synth.py (the synthetic models), tests/ref_forward.py (the numpy reference forward
 pass) and tests/check_models.py.
@@ -22,12 +22,14 @@ _SCALAR = {GV_U8: "<B", GV_I8: "<b", GV_U16: "<H", GV_I16: "<h", GV_U32: "<I", G
 F32, F16, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, BF16 = 0, 1, 8, 11, 12, 13, 14, 30
 Q2_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS, IQ1_M = 10, 16, 17, 18, 19, 21, 22, 23, 29
 IQ_TYPES = (Q2_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS, IQ1_M)  # (src/iquants.h)
+IQ4_NL, Q2_0 = 20, 42
+NL_TYPES = (IQ4_NL, Q2_0)  # (src/iquants.h too: blocks of 32 / 64 values, 18 bytes each; the Inkling-2-Mini file's ffn_down_exps)
 BLOCK = {F32: (1, 4), F16: (1, 2), BF16: (1, 2), Q8_0: (32, 34), Q3_K: (256, 110), Q4_K: (256, 144), Q5_K: (256, 176),
          Q6_K: (256, 210), Q2_K: (256, 84), IQ2_XXS: (256, 66), IQ2_XS: (256, 74), IQ3_XXS: (256, 98), IQ1_S: (256, 50),
-         IQ3_S: (256, 110), IQ2_S: (256, 82), IQ4_XS: (256, 136), IQ1_M: (256, 56)}  # values, bytes
+         IQ3_S: (256, 110), IQ2_S: (256, 82), IQ4_XS: (256, 136), IQ1_M: (256, 56), IQ4_NL: (32, 18), Q2_0: (64, 18)}  # values, bytes
 TYPE_NAME = {F32: "F32", F16: "F16", BF16: "BF16", Q8_0: "Q8_0", Q3_K: "Q3_K", Q4_K: "Q4_K", Q5_K: "Q5_K", Q6_K: "Q6_K",
              Q2_K: "Q2_K", IQ2_XXS: "IQ2_XXS", IQ2_XS: "IQ2_XS", IQ3_XXS: "IQ3_XXS", IQ1_S: "IQ1_S", IQ3_S: "IQ3_S", IQ2_S: "IQ2_S",
-             IQ4_XS: "IQ4_XS", IQ1_M: "IQ1_M"}
+             IQ4_XS: "IQ4_XS", IQ1_M: "IQ1_M", IQ4_NL: "IQ4_NL", Q2_0: "Q2_0"}
 
 
 def row_bytes(t, ncols):
@@ -315,6 +317,17 @@ def dequant(typ, data, nrows, ncols):
     data = np.ascontiguousarray(data, dtype=np.uint8)
     if typ in IQ_TYPES:
         return _dequant_iq(typ, data, nrows, ncols)
+    if typ == IQ4_NL:  # dequantize_row_iq4_nl: d * kvalues_iq4nl[q] (qs[j] low nibble: value j, high: j + 16)
+        blk = data.reshape(-1, 18)
+        d = _f16(blk[:, 0:2]).reshape(-1, 1)
+        qs = blk[:, 2:18]
+        kv = grids()["kvalues_iq4nl"].astype(np.float32)
+        return (d * np.concatenate([kv[qs & 15], kv[qs >> 4]], axis=1)).reshape(nrows, ncols)
+    if typ == Q2_0:  # dequantize_row_q2_0: (q - 1) * d, value j = bits 2 (j % 4) of qs[j / 4]
+        blk = data.reshape(-1, 18)
+        d = _f16(blk[:, 0:2]).reshape(-1, 1)
+        q = ((blk[:, 2:18, None] >> (2 * np.arange(4, dtype=np.uint8))) & 3).reshape(-1, 64).astype(np.float32)
+        return ((q - np.float32(1)) * d).reshape(nrows, ncols)
     if typ == F32:
         return data.view(np.float32).reshape(nrows, ncols).copy()
     if typ == F16:

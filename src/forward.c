@@ -180,7 +180,7 @@ RqSeq *rq_seq_new(const RqModel *m, int capacity, int kv_type, int *err) {
     s->kv_tb[0] = kv_tile_bytes(kv_type, p->head_dim, 0);
     s->kv_tb[1] = kv_tile_bytes(kv_type, p->head_dim, 1);
     s->kv_te = (size_t)ATT_T * p->head_dim;
-    s->kv_size = (size_t)m->n_attn * s->kv_len * m->kv_dim; // (the attention layers only)
+    s->kv_size = (size_t)m->n_attn * s->kv_len * m->kv_dim; // (one per KV state slot: model_layers counts them over the LayerApp table, = attention layers for Qwen)
     s->key_cache = alloc_big(seq_kvb(s, s->kv_size, 0));
     s->value_cache = alloc_big(seq_kvb(s, s->kv_size, 1));
     s->tokens = malloc((size_t)capacity * sizeof(int));

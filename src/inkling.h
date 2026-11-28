@@ -183,6 +183,7 @@ static void ink_wrows(float *out, const InkW *w, const float *x, int k, int i0, 
 
 typedef struct InkScratch {
     int nrows, maxb, cap, dim, hd, nh, nkv, kv_dim, drel, extmax, convch, lmax;
+    const RqModel *m; // (ink_kv_block: the quantized caches' conversion)
     int convoff[4]; // the four convs' offsets in one application's history (convch floats per input)
     float *x;    // [nrows][dim] residual streams
     float *blk;  // [nrows][maxb][dim] pushed blocks
@@ -247,6 +248,7 @@ static InkScratch *ink_scratch(RqCtx *c, int nrows, int cap) {
     ink_scratch_free(S);
     c->ink = S = calloc(1, sizeof(*S));
     if (!S) return NULL;
+    S->m = m;
     S->nrows = nrows < 1 ? 1 : nrows;
     S->maxb = maxb;
     S->cap = cap < 1 ? 1 : cap;
@@ -479,6 +481,25 @@ static void ink_moe(InkRow *r, float *out, const float *h) {
     }
 }
 
+static void ink_kv_block(const RqSeq *s, InkScratch *S, uint64_t loff, int g, int b, int npos) {
+    // one (kv head, block of ATT_P positions) of a cache that is not fp32 as fp32 tiles in the fp32 layout (the npos
+    // positions needed): a 16-bit cache exactly (kv_block_f32), a q8 / q4 cache as the engine's own fp32 attention
+    // converts it (kvq_block_f32). S->kf / S->vf: the block's tiles from tile 0
+    int hd = S->hd, nkv = S->nkv;
+    int ntl = (npos + ATT_T - 1) / ATT_T;
+    size_t ts = (size_t)ATT_T * hd, o0 = kv_tile(0, g, nkv, hd), bsk = (size_t)nkv * ATT_P / ATT_T * kv_tile_bytes(s->kvt, hd, 0),
+           bsv = (size_t)nkv * ATT_P / ATT_T * kv_tile_bytes(s->kvt, hd, 1);
+    if (kv_quant(s->kvt)) {
+        kvq_block_f32(s->kvt, S->kf, S->vf, (const uint8_t *)s->key_cache + seq_kvb(s, loff + o0, 0) + (size_t)b * bsk,
+                      (const uint8_t *)s->value_cache + seq_kvb(s, loff + o0, 1) + (size_t)b * bsv, ntl, hd);
+        return;
+    }
+    size_t o = o0 + kv_tile(b * ATT_P, 0, 1, hd); // (head g's block b: o0's tiles plus b blocks' worth)
+    kv_block_f32(s->kvt, S->kf, S->vf, (const uint16_t *)((const char *)s->key_cache + seq_kvb(s, loff + o, 0)),
+                 (const uint16_t *)((const char *)s->value_cache + seq_kvb(s, loff + o, 1)), ntl, hd);
+    (void)ts;
+}
+
 static void ink_attn(InkRow *r, const float *xq, const float *xk, const float *xv, float *ao) {
     // the attention of one row: the projections of the three inputs, the K / V short convs and clips, the store, the
     // scores + relative bias + sink, the V sum, the gate, W_o and the post-attention conv
@@ -567,10 +588,7 @@ static void ink_attn(InkRow *r, const float *xq, const float *xk, const float *x
             if (wide) {
                 kf = base_k + kv_tile(b * ATT_P, g, nkv, hd);
             } else {
-                size_t o = kv_tile(b * ATT_P, g, nkv, hd);
-                kv_block_f32(s->kvt, S->kf, S->vf, (const uint16_t *)((const char *)s->key_cache + seq_kvb(s, loff + o, 0)),
-                             (const uint16_t *)((const char *)s->value_cache + seq_kvb(s, loff + o, 1)),
-                             (hi - b * ATT_P + ATT_T - 1) / ATT_T, hd);
+                ink_kv_block(s, S, loff, g, b, hi - b * ATT_P);
                 kf = S->kf;
             }
             for (int t = lo; t < hi; t++, nb++) {
@@ -612,11 +630,8 @@ static void ink_attn(InkRow *r, const float *xq, const float *xk, const float *x
             const float *vf;
             if (wide) {
                 vf = base_v + kv_tile(b * ATT_P, g, nkv, hd);
-            } else { // (a 16-bit cache: this block converted again: the score loop's copy was the last block's)
-                size_t o = kv_tile(b * ATT_P, g, nkv, hd);
-                kv_block_f32(s->kvt, S->kf, S->vf, (const uint16_t *)((const char *)s->key_cache + seq_kvb(s, loff + o, 0)),
-                             (const uint16_t *)((const char *)s->value_cache + seq_kvb(s, loff + o, 1)),
-                             (hi - b * ATT_P + ATT_T - 1) / ATT_T, hd);
+            } else { // (converted again: the score loop's copy was of the last (head, block))
+                ink_kv_block(s, S, loff, g, b, hi - b * ATT_P);
                 vf = S->vf;
             }
             for (int t = lo; t < hi; t++, ii++) {

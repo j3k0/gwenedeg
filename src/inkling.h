@@ -200,19 +200,20 @@ typedef struct InkScratch {
     float *ctloo, *ctlfg; // [dim] each: the control's forget / gain rows
     float *ra, *rb, *eact; // lmax: the router's logits, the top-k ids / weights, an expert's hidden values
     InkAct act;
-    // test hook (GWENEDEG_INK_DUMP=<prefix>): every application's output rows, appended to <prefix>.appNN
-    // (float32, rows in feed order: chunk after chunk, [rows][dim]); tests/ink_fwd_check.py compares them with
-    // np_forward.py's app_out.npy
+    // test hook (GWENEDEG_INK_DUMP=<prefix>): every application's output rows, in feed order (float32,
+    // <prefix>.appNN, one file per application, rewritten by each pass): tests/ink_fwd_check.py compares them with
+    // tests/ink_ref/np_forward.py's per-application dumps
     char *dump_prefix;
     FILE **dump_fp;
-    int dump_n, dump_fresh;
+    int dump_n;
 } InkScratch;
 
 static void ink_scratch_free(InkScratch *S) {
     if (!S) return;
     void *b[] = { S->x, S->blk, S->nblk, S->x0, S->b0, S->bank, S->nbank, S->prev, S->pblk, S->q, S->kk, S->vv, S->rel,
                   S->sink, S->gate, S->ao, S->h, S->mo, S->ins, S->mixb, S->tmp, S->tmp2, S->nst, S->g1, S->tab, S->dyn,
-                  S->sc, S->kf, S->vf, S->win, S->nbuf, S->tmp3, S->ctloo, S->ctlfg, S->ra, S->rb, S->eact, S->dump_prefix, S->act.q.q, S->act.q.s, S->act.corr, S->act.xf, S->act.c16, S->act.f };
+                  S->sc, S->kf, S->vf, S->win, S->nbuf, S->tmp3, S->ctloo, S->ctlfg, S->ra, S->rb, S->eact,
+                  S->dump_prefix, S->act.q.q, S->act.q.s, S->act.corr, S->act.xf, S->act.c16, S->act.f };
     if (S->dump_fp) {
         for (int i = 0; i < S->dump_n; i++)
             if (S->dump_fp[i]) fclose(S->dump_fp[i]);
@@ -309,7 +310,8 @@ static InkScratch *ink_scratch(RqCtx *c, int nrows, int cap) {
     S->act.f = calloc((size_t)lmax, sizeof(float));
     if (!S->x || !S->blk || !S->nblk || !S->x0 || !S->b0 || !S->bank || !S->nbank || !S->prev || !S->pblk || !S->q ||
         !S->kk || !S->vv || !S->rel || !S->sink || !S->gate || !S->ao || !S->h || !S->mo || !S->ins || !S->mixb ||
-        !S->tmp || !S->tmp2 || !S->nst || !S->g1 || !S->tab || !S->dyn || !S->sc || !S->kf || !S->vf || !S->win || !S->nbuf || !S->tmp3 || !S->ctloo || !S->ctlfg || !S->ra || !S->rb || !S->eact || !S->act.q.q ||
+        !S->tmp || !S->tmp2 || !S->nst || !S->g1 || !S->tab || !S->dyn || !S->sc || !S->kf || !S->vf || !S->win ||
+        !S->nbuf || !S->tmp3 || !S->ctloo || !S->ctlfg || !S->ra || !S->rb || !S->eact || !S->act.q.q ||
         !S->act.q.s || !S->act.corr || !S->act.xf || !S->act.c16 || !S->act.f) {
         ink_scratch_free(S);
         c->ink = NULL;
@@ -733,7 +735,6 @@ static int ink_app(InkRow *R, int nrows, RqSeq *s, int a) {
             fwrite(S->x, sizeof(float), (size_t)nrows * dim, S->dump_fp[a]);
         if (S->dump_fp[a])
             fflush(S->dump_fp[a]);
-        S->dump_fresh = 0;
     }
     return RQ_OK;
 }
@@ -744,7 +745,7 @@ static void ink_classifier(InkRow *r, const float *xrow, float *logits) {
     // the logits of one row: W_out on the final normed row, 30 tanh(z / 30), the first vocab_size_unpadded values
     InkScratch *S = r->S;
     const InkModel *ink = r->ink;
-    int dim = r->p->dim, V = r->p->vocab_size, U = ink->vocab_unpadded;
+    int dim = r->p->dim, U = ink->vocab_unpadded;
     for (int i0 = 0; i0 < U; i0 += 16) { // (the rows past the unpadded vocabulary are never read)
         int i1 = i0 + 16 < U ? i0 + 16 : U;
         ink_rows(S->g1, &ink->head, xrow, r->m, &S->act, dim, i0, i1); // (out[i] at the absolute row i)
@@ -753,7 +754,6 @@ static void ink_classifier(InkRow *r, const float *xrow, float *logits) {
             logits[i] = ink->softcap * tanhf(z / ink->softcap);
         }
     }
-    (void)V;
 }
 
 static int ink_pass(RqCtx *c, RqSeq *s, const int *tokens, int n, float *logits, float *hidden, int last) {
@@ -789,7 +789,13 @@ static int ink_pass(RqCtx *c, RqSeq *s, const int *tokens, int n, float *logits,
             S->dump_fp = calloc((size_t)m->n_apps + 1, sizeof(FILE *));
             S->dump_prefix = strdup(dp);
             S->dump_n = m->n_apps + 1;
-            if (!S->dump_fp || !S->dump_prefix) { free(S->dump_fp); S->dump_fp = NULL; free(S->dump_prefix); S->dump_prefix = NULL; S->dump_n = 0; }
+            if (!S->dump_fp || !S->dump_prefix) { // (no memory: the hook off)
+                free(S->dump_fp);
+                free(S->dump_prefix);
+                S->dump_fp = NULL;
+                S->dump_prefix = NULL;
+                S->dump_n = 0;
+            }
         }
     }
     if (pos0 == 0 && s->ink_conv) // a fresh sequence: the conv histories (also a rewind's)
@@ -823,7 +829,6 @@ static int ink_pass(RqCtx *c, RqSeq *s, const int *tokens, int n, float *logits,
             if (S->dump_fp[i]) fclose(S->dump_fp[i]);
             S->dump_fp[i] = NULL;
         }
-    S->dump_fresh = 1;
     for (int pass = 0; pass < np; pass++) {
         if (pass > 0) {
             for (int i = 0; i < n; i++) {
@@ -836,7 +841,8 @@ static int ink_pass(RqCtx *c, RqSeq *s, const int *tokens, int n, float *logits,
                 S->nbank[i] = cnt + 1;
                 // restart from the loop start's input and blocks
                 memcpy(S->x + (size_t)i * dim, S->x0 + (size_t)i * dim, (size_t)dim * sizeof(float));
-                memcpy(S->blk + (size_t)i * S->maxb * dim, S->b0 + (size_t)i * S->maxb * dim, (size_t)S->maxb * dim * sizeof(float));
+                memcpy(S->blk + (size_t)i * S->maxb * dim, S->b0 + (size_t)i * S->maxb * dim,
+                       (size_t)S->maxb * dim * sizeof(float));
                 S->nblk[i] = S->nb0;
             }
         }

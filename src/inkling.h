@@ -134,9 +134,11 @@ typedef struct {
 } InkAct;
 
 static void ink_rows(float *out, const QuantizedTensor *w, const float *x, const RqModel *m, InkAct *a, int k, int i0, int i1) {
-    // out[i] = W row i . x for i0 <= i < i1: the engine's GEMV for every quantized type (its bits, whatever the path);
-    // ink_dot on the dequantized row for F32 / BF16 (the exact widening, as f32_rows)
-    if (!ink_fp_type(w->type)) {
+    // out[i] = W row i . x for i0 <= i < i1. Inkling's weights stay in the file's mapping (model.c's prepare_weights
+    // leaves them; no repacked p / q arrays), so a row is dequantized and dotted in fp32: ink_dot's definition, the
+    // same for every type and path (the exact widening for BF16). (A model with converted weights - not Inkling -
+    // would take the engine's GEMV; the branch keeps both correct.)
+    if (!ink_fp_type(w->type) && w->q) {
         quantize_act(m, &a->q, (float *)x, k);
         matvec_prep(a->corr, a->xf, a->c16, &a->q, 0, k);
         matvec_rows(out, &a->q, a->corr, a->xf, a->c16, (QuantizedTensor *)w, k, i0, i1);

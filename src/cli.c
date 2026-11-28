@@ -1041,7 +1041,7 @@ int main(int argc, char *argv[]) {
         RqModelInfo mi;
         rq_model_info(m, &mi);
         if (mi.inkling && strcmp(mode, "tokenize") && strcmp(mode, "logits"))
-            die("inkling2_loop: only -m tokenize / -m logits are wired so far (generation needs its chat template)");
+            die("inkling2_loop: -m tokenize / -m logits only so far (serve and the chat path are INK.5)");
         enable_thinking = thinking_default(m, enable_thinking, thinking_given, effort, effort_given, 0);
         // (-m render: the library's rendering for -r as given, e.g. Thinking-2507 with thinking off as gwenedeg serve
         // renders a constrained request; the chat forces the variant's mode: thinking_for)

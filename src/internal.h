@@ -225,8 +225,9 @@ typedef struct LayerApp {
     int phys;  // the physical layer: its weights
     int slot;  // the application's index: its dependency counters and order
     int pass;  // loop pass (0: first)
-    int kv;    // attention state index (KV cache), or -1
-    int lin;   // linear-attention state index (DeltaNet), or -1
+    int kv;    // the application's KV state slot (its KV cache), or -1
+    int lin;   // the application's DeltaNet state slot (RqSeq.ssm), or -1
+    // (the weights of the phys layer: RqModel.kv_layer[phys] / lin_layer[phys])
 } LayerApp;
 
 typedef struct {
@@ -277,7 +278,9 @@ struct RqModel {
     Hybrid hy;                  // Qwen3.5's hybrid layers (hy.on), else all 0
     MtpBlock mtp;               // an MTP block (mtp.layer >= 0; with weights only), not used by the model's forward passes
                                 // (an MTP view's: rq_mtp_load)
-    int n_attn;                 // attention layers: the KV cache's layers (Qwen3: n_layers)
+    int n_attn;                 // attention layers: those with weights (Qwen3: n_layers)
+    int n_kvs;                  // KV state slots: the applications with attention (= n_attn without a loop)
+    int n_ssm;                  // DeltaNet state slots: the applications with a linear layer (= hy.n_lin without a loop)
     int n_apps;                 // layer applications (the schedule's length; Qwen: n_layers, one each)
     struct LayerApp *app;       // [n_apps]: per application its physical layer, state slot, pass (built by model_layers)
     int *kv_layer;              // [n_layers]: the layer's attention layer index (KV cache, attention weights), or -1

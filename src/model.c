@@ -392,11 +392,23 @@ static void model_layers(RqModel *m, LoadErr *e) {
         m->kv_layer[l] = att ? m->n_attn++ : -1;
         m->lin_layer[l] = att ? -1 : nl++;
     }
-    // the schedule: identity for every Qwen model (application a = layer a)
-    m->n_apps = L;
-    m->app = malloc(L * sizeof(LayerApp));
+    // the schedule: identity for every Qwen model (application a = layer a). GWENEDEG_TEST_LOOP=a:b:n (a test hook):
+    // layers a..b repeated n times, each application with its own state slot (a fake loop, as Inkling's)
+    int la = 0, lb = -1, ln = 1;
+    const char *tl = getenv("GWENEDEG_TEST_LOOP");
+    if (tl && !m->mtp_of && sscanf(tl, "%d:%d:%d", &la, &lb, &ln) == 3 && la >= 0 && la <= lb && lb < L && ln >= 1) {
+    } else la = 0, lb = -1, ln = 1;
+    int NA = L + (lb - la + 1) * (ln - 1);
+    m->n_apps = NA;
+    m->app = malloc(NA * sizeof(LayerApp));
     if (!m->app) load_fail(e, "malloc failed!");
-    for (int l = 0; l < L; l++) m->app[l] = (LayerApp) { l, l, 0, m->kv_layer[l], m->lin_layer[l] };
+    m->n_kvs = m->n_ssm = 0;
+    for (int a = 0, l = 0, pass = 0; a < NA; a++) {
+        int kv = m->kv_layer[l] >= 0 ? m->n_kvs++ : -1, ls = m->lin_layer[l] >= 0 ? m->n_ssm++ : -1;
+        m->app[a] = (LayerApp) { l, a, pass, kv, ls };
+        if (l == lb && pass + 1 < ln) l = la, pass++;
+        else l++;
+    }
 }
 
 static size_t norm_floats(const RqModel *m) {
@@ -897,11 +909,11 @@ static int seq_checkpoints(const RqModel *m, int n) {
 static void seq_mem(const RqModel *m, int cap, int kv_type, int ck, RqSeqMem *o) {
     // rq_seq_new's buffers (KV cache of whole attention blocks, tokens, state) and its checkpoints (ck_slot)
     size_t kv_len = ((size_t)cap + ATT_P - 1) / ATT_P * ATT_P;
-    size_t tiles = (size_t)m->n_attn * (kv_len / ATT_T) * m->config.n_kv_heads;
+    size_t tiles = (size_t)m->n_kvs * (kv_len / ATT_T) * m->config.n_kv_heads;
     // (= rq_seq_kv_bytes at cap)
     o->kv = mem_pages(tiles * kv_tile_bytes(kv_type, m->config.head_dim, 0)) + mem_pages(tiles * kv_tile_bytes(kv_type, m->config.head_dim, 1)) +
             (size_t)cap * sizeof(int);
-    o->state = m->hy.on ? mem_pages((size_t)m->hy.n_lin * m->ssm_layer * sizeof(float)) : 0;
+    o->state = m->hy.on ? mem_pages((size_t)m->n_ssm * m->ssm_layer * sizeof(float)) : 0;
     o->checkpoints = seq_checkpoints(m, ck);
     o->total = o->kv + (1 + (size_t)o->checkpoints) * o->state;
 }
@@ -1568,6 +1580,8 @@ RqModel *rq_mtp_load(const RqModel *target, const RqMtpOpts *opts, char *err, si
     v->gated = 1;
     v->config.n_layers = 1;
     v->n_attn = 1;
+    v->n_kvs = 1;
+    v->n_ssm = 0;
     v->fp = fnv1a64(target->fp, "mtp", 3); // (saved sequences: not the target's)
     ld->e.msg = err;
     ld->e.len = errlen;

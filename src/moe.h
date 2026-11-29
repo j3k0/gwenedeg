@@ -660,17 +660,29 @@ MOE_UNUSED static void moe_run(RqSync *S, void *ctx, const MoeSpec *s, MoeWork *
             moe_mat_rows(ctx, &gm[1], dst + ldh, (int)ld2, &r, dim, 0, KQ_ROWS);
         }
         PH_END_NOEPI
-        // [activation + quantize per grouped row]
-        PH_BEGIN(wk->tot[j], 1)
-        for (int c = lo; c < hi; c++) {
-            float *g = wk->hh + (size_t)c * ld2, *h = wk->hact + (size_t)c * ldh;
-            moe_act(h, g, g + ldh, s, ffn);
-            if (wd) continue; // (the down matmul reads hact: nothing to quantize)
-            QuantizedTensor hr = MOE_QROW((QuantizedTensor *)&wk->hq, c, (int)ldh);
-            MOE_QUANTIZE(ctx, &hr, h, ffn);
-            moe_prep_row(&wk->hq, (int)ldh, ffn, wk->hq_corr, wk->hq_xf, wk->hq_c16, c);
+        // [activation + quantize per grouped row] (the elementwise activation of a row is split over chunks when the
+        // rows take the int8 kernels' path is not needed: with F32 rows a row's activation is an item per chunk, so
+        // one row does not serialize the phase)
+        if (wd) {
+            const int ach = 128, nch = (ffn + ach - 1) / ach;
+            PH_BEGIN(wk->tot[j] * nch, 1)
+            for (int it = lo; it < hi; it++) {
+                int c = it / nch, ch = it % nch, a0 = ch * ach, a1 = a0 + ach < ffn ? a0 + ach : ffn;
+                float *g = wk->hh + (size_t)c * ld2 + a0, *h = wk->hact + (size_t)c * ldh + a0;
+                moe_act(h, g, g + ldh, s, a1 - a0);
+            }
+            PH_END_NOEPI
+        } else {
+            PH_BEGIN(wk->tot[j], 1)
+            for (int c = lo; c < hi; c++) {
+                float *g = wk->hh + (size_t)c * ld2, *h = wk->hact + (size_t)c * ldh;
+                moe_act(h, g, g + ldh, s, ffn);
+                QuantizedTensor hr = MOE_QROW((QuantizedTensor *)&wk->hq, c, (int)ldh);
+                MOE_QUANTIZE(ctx, &hr, h, ffn);
+                moe_prep_row(&wk->hq, (int)ldh, ffn, wk->hq_corr, wk->hq_xf, wk->hq_c16, c);
+            }
+            PH_END_NOEPI
         }
-        PH_END_NOEPI
         // [down]: block t of the expert's output rows, accumulated into each row's sum in top-k order
         PH_BEGIN(ng * nbd, 1)
         for (int it = lo; it < hi; it++) {

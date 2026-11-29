@@ -247,6 +247,7 @@ fail:
 
 int rq_seq_save(const RqSeq *s, const char *path) {
     if (!s || !path || s->len < 1) return RQ_ERR_ARG;
+    if (s->m && s->m->ink) return RQ_ERR_STATE; // (no file format for Inkling's conv histories: see rq_seq_load)
     SeqFileHdr h;
     SeqFileExt x;
     sf_header(s, &h, &x);
@@ -341,6 +342,10 @@ int rq_seq_file_info(const RqModel *m, const char *path, RqSeqFile *info, int **
 int rq_seq_load(RqSeq *dst, const char *path, int n) {
     if (!dst || !path || n < 0 || n > dst->cap) return RQ_ERR_ARG;
     const RqModel *m = dst->m;
+    // Inkling's sequence state is its KV cache, its tokens *and* every application's four conv histories (s->ink_conv);
+    // the file keeps the first two only, so a reload would decode on a state it never had: refused (gwenedeg serve's
+    // --kv-disk / --admit chunk refuse it too; this closes the public API)
+    if (m && m->ink) return RQ_ERR_STATE;
     SeqFileHdr h;
     SeqFileExt x;
     char *b;

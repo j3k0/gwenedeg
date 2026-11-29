@@ -1251,6 +1251,9 @@ int main(int argc, char *argv[]) {
     if (temperature < 0) temperature = 0;
     if (topp < 0 || 1.0 < topp) topp = 0.9;
     if (top_k < 0) top_k = 0;
+    // --ids replaces a prompt for -m logits only (the fixtures whose tokenizer is synthetic); tokenize and render
+    // take their text from -i / -r, so --ids without one is a usage error, never a NULL prompt
+    if (ids_arg && strcmp(mode, "logits") != 0) die("--ids: only -m logits takes token ids in place of a prompt (-i)");
     if ((strcmp(mode, "tokenize") == 0 || strcmp(mode, "logits") == 0 || strcmp(mode, "render") == 0) && !prompt && !ids_arg)
         error_usage();
     if ((strcmp(mode, "logits") == 0 || strcmp(mode, "dequant") == 0) && (!out_path || (!prompt && !ids_arg))) { error_usage(); }

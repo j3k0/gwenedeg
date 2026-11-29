@@ -415,6 +415,11 @@ int forward_model_init(RqModel *m); // the derived shape parameters; 0 if the sh
 
 // forward.c: the bytes of a context's NariQ scratch for batches of nb rows on nt threads (rq_ctx_new's, trl_pass)
 size_t trl_ctx_bytes(const RqModel *m, int nb, int nt);
+// forward.c (inkling.h): the bytes of an Inkling model's own context buffers for batches of nb rows and cap positions
+// on nt threads (RqCtx.ink: the pass's scratch, the MoE op, the rows; model.c's estimate adds them to ctx_mem's)
+size_t rq_ink_ctx_bytes(const RqModel *m, int nb, int cap, int nt);
+// forward.c (inkling.h): 1 if application layer l's MoE is one the shared op takes (model.c's load-time check)
+int rq_ink_moe_ok(const RqModel *m, int l);
 // forward.c: pre-fault the KV cache blocks of positions 0..n-1 of item it (attention layer it / 2, K / V: it % 2)
 void seq_kv_populate(const RqSeq *s, int n, int it);
 // forward.c: rq_prefill (its chunking: token by token through the decode path if the context's max_batch <= 1, else

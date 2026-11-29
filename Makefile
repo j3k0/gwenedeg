@@ -109,6 +109,23 @@ ink-api-test: $(B)/ink_api_test
 	if [ -z "$$f" ]; then echo "ink-api-test: SKIP (no Inkling fixtures: run tests/ink_ref/make_tiny.sh)"; \
 	else OMP_NUM_THREADS=2 $(B)/ink_api_test $$f; fi
 
+# The Inkling pass's shape-dependent scratch on synthetic configs (tests/ink_shape_cases.py): a projection plan wider
+# than the 400-entry task list the phase used to fill (a stack overflow on the worker thread before it was indexed
+# from the count) and more mix states than the cap-sized score scratch (a heap overflow for -c 8 on 32 layers with one
+# block each; the scratch is max(cap, maxb + 1) now). The fixtures are generated from the tiny GGUF's metadata.
+ink-shape-test: $(B)/ink_api_test gwenedeg
+	@set -e; src=build/ink_ref/tiny.gguf; [ -f $$src ] || src=/var/tmp/inkedeg-ref-hf/tiny-out/tiny.gguf; \
+	if [ ! -f $$src ]; then echo "ink-shape-test: SKIP (no tiny.gguf: run tests/ink_ref/make_tiny.sh)"; exit 0; fi; \
+	mkdir -p $(B)/ink_shape; \
+	if [ ! -f $(B)/ink_shape/manyprj.gguf ] || [ ! -f $(B)/ink_shape/manyblocks.gguf ]; then \
+	    python3 -I tests/ink_shape_cases.py $$src $(B)/ink_shape; fi; \
+	OMP_NUM_THREADS=2 $(B)/ink_api_test $(B)/ink_shape/manyprj.gguf $(B)/ink_shape/manyblocks.gguf --cap 8; \
+	for b in 1 5; do \
+	    OMP_NUM_THREADS=2 ./gwenedeg $(B)/ink_shape/manyprj.gguf -c 64 -m logits --ids 1,2,3,5,7 -b $$b -o $(B)/ink_shape/mp-$$b.bin >/dev/null 2>&1; \
+	    OMP_NUM_THREADS=2 ./gwenedeg $(B)/ink_shape/manyblocks.gguf -c 8 -m logits --ids 1,2,3,5,7 -b $$b -o $(B)/ink_shape/mb-$$b.bin >/dev/null 2>&1; done; \
+	cmp $(B)/ink_shape/mp-1.bin $(B)/ink_shape/mp-5.bin && cmp $(B)/ink_shape/mb-1.bin $(B)/ink_shape/mb-5.bin && \
+	    echo "ink-shape-test: both configs' -b 1 and -b 5 logits identical"
+
 # the Inkling chat e2e (tests/ink_serve_check.py: the tiny-chat fixture, serve + the CLI)
 ink-serve-check: gwenedeg gwenedeg-generic
 	OMP_NUM_THREADS=2 tests/ink_serve_check.py --generic ./gwenedeg-generic

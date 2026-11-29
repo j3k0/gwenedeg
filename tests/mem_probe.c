@@ -87,10 +87,16 @@ int main(int argc, char **argv) {
     RqCtx *c = rq_ctx_new(m, RQ_BATCH_MAX, 0, &e);
     if (!s || !c) { fprintf(stderr, "out of memory\n"); return 1; }
     int cap = rq_seq_capacity(s), n = cap - 8;
+    RqModelInfo info;
+    rq_model_info(m, &info);
     int *tok = malloc(cap * sizeof(int));
-    for (int i = 0; i < cap; i++) tok[i] = 1000 + (i * 7919) % 20000;
+    for (int i = 0; i < cap; i++) tok[i] = (1000 + (i * 7919)) % (info.vocab_size > 4096 ? 4096 : info.vocab_size > 1 ? info.vocab_size : 1);
+
     for (int k = 1; k <= mm.seq.checkpoints; k++) rq_seq_checkpoint_at(s, n * k / (mm.seq.checkpoints + 1));
-    if (rq_prefill(c, s, tok, n, RQ_LOGITS_LAST, NULL, NULL) != RQ_OK) { fprintf(stderr, "prefill failed\n"); return 1; }
+    if (rq_prefill(c, s, tok, n, RQ_LOGITS_LAST, NULL, NULL) != RQ_OK) {
+        fprintf(stderr, "prefill failed: %s\n", rq_ctx_error(c));
+        return 1;
+    }
     for (int i = n; i < cap; i++) rq_decode(c, s, tok[i], NULL);
     double h1 = status_mib("VmHWM");
     const double M = 1048576.0;

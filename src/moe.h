@@ -414,6 +414,24 @@ static size_t moe_block_bytes(const MoeSpec *s) {
 
 static void moe_work_free(MoeWork *wk);
 
+MOE_UNUSED static size_t moe_work_bytes(const MoeSpec *s, int nb) {
+    // what moe_work_alloc allocates for nb rows, without allocating it (the memory estimates: model.c's
+    // rq_ink_ctx_bytes, gwenedeg.h's RqModelMem). Every term is moe_work_alloc's own; 0 for a spec the op refuses
+    if (!moe_spec_ok(s)) return 0;
+    int dim = s->dim, ffn = s->ffn, K = s->n_used, E = s->n_experts, nsh = s->sh ? 1 : 0, Kx = K + nsh;
+    size_t nbz = (size_t)(nb > 0 ? nb : 1), ld = moe_ld(dim), ld2 = 2 * moe_ld(ffn), ldh = moe_ld(ffn);
+    size_t ncr = (size_t)Kx * nbz, nq = ncr * ld, nh = ncr * ldh, nh2 = ncr * ld2, ngs = nq / GS, nhg = nh / GS;
+    size_t fl = nh2 + nh + 2 * nbz * ld + nq + nbz * K + nbz + nbz * E;
+    size_t i32 = nhg + ngs, c32 = (nh / 16 + 1) + (nq / 16 + 1);
+    size_t nin = (size_t)Kx * E * 3 + (size_t)Kx * 2 + (size_t)Kx * nbz * 2 + nbz * K + (size_t)(Kx + 1) * 3;
+    int nt = rq_nthreads();
+    if (nt < 1) nt = 1;
+    return fl * sizeof(float) + (2 * nh + nq + 1) + i32 * sizeof(int32_t) + (nhg + ngs) * sizeof(float) +
+           c32 * sizeof(int32_t) + nin * sizeof(int) + (size_t)nt * 3 * sizeof(QuantizedTensor) +
+           (size_t)nt * moe_block_bytes(s) + 128 + (size_t)nt * (size_t)(dim > ffn ? dim : ffn) * sizeof(float) +
+           (nhg + ngs) * sizeof(float);
+}
+
 MOE_UNUSED static int moe_work_alloc(MoeWork *wk, const MoeSpec *s, int nb) {
     // the pass's buffers for nb rows. 1, or 0 (no memory / shapes the op does not take)
     if (!moe_spec_ok(s)) return 0;

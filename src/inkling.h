@@ -107,10 +107,16 @@ static void ink_wmatb(float *out, int ldo, const InkW *w, const float *x, int ld
                                               : rq_dot16(f + (size_t)i * k, x + (size_t)b * ldx, k);
 }
 
+// Test / profiling hooks: all environment-gated, none read unless set, no effect on the arithmetic of a pass
+//   GWENEDEG_INK_DUMP=<prefix>  every application's output rows of a pass (tests/ink_fwd_check.py's app dumps)
+//   GWENEDEG_INK_PROF=<any>     each pass's groups' wall times on stderr (a profiling build's counters)
+//   GWENEDEG_INK_KERN=<bits>    src/ink_kern.h's kernel A/B switch (INKK_*, the speed reports' A/B runs)
+//   GWENEDEG_TEST_INK_ABL=<bits> the ablation runs of report-speed3: 1 the MoE, 2 the projections, 4 the attention block,
+//                               8 the glue / controls, 16 the post-FFN conv, 32 the output + classifier; 0 (unset): every
+//                               stage computed. A measurement switch only (a GWENEDEG_TEST_* name: not a production path)
 static double ink_tprof[12]; // (GWENEDEG_INK_PROF: the pass's groups' wall times, ms)
 static int ink_prof_on;
-static int ink_skip; // TEMP ablation: bit 0 the MoE, 1 the projections, 2 the attention block, 3 the glue / controls,
-                     // 4 the post-FFN conv, 5 the output + classifier
+static int ink_skip;
 typedef struct InkMoeOp InkMoeOp;
 static void ink_moe_op_free(InkMoeOp *M);
 
@@ -212,7 +218,7 @@ typedef struct {
     float *kf, *vf; // [ATT_P * hd] the converted K / V tiles of a 16-bit or quantized cache
     float *win;     // [conv_k * convch] a conv's window
     float *nst;     // [(maxb + 2) * dim] a mix's states
-    float *sc;      // [cap] a mix's scores, then a head's attention scores (per row and head: no sharing)
+    float *sc;      // [max(cap, maxb + 1)] a mix's scores, then a head's attention scores (per row and head: no sharing)
     float *g;       // [64] a small matvec's output (a block of 32 rows: the classifier)
 } InkThr;
 
@@ -244,7 +250,6 @@ typedef struct InkScratch {
     float *ctl;      // [nrows][4][2 dim] tanh(forget g), tanh(gain g)
     float *dyn;      // [nrows][2 nkv conv_k] the global layers' conv taps
     float *tab;      // [nrows][nh][extmax] the relative-bias table
-    float *sc;       // [nrows][cap] the mixes' scores, then the attention's
     float *t1, *t2;  // [nrows][dim] W_o's output; the FFN's mix
     float *attp;     // [nrows][dim] the post-attention conv's result (the residual)
     float *hx;       // [nrows][dim] x + attention
@@ -281,7 +286,7 @@ static void ink_thr_free(InkThr *T) {
 static void ink_scratch_free(InkScratch *S) {
     if (!S) return;
     void *b[] = { S->x, S->blk, S->nblk, S->x0, S->b0, S->bank, S->nbank, S->prev, S->pblk, S->q, S->kk, S->vv, S->rel,
-                  S->sink, S->gate, S->ao, S->ins, S->mixb, S->crm, S->cg, S->ctl, S->dyn, S->tab, S->sc, S->t1, S->t2,
+                  S->sink, S->gate, S->ao, S->ins, S->mixb, S->crm, S->cg, S->ctl, S->dyn, S->tab, S->t1, S->t2,
                   S->attp, S->hx, S->nbuf, S->postwin, S->cht_of, S->dump_prefix };
     if (S->dump_fp) {
         for (int i = 0; i < S->dump_n; i++)
@@ -311,7 +316,9 @@ static int ink_thr_alloc(InkThr *T, int kmax, int lmax, int convk, int convch, i
     T->vf = calloc((size_t)ATT_P * hd + 16, sizeof(float));
     T->win = calloc((size_t)convk * convch, sizeof(float));
     T->nst = calloc((size_t)(maxb + 2) * dim, sizeof(float));
-    T->sc = calloc((size_t)cap + 16, sizeof(float));
+    // the scores: a mix's (nblk + 1 states, up to maxb + 1) or a head's attention over the sequence's positions
+    // (up to cap): whichever is wider, so no config's block count can outgrow it
+    T->sc = calloc((size_t)(cap > maxb + 1 ? cap : maxb + 1) + 16, sizeof(float));
     T->g = calloc(96, sizeof(float));
     return T->act.q.q && T->act.q.s && T->act.corr && T->act.xf && T->act.c16 && T->act.f && T->f && T->kf && T->vf &&
            T->win && T->nst && T->sc && T->g;
@@ -384,7 +391,6 @@ static InkScratch *ink_scratch(RqCtx *c, int nrows, int cap) {
     S->ctl = calloc(n * 4 * 2 * d, sizeof(float));
     S->dyn = calloc(n * 2 * (size_t)nkv * ink->conv_k, sizeof(float));
     S->tab = calloc(n * (size_t)nh * extmax + 16, sizeof(float));
-    S->sc = calloc(n * (size_t)S->cap + 16, sizeof(float));
     S->t1 = calloc(n * d, sizeof(float));
     S->t2 = calloc(n * d, sizeof(float));
     S->attp = calloc(n * d, sizeof(float));
@@ -394,7 +400,7 @@ static InkScratch *ink_scratch(RqCtx *c, int nrows, int cap) {
     S->thr = calloc((size_t)nthr, sizeof(InkThr));
     if (!S->x || !S->blk || !S->nblk || !S->x0 || !S->b0 || !S->bank || !S->nbank || !S->prev || !S->pblk || !S->q ||
         !S->kk || !S->vv || !S->rel || !S->sink || !S->gate || !S->ao || !S->ins || !S->mixb || !S->crm || !S->cg ||
-        !S->ctl || !S->dyn || !S->tab || !S->sc || !S->t1 || !S->t2 || !S->attp || !S->hx || !S->nbuf || !S->postwin ||
+        !S->ctl || !S->dyn || !S->tab || !S->t1 || !S->t2 || !S->attp || !S->hx || !S->nbuf || !S->postwin ||
         !S->thr) {
         ink_scratch_free(S);
         c->ink = NULL;
@@ -580,22 +586,23 @@ static int ink_app_phases(const InkModel *ink, const LayerApp *ap) {
     return 10 + (msgs ? 5 : 0);
 }
 
-// the projection tasks of one application: a matrix and a block of its rows
-typedef struct { const QuantizedTensor *w; int k, rows, dst, xsel, i0, i1; } InkPrj;
-
-static int ink_prj_tasks(InkPrj *t, const InkLayer *L, const InkModel *ink, int dim, int glob, int nh, int hd, int kv_dim, int nkv) {
-    // the application's projection blocks (32 weight rows each), in the reference's order; 0: none
-    const QuantizedTensor *w[8] = { &L->q, &L->k, &L->v, &L->rel, &L->sink_proj, &L->gate, &L->k_conv_proj, &L->v_conv_proj };
-    int rows[8] = { nh * hd, kv_dim, kv_dim, nh * ink->d_rel, nh, nh * hd, 0, 0 };
+static int ink_prj_plan(const InkLayer *L, const InkModel *ink, int glob, int nh, int hd, int kv_dim, int nkv,
+                        const QuantizedTensor *w[8], int rows[8], int nblk[8]) {
+    // the application's projection matrices in the reference's order (q, k, v, rel, sink, gate, and the global
+    // layers' dynamic conv taps), their rows, and the 32-row blocks of each: the projection phase's items are
+    // these blocks in that order (item count and index -> matrix / block with no list to size: any config)
+    const QuantizedTensor *mw[8] = { &L->q, &L->k, &L->v, &L->rel, &L->sink_proj, &L->gate, &L->k_conv_proj,
+                                     &L->v_conv_proj };
+    int mr[8] = { nh * hd, kv_dim, kv_dim, nh * ink->d_rel, nh, nh * hd, 0, 0 };
     int nt = glob ? 8 : 6, n = 0;
-    if (glob) {
-        rows[6] = rows[7] = nkv * ink->conv_k;
+    if (glob)
+        mr[6] = mr[7] = nkv * ink->conv_k;
+    for (int i = 0; i < nt; i++) {
+        w[i] = mw[i];
+        rows[i] = mr[i];
+        nblk[i] = (mr[i] + 31) / 32;
+        n += nblk[i];
     }
-    for (int i = 0; i < nt; i++)
-        for (int i0 = 0; i0 < rows[i]; i0 += 32) {
-            int i1 = i0 + 32 < rows[i] ? i0 + 32 : rows[i];
-            t[n++] = (InkPrj) { w[i], dim, rows[i], i, (i == 1 || i == 6) ? 1 : (i == 2 || i == 7) ? 2 : 0, i0, i1 };
-        }
     return n;
 }
 
@@ -708,24 +715,27 @@ static int ink_app(InkRow *R, int nrows, RqSeq *s, int a, RqSync *S, int k0, int
     PH_END_NOEPI
     // 6. the projections: q, k, v, rel, sink, gate (and the global layers' conv taps), all rows per block
     {
-        InkPrj pj[400];
-        int npt = ink_prj_tasks(pj, L, ink, dim, glob, nh, hd, kv_dim, nkv);
+        const QuantizedTensor *pw[8];
+        int prows[8], pnb[8];
+        int npt = ink_prj_plan(L, ink, glob, nh, hd, kv_dim, nkv, pw, prows, pnb);
         PH_BEGIN(npt, 1)
         for (int it = lo; it < hi; it++) {
-            const InkPrj *t = &pj[it];
-            float *x = Sc->ins + (size_t)t->xsel * dim;
+            int dst = 0, b = it; // (the item's matrix and its block: the plan's order)
+            while (b >= pnb[dst]) b -= pnb[dst++];
+            int i0 = b * 32, i1 = i0 + 32 < prows[dst] ? i0 + 32 : prows[dst];
+            float *x = Sc->ins + (size_t)((dst == 1 || dst == 6) ? 1 : (dst == 2 || dst == 7) ? 2 : 0) * dim;
             float *out;
             size_t ld;
-            switch (t->dst) {
+            switch (dst) {
             case 0: out = Sc->q; ld = nhi; break;
             case 1: out = Sc->kk; ld = kvd; break;
             case 2: out = Sc->vv; ld = kvd; break;
             case 3: out = Sc->rel; ld = (size_t)nh * ink->d_rel; break;
             case 4: out = Sc->sink; ld = (size_t)nh; break;
             case 5: out = Sc->gate; ld = nhi; break;
-            default: out = Sc->dyn + (t->dst == 7 ? (size_t)nkv * k : 0); ld = (size_t)2 * nkv * k; break;
+            default: out = Sc->dyn + (dst == 7 ? (size_t)nkv * k : 0); ld = (size_t)2 * nkv * k; break;
             }
-            if (!(ink_skip & 2)) ink_matb(out, (int)ld, t->w, x, 3 * dim, m, T, t->k, nrows, t->i0, t->i1);
+            if (!(ink_skip & 2)) ink_matb(out, (int)ld, pw[dst], x, 3 * dim, m, T, dim, nrows, i0, i1);
         }
         PH_END_NOEPI
     }
@@ -1007,9 +1017,8 @@ static int ink_app(InkRow *R, int nrows, RqSeq *s, int a, RqSync *S, int k0, int
 
 // ---------------------------------------------------------------------------------------------------- the pass
 
-static int ink_phases(RqCtx *c, int n, int want_logits, int last) {
+static int ink_phases(const RqModel *m, int n, int want_logits, int last) {
     // the phases of a pass over n rows (data-independent: rq_begin needs it up front)
-    const RqModel *m = c->m;
     const InkModel *ink = m->ink;
     MoeSpec sp = moe_spec_inkling(ink, m->app[0].phys, m->config.dim);
     int moe = moe_phases(&sp), ph = 2 + (ink->loop_passes > 1 ? 2 * ink->loop_passes - 1 : 2);
@@ -1025,8 +1034,74 @@ static int ink_phase_capacity(RqCtx *c) {
     // the most phases one Inkling job can take: the largest pass's (ink_phases), with room for the classifier's blocks
     const RqModel *m = c->m;
     int n = c->nb_max > 1 ? c->nb_max : 1;
-    int ph = ink_phases(c, n, 1, 0) + (m->ink->vocab_unpadded + 31) / 32;
+    int ph = ink_phases(m, n, 1, 0) + (m->ink->vocab_unpadded + 31) / 32;
     return ph + 8;
+}
+
+int rq_ink_moe_ok(const RqModel *m, int l) {
+    // 1 if layer l's FFN is an MoE the shared op takes (moe_spec_ok: dim / ffn multiples of 16 and GS, the expert
+    // counts, the matrices' row and column units). model.c calls this at load: the loader accepts the config, so the
+    // refusal belongs there, not in the first pass
+    MoeSpec sp = moe_spec_inkling(m->ink, l, m->config.dim);
+    return moe_spec_ok(&sp);
+}
+
+size_t rq_ink_ctx_bytes(const RqModel *m, int nb, int cap, int nt) {
+    // The Inkling context's own buffers for nb rows and cap positions on nt threads: ink_scratch, one InkThr per
+    // thread, the per-application MoE op (ink_moe_op_alloc + moe_work_alloc) and the pass's rows and phase arrays.
+    // model.c's memory estimate adds this to ctx_mem's shared buffers (the context allocates both; rq_ctx_new keeps
+    // the batch buffers it makes for every family). Each term is the corresponding allocation's, rounded up where a
+    // count is divided - an estimate, not an accounting: no config's allocation is smaller than this
+    const InkModel *ink = m->ink;
+    const Config *p = &m->config;
+    if (!ink) return 0;
+    int dim = p->dim, hd = p->head_dim, nh = p->n_heads, nkv = p->n_kv_heads, convk = ink->conv_k;
+    int maxb = p->n_layers / ink->blk_size + 2;
+    int extmax = ink->rel_ext > ink->window ? ink->rel_ext : ink->window;
+    size_t n = nb > 0 ? (size_t)nb : 1, d = (size_t)dim, nhi = (size_t)nh * hd, kvd = (size_t)m->kv_dim;
+    size_t convch = 2 * kvd + 2 * d;
+    int lmax = dim > nh * hd ? dim : nh * hd;
+    if (lmax < 2 * ink->exp_ffn) lmax = 2 * ink->exp_ffn;
+    if (lmax < ink->n_experts + 72) lmax = ink->n_experts + 72;
+    if (lmax < ink->gate_rank) lmax = ink->gate_rank;
+    if (lmax < p->vocab_size) lmax = p->vocab_size;
+    if (lmax < 4) lmax = 4;
+    int kmax = 2 * dim > nh * hd ? 2 * dim : nh * hd;
+    if (nt < 1) nt = 1;
+    // the scratch's floats and ints (ink_scratch's list, row-major in n rows)
+    size_t fl = n * d * 7;                                  // x, x0, prev, t1, t2, attp, hx
+    fl += n * (size_t)maxb * d * 2;                        // blk, b0
+    fl += n * (size_t)(maxb + 1) * d;                      // bank
+    fl += n * (size_t)(maxb + 2) * d;                      // nbuf
+    fl += n * (nhi * 3 + kvd * 2 + (size_t)nh * ink->d_rel + (size_t)nh); // q, gate, ao; kk, vv; rel; sink
+    fl += n * (3 + 4 + 8 + 8) * d;                         // ins, mixb, crm, ctl
+    fl += n * 4 * (size_t)ink->gate_rank;                  // cg
+    fl += n * 2 * (size_t)nkv * convk;                     // dyn
+    fl += n * (size_t)nh * extmax + 16;                    // tab
+    fl += (size_t)convk * d;                               // postwin
+    size_t in = n * 3;                                     // nblk, nbank, pblk
+    size_t b = fl * sizeof(float) + in * sizeof(int) + sizeof(InkScratch) + (size_t)nt * sizeof(InkThr);
+    // one thread's private buffers (ink_thr_alloc)
+    size_t tb = (size_t)lmax;                              // act.q.q
+    tb += ((size_t)lmax / GS + 2) * (3 * sizeof(float) + sizeof(int32_t)); // act.s, act.xf, act.corr
+    tb += ((size_t)lmax / 16 + 2) * sizeof(int32_t);       // act.c16
+    tb += 2 * (size_t)kmax * sizeof(float);                // f, T->f
+    tb += 2 * ((size_t)ATT_P * hd + 16) * sizeof(float);   // kf, vf
+    tb += (size_t)convk * convch * sizeof(float);          // win
+    tb += (size_t)(maxb + 2) * d * sizeof(float);          // nst
+    tb += ((size_t)(cap > maxb + 1 ? cap : maxb + 1) + 16) * sizeof(float); // sc
+    tb += 96 * sizeof(float);                              // g
+    b += (size_t)nt * tb;
+    // the MoE op: its rows, the quantized FFN inputs, the op's own buffers and one spec per application
+    MoeSpec sp = moe_spec_inkling(ink, m->app[0].phys, dim);
+    b += sizeof(InkMoeOp) + n * d * (3 * sizeof(float) + 1) + ((size_t)n * d / GS + 2) * (2 * sizeof(float) + 2 * sizeof(int32_t)) +
+         ((size_t)n * d / 16 + 2) * sizeof(int32_t) + moe_work_bytes(&sp, (int)n);
+    b += ((size_t)m->n_apps + 1) * sizeof(MoeSpec);
+    // the phase arrays: the pass's (ink_phases' count) and the MoE op's, one 64-byte RqPhase each
+    size_t ph = (size_t)ink_phases(m, (int)n, 1, 0) + (size_t)(ink->vocab_unpadded + 31) / 32 + 8;
+    b += (ph + (size_t)moe_phases(&sp)) * (sizeof(RqPhase) + (size_t)nt * sizeof(uint64_t) + 3 * sizeof(int));
+    b += n * sizeof(InkRow); // (the pass's rows)
+    return b;
 }
 
 static int ink_prepare(RqCtx *c, RqSeq *s, int n, int want_logits, int last) {
@@ -1038,7 +1113,7 @@ static int ink_prepare(RqCtx *c, RqSeq *s, int n, int want_logits, int last) {
     {
         const char *pf = getenv("GWENEDEG_INK_PROF"); // (the profile hook: off unless asked for)
         ink_prof_on = pf && *pf;
-        const char *sk = getenv("GWENEDEG_INK_SKIP");
+        const char *sk = getenv("GWENEDEG_TEST_INK_ABL"); // (the ablation hook: unset in production)
         ink_skip = sk && *sk ? atoi(sk) : 0;
     }
     InkScratch *S = ink_scratch(c, n, s->cap);
@@ -1250,14 +1325,14 @@ static int ink_pass(RqCtx *c, RqSeq *s, const int *tokens, int n, float *logits,
     if (ink_prof_on) ink_tprof[7] += rq_now() - pp_; // (the output + the classifier)
     if (tid == 0 && ink_prof_on) {
         const char *nm[8] = { "ains+prj", "cnv..wo", "glue", "moe", "fpost", "embed", "passlv", "out+cls" };
-        double tot = 0;
-        fprintf(stderr, "ink_prof/14: ");
+        double tot = 0, nt_ = nt > 0 ? nt : 1; // (the job's thread count was a constant here: the dev box's 14)
+        fprintf(stderr, "ink_prof/%d: ", nt);
         for (int i = 0; i < 8; i++) {
-            fprintf(stderr, "%s %.0f  ", nm[i], ink_tprof[i] * 1e3 / 14);
+            fprintf(stderr, "%s %.0f  ", nm[i], ink_tprof[i] * 1e3 / nt_);
             tot += ink_tprof[i];
         }
-        fprintf(stderr, "| apptot %.0f pro %.0f tail %.0f total %.0f ms\n", ink_tprof[9] * 1e3 / 14,
-                ink_tprof[10] * 1e3 / 14, ink_tprof[11] * 1e3 / 14, tot * 1e3 / 14);
+        fprintf(stderr, "| apptot %.0f pro %.0f tail %.0f total %.0f ms\n", ink_tprof[9] * 1e3 / nt_,
+                ink_tprof[10] * 1e3 / nt_, ink_tprof[11] * 1e3 / nt_, tot * 1e3 / nt_);
         for (int i = 0; i < 11; i++) ink_tprof[i] = 0;
     }
     return RQ_OK;

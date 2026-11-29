@@ -257,3 +257,208 @@ int ink_chat_render(const Js *req, JBuf *out, char *err, size_t el) {
     if (!emitted && effort(req, out, err, el)) return -1;
     return out->oom ? -1 : 0;
 }
+
+// ------------------------------------------------------------------ the reply's parser
+
+void inkscan_init(InkScan *s, const RqModel *m, unsigned long long seed, int single) {
+    // the special ids: rq_tokenize of each marker (one added token id; -1 where the vocabulary has none:
+    // the tiny fixtures' synthetic vocabulary, where every reply then parses as plain content)
+    memset(s, 0, sizeof(*s));
+    s->m = m;
+    s->st = INK_ST_HEAD;
+    s->seed = seed;
+    s->single = single;
+    RqTokens t = { 0 };
+    static const char *marks[5] = { "<|message_model|>", "<|content_thinking|>", "<|content_text|>",
+                                    "<|content_invoke_tool_json|>", "<|end_message|>" };
+    int *dst[5] = { &s->mmsg, &s->mthink, &s->mtext, &s->mtoolj, &s->mend };
+    for (int i = 0; i < 5; i++) {
+        rq_tokens_free(&t);
+        *dst[i] = rq_tokenize(m, marks[i], -1, &t) == RQ_OK && t.n == 1 ? t.v[0] : -1;
+    }
+    rq_tokens_free(&t);
+    RqModelInfo info;
+    rq_model_info(m, &info);
+    s->meos = info.eos;
+}
+
+void inkscan_free(InkScan *s) {
+    jb_free(&s->name);
+    jb_free(&s->args);
+}
+
+int inkscan_token(InkScan *s, int tok) {
+    // one token of the reply. The state stays for plain tokens (their bytes belong to it); the events:
+    // INK_EV_MEND a message closed, INK_EV_CALL the args payload ready (ink_call_item), INK_EV_DONE the eos
+    if (tok == s->meos) { // <|content_model_end_sampling|>: the turn is over (an end token never reaches
+        s->st = INK_ST_HEAD; // out_token; the CLI's post-hoc parse sees it)
+        return INK_EV_DONE;
+    }
+    if (tok == s->mend) {
+        int ev = INK_EV_MEND;
+        if (s->st == INK_ST_ARGS) {
+            ev |= INK_EV_CALL;
+            s->st = INK_ST_HEAD;
+        } else if (s->st == INK_ST_NAME || s->st == INK_ST_THINK || s->st == INK_ST_TEXT)
+            s->st = INK_ST_HEAD; // (a NAME that never reached its tool content: its bytes go to content)
+        return ev;
+    }
+    if (tok == s->mmsg) {
+        jb_reset(&s->name);
+        jb_reset(&s->args); // (an unclosed payload: dropped)
+        s->st = INK_ST_NAME;
+        return 0;
+    }
+    if (tok == s->mthink || tok == s->mtext || tok == s->mtoolj) {
+        if (s->st == INK_ST_NAME) s->st = INK_ST_HEAD; // (the name's bytes: content, by the caller)
+        if (tok == s->mtoolj) s->st = INK_ST_ARGS;
+        else if (tok == s->mtext) s->st = INK_ST_TEXT;
+        else s->st = INK_ST_THINK;
+        return 0;
+    }
+    return 0; // (plain tokens and the other added tokens: literal bytes of the current state)
+}
+
+int ink_call_item(InkScan *s, JBuf *out) {
+    // s->args ({"name": NAME, "args": {..}}) and s->name (the tokens before <|content_invoke_tool_json|>) as
+    // one tool_calls member string, the id from the seed and s->ncalls (bumped on success). The arguments are
+    // re-serialized as the template renders them (emit_obj: the top level sorted, the values in their own
+    // order). -1 (nothing written) when there is no name; an unparsable payload falls back to the raw bytes
+    // as the arguments string
+    char perr[256];
+    JsDoc *doc = json_parse(s->args.p, s->args.n, perr, sizeof(perr));
+    const Js *root = doc ? json_root(doc) : NULL;
+    if (root && root->t != JS_OBJ) root = NULL;
+    const Js *nm = root ? json_get(root, "name") : NULL;
+    const char *name = NULL;
+    size_t nl = 0;
+    if (nm && nm->t == JS_STR) {
+        name = nm->s;
+        nl = (size_t)nm->n;
+    }
+    if (!name && s->name.n > 0) { // (no envelope: the model emitted the name as tokens)
+        name = s->name.p;
+        nl = s->name.n;
+    }
+    if (!name) {
+        json_free(doc);
+        return -1;
+    }
+    const Js *args = root ? json_get(root, "args") : NULL;
+    int bare = 0;
+    if (!args && root && !json_get(root, "name")) { // (just the arguments object)
+        args = root;
+        bare = 1;
+    }
+    jb_printf(out, "\"id\": \"call_%016llx\", \"type\": \"function\", \"function\": {\"name\": ", tool_call_id(s->seed, s->ncalls));
+    py_str(out, name, nl);
+    jb_cstr(out, ", \"arguments\": ");
+    if (args && args->t == JS_OBJ) emit_obj(out, args, bare ? 0 : 1, 0); // (the template's dictsort: the top level only)
+    else if (args) emit_json(out, args, 0);
+    else if (root) emit_json(out, root, 0);
+    else py_str(out, s->args.p, s->args.n); // (unparsable: the raw bytes, escaped)
+    jb_cstr(out, "}");
+    json_free(doc);
+    s->ncalls++;
+    jb_reset(&s->args);
+    jb_reset(&s->name);
+    return out->oom ? -1 : 0;
+}
+
+void ink_call_push(InkScan *s, StrList *calls, int *bad) {
+    // a completed args payload (INK_EV_CALL) as its tool_calls item into calls (the engine: the job's list)
+    JBuf item = { 0 };
+    if (ink_call_item(s, &item) == 0) {
+        if (!calls || strlist_push(calls, item.p) == 0) {
+            if (!calls) jb_free(&item);
+        } else
+            *bad = 1; // (the push failed: it freed the string)
+    } else
+        jb_free(&item);
+}
+
+static void ink_parse_tail(InkScan *s, JBuf *reasoning, JBuf *content, StrList *calls, int *bad) {
+    // the end of the reply (out_end, or the post-hoc parse): an unclosed args message still becomes its call
+    // if its JSON made it; a name that never reached its tool content: content
+    if (s->st == INK_ST_ARGS) {
+        JBuf item = { 0 };
+        if (ink_call_item(s, &item) == 0) {
+            if (!calls || strlist_push(calls, item.p) == 0) {
+                if (!calls) jb_free(&item);
+            } else
+                *bad = 1; // (the push failed: it freed the string)
+        } else
+            jb_free(&item);
+        s->st = INK_ST_HEAD;
+    }
+    if (s->st == INK_ST_NAME && s->name.n > 0 && content) jb_raw(content, s->name.p, s->name.n);
+    if (s->st == INK_ST_THINK && reasoning) {} // (a flush would publish trailing bytes: none here)
+    (void)reasoning;
+}
+
+int ink_reply_parse(const RqModel *m, const int *toks, int n, unsigned long long seed, JBuf *reasoning, JBuf *content,
+                    StrList *calls) {
+    // a reply's tokens walked through the same state machine (no streaming): reasoning / content blocks
+    // joined in order, the calls into calls (the tool_calls member strings). -1 on allocation failure
+    InkScan s;
+    inkscan_init(&s, m, seed, 0);
+    int bad = 0;
+    for (int i = 0; i < n; i++) {
+        int tok = toks[i], st0 = s.st;
+        int ev = inkscan_token(&s, tok);
+        if (ev & INK_EV_CALL) {
+            ink_call_push(&s, calls, &bad);
+            continue;
+        }
+        if ((ev & INK_EV_MEND) && st0 == INK_ST_NAME && s.name.n > 0 && content) {
+            jb_raw(content, s.name.p, s.name.n);
+            jb_reset(&s.name);
+        }
+        if (ev & INK_EV_DONE) break;
+        int known = tok == s.mmsg || tok == s.mthink || tok == s.mtext || tok == s.mtoolj || tok == s.mend || tok == s.meos;
+        if (rq_token_is_added(m, tok) && (known || s.st == INK_ST_NAME || s.st == INK_ST_ARGS)) continue;
+        int len;
+        const char *b = rq_token_bytes(m, tok, &len);
+        if (len <= 0) continue;
+        switch (s.st) {
+            case INK_ST_NAME: jb_raw(&s.name, b, (size_t)len); break;
+            case INK_ST_ARGS: jb_raw(&s.args, b, (size_t)len); break;
+            case INK_ST_THINK: if (reasoning) jb_raw(reasoning, b, (size_t)len); break;
+            default: if (content) jb_raw(content, b, (size_t)len); break;
+        }
+        if (s.name.oom || s.args.oom || (reasoning && reasoning->oom) || (content && content->oom)) bad = 1;
+    }
+    ink_parse_tail(&s, reasoning, content, calls, &bad);
+    if (s.name.oom || s.args.oom || (reasoning && reasoning->oom) || (content && content->oom)) bad = 1;
+    inkscan_free(&s);
+    return bad ? -1 : 0;
+}
+
+int ink_reply_text(const Msg *x, JBuf *out) {
+    // an assistant message as the reply the model would have generated (what follows the prompt's last
+    // <|end_message|>): each block gets its own <|message_model|> header (the template renders it that way,
+    // chat_golden.json's multi_turn_thinking); no <|content_model_end_sampling|>: that is generated after the
+    // reply. force_reply's message form
+    if (x->reasoning && x->reasoning[0]) {
+        jb_cstr(out, "<|message_model|><|content_thinking|>");
+        jb_raw(out, x->reasoning, strlen(x->reasoning));
+        jb_cstr(out, "<|end_message|>");
+    }
+    if (x->text && x->text[0]) {
+        jb_cstr(out, "<|message_model|><|content_text|>");
+        jb_raw(out, x->text, strlen(x->text));
+        jb_cstr(out, "<|end_message|>");
+    }
+    for (int k = 0; k < x->ncalls; k++) {
+        const MsgCall *tc = &x->calls[k];
+        jb_cstr(out, "<|message_model|>");
+        jb_raw(out, tc->name, strlen(tc->name));
+        jb_cstr(out, "<|content_invoke_tool_json|>{\"name\":");
+        py_str(out, tc->name, strlen(tc->name));
+        jb_cstr(out, ",\"args\":");
+        if (tc->args) emit_obj(out, tc->args, 1, 0);
+        else jb_cstr(out, "{}");
+        jb_cstr(out, "}<|end_message|>");
+    }
+    return out->oom ? -1 : 0;
+}

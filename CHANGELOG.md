@@ -15,6 +15,11 @@ table, labelled with its release). Measurements and setups behind a figure are l
   rows (0.8-2.5k prompts: unaffected; the cold 31.8k prompt: the chunks average ~16k of context, so the gain is smaller
   and was not measured). Details: PLAN-KVQ.md / branch `kvq` docs/notes/kvq.md. The q4-i8 int8-attention experiment
   did not beat `q4-dot` (0.83-0.95x per prefill item) and is not on main.
+- **The test suite no longer fills `/var/tmp`.** A killed run (a timeout, the OOM killer, `kill -9`) used to leave its
+  scratch directory behind — ~10 GB of logits per `check.py`, plus a `server_test.py` directory per run — and Debian's
+  `/var/tmp` cleanup only looks at files older than 30 days; three killed runs filled devbox3's root disk on 2026-11-29.
+  The scratch directories are made by `tests/tmpdir.py` now: removed on a normal exit and on SIGTERM, and each run
+  first sweeps the directories whose owning process is gone (`kill -9` included). Tests only; no output changes.
 
 ## v0.2 — 2026-11-25
 

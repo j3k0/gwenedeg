@@ -25,7 +25,6 @@ import hashlib
 import os
 import subprocess
 import sys
-import tempfile
 import time
 
 import numpy as np
@@ -33,6 +32,9 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 GOLDEN = os.path.join(HERE, "golden", "long")
+
+sys.path.insert(0, HERE)
+import tmpdir  # noqa: E402  (the scratch root: removed on a kill too, tests/tmpdir.py, FOV-3142)
 
 CORPUS_REV = "5d93873aa3fed6189c10341bcd49e6c689f860c1"
 CORPUS = ["README.md", "docs/qwen35.md", "src/forward.c", "docs/qwen38-speculative.md", "src/model.c", "TODO.md",
@@ -226,7 +228,7 @@ def main():
     a = ap.parse_args()
     res = _Res()
     t = time.time()
-    with tempfile.TemporaryDirectory(prefix="gwenedeg-long-", dir=os.environ.get("TMPDIR", "/var/tmp")) as tmp:
+    with tmpdir.session(prefix="gwenedeg-long-", parent=os.environ.get("TMPDIR", "/var/tmp")) as tmp:
         if a.retrieval:
             log = []
             retrieval(os.path.join(ROOT, "build", "long_ctx"), a.retrieval, tmp, res, "long/retrieval",

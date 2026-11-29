@@ -86,7 +86,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 import time
 import unicodedata
 
@@ -100,6 +99,7 @@ import check_models  # noqa: E402  (groups synth and models: tests/check_models.
 import check_long  # noqa: E402  (group long: tests/check_long.py)
 import check_spec  # noqa: E402  (group spec: tests/check_spec.py)
 import procslots  # noqa: E402  (GWENEDEG_TEST_PROCS: tests/procslots.py)
+import tmpdir  # noqa: E402  (the suite's scratch on disk: tests/tmpdir.py)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GOLDEN = os.path.join(ROOT, "tests", "golden")
@@ -1370,9 +1370,9 @@ def main():
     if a.update_greedy:
         only = {"greedy", "chat"}
     # the logits files (~10 GB at the peak) go to a disk: GWENEDEG_DISK_TMP, else /var/tmp (as server_test.py's disk tier),
-    # not TMPDIR's default: /tmp is often a tmpfs, RAM that MemAvailable does not count as free (tests/README.md, Free memory)
-    tmp_dir = os.environ.get("GWENEDEG_DISK_TMP") or ("/var/tmp" if os.access("/var/tmp", os.W_OK) else None)
-    with tempfile.TemporaryDirectory(prefix="gwenedeg-test-", dir=tmp_dir) as tmp, \
+    # not TMPDIR's default: /tmp is often a tmpfs, RAM that MemAvailable does not count as free (tests/README.md, Free memory).
+    # tmpdir.session removes it on a killed run too, and sweeps earlier killed runs' directories (FOV-3142)
+    with tmpdir.session(prefix="gwenedeg-test-") as tmp, \
             cf.ThreadPoolExecutor(max_workers=PREFETCH_JOBS) as fg, cf.ThreadPoolExecutor(max_workers=2) as bg, \
             cf.ThreadPoolExecutor(max_workers=2) as ax, cf.ThreadPoolExecutor(max_workers=1) as sx, \
             cf.ThreadPoolExecutor(max_workers=1) as gx, cf.ThreadPoolExecutor(max_workers=3) as cx, \

@@ -135,6 +135,15 @@ not to TMPDIR's default: `/tmp` is a tmpfs on many systems, i.e. RAM that MemAva
 loads the memory check refused, plus one `stderr differs` that the warning explains; a later run's 9.6 GB of logits files
 in /tmp, next to a 27B server, ran the machine out of memory and swap, and the server was OOM-killed.
 
+**They are removed even when the run is killed.** A run that is killed (a timeout's SIGTERM, the OOM killer,
+`kill -9`) used to leave its whole scratch directory behind, and Debian's own `/var/tmp` cleanup only looks at files
+older than 30 days: three killed runs left 31 GB behind and filled devbox3's root disk on 2026-11-29. The suite's
+scratch directories are made by `tests/tmpdir.py` now: each holds a `.gwenedeg-run` file with the owning pid and its
+start time, is removed on a normal exit and on SIGTERM, and each run first sweeps the directories whose process is
+gone (which covers `kill -9`). This applies to `check.py`'s logits directory and to every `server_test.py` scratch
+directory (`gwenedeg-kvdisk-*`, `gwenedeg-mtpdump-*`, ...), which used to leak one per run. Self-test:
+`python3 tests/tmpdir.py`. A directory without the marker file is not the suite's and is never removed.
+
 ## Engine hooks (`src/cli.c`)
 
 All hooks work the same on a GGUF file (tokenizer and templates from the file and built in).

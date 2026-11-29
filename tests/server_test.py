@@ -125,6 +125,9 @@ import tempfile
 import threading
 import time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import tmpdir  # noqa: E402  (the scratch directories this run leaves behind on a kill: tests/tmpdir.py)
+
 RUBRIC = (  # LiteLLM 1.105.0's legacy classifier rubric (classification_system_prompt(0)), verbatim
     "Classify the complexity of a user request into exactly one tier.\n\nJudge the intellectual difficulty of answering "
     "correctly, not how short the request is.\n\nTiers:\n- SIMPLE: greetings, chitchat, or factual lookups with a short "
@@ -183,8 +186,13 @@ class T:
 def disk_tmp():
     """the directory for the disk tier's files: GWENEDEG_DISK_TMP (deprecated: RUNQ_DISK_TMP), else /var/tmp
     (usually a disk; /tmp is often a tmpfs), else tempfile's default"""
-    return (os.environ.get("GWENEDEG_DISK_TMP") or os.environ.get("RUNQ_DISK_TMP")
-            or ("/var/tmp" if os.access("/var/tmp", os.W_OK) else None))
+    return tmpdir.base()
+
+
+def scratch(prefix):
+    """a scratch directory of the disk tier (as tempfile.mkdtemp(dir=disk_tmp())), removed on exit and on
+    SIGTERM, and swept by a later run if this one is killed hard (tests/tmpdir.py; FOV-3142)"""
+    return tmpdir.mkdtemp(prefix=prefix, parent=disk_tmp())
 
 def req(port, method, path, body=None, headers=None, timeout=120, raw=None):
     """one request on a new connection: (status, parsed JSON or text, headers)"""
@@ -351,7 +359,7 @@ def run_disk_watch(a, t):
     requests served as before"""
     import fcntl
     rep = t.report
-    d = tempfile.mkdtemp(prefix="gwenedeg-kvwatch-", dir=disk_tmp())
+    d = scratch("gwenedeg-kvwatch-")
     G = 1073741824
     old = time.time() - 3 * 3600
 
@@ -451,7 +459,7 @@ def run_disk(a, t):
     """the disk tier (--kv-disk): one slot, so that each new conversation evicts the previous one; its own servers"""
     rep = t.report
     # (GWENEDEG_DISK_TMP, else /var/tmp: usually a disk, where the files are written with O_DIRECT; /tmp is often a tmpfs)
-    d = tempfile.mkdtemp(prefix="gwenedeg-kvdisk-", dir=disk_tmp())
+    d = scratch("gwenedeg-kvdisk-")
     env = dict(os.environ, OMP_NUM_THREADS=str(a.threads))
     mtp = a.draft == "mtp"  # (--draft mtp: the view's file (version 2: its kept state), loaded to the prompt's prefix; checked at rest)
     if mtp:
@@ -500,7 +508,8 @@ def run_disk(a, t):
                 "cached": r["usage"]["prompt_tokens_details"]["cached_tokens"], "tm": r.get("timings") or {}}
 
     def files():
-        return sorted(os.path.relpath(os.path.join(r, f), d) for r, _, fs in os.walk(d) for f in fs if f != "lock")
+        return sorted(os.path.relpath(os.path.join(r, f), d) for r, _, fs in os.walk(d)
+                      for f in fs if f not in ("lock", tmpdir.OWNER))
 
     approx = []  # (--draft mtp: the replies on a loaded conversation, for disk/mtp_approx)
 
@@ -644,7 +653,7 @@ def disk_foreign_draft(a, t, X, Y, start, stop, ask):
     (the view: none, it follows the loaded prefix as a gap, zeros for h: mtp_approx > 0) and == the reference bitwise; the
     turn after it has no approximate row (at most 1 at a divergence); no '[engine] bug:' line"""
     rep = t.report
-    d = tempfile.mkdtemp(prefix="gwenedeg-kvforeign-", dir=disk_tmp())
+    d = scratch("gwenedeg-kvforeign-")
     disk = ["--kv-disk", d, "--kv-disk-min", "64"]
     p, port, lg = start(disk, ["--port", "0", "-c", "2048", "--parallel", "1", "--slots", "1", "-v", "-D", a.foreign_draft] + gate_mem(a))
     if not port:
@@ -691,7 +700,7 @@ def run_disk_compat(a, t):
     out without a word, so the log alone cannot show it) and no file is reported removed; its first reply has cached
     tokens and == the reference (the same request with nothing cached, on the reference build)"""
     rep = t.report
-    d = tempfile.mkdtemp(prefix="gwenedeg-kvcompat-", dir=disk_tmp())
+    d = scratch("gwenedeg-kvcompat-")
     env = dict(os.environ, OMP_NUM_THREADS=str(a.threads))
     base = ["--port", "0", "-c", "2048", "--parallel", "1", "--slots", "1", "-v", "--kv-disk", d, "--kv-disk-min", "64"] + (
         ["-D", a.draft] if a.draft else [])
@@ -731,7 +740,7 @@ def run_disk_compat(a, t):
 
     def files():  # (names and sizes)
         return sorted((os.path.relpath(os.path.join(r, f), d), os.path.getsize(os.path.join(r, f)))
-                      for r, _, fs in os.walk(d) for f in fs if f != "lock")
+                      for r, _, fs in os.walk(d) for f in fs if f not in ("lock", tmpdir.OWNER))
 
     def removed(text):
         return [ln for ln in text.splitlines() if re.search(r"--kv-disk: .*removed|not loaded", ln)]
@@ -794,7 +803,7 @@ def run_admit(a, t):
     mtp = a.draft == "mtp"  # (--draft mtp: the view's KV in the terms (one attention layer, no state); checked at rest)
     if mtp:
         env["GWENEDEG_TEST_MTP_CHECK"] = "1"
-    d = tempfile.mkdtemp(prefix="gwenedeg-admit-", dir=disk_tmp())
+    d = scratch("gwenedeg-admit-")
     base = ["--port", "0", "-c", "4096", "--parallel", "8", "--slots", "6", "--chunk", "16", "--checkpoints", "1", "-v"] + \
         (["-D", a.draft, "--spec-calibrate", "1024"] if a.draft else [])
     bugs = []
@@ -1055,7 +1064,7 @@ def run_admit_chunk(a, t):
     renewed beyond the live budget; raised: they are swapped back in, the oldest first, and finish. Every reply == the same request alone with no speculation, bitwise (logprobs)"""
     rep = t.report
     env = dict(os.environ, OMP_NUM_THREADS=str(a.threads), GWENEDEG_SSE_KEEPALIVE="0.05")
-    d = tempfile.mkdtemp(prefix="gwenedeg-admitc-", dir=disk_tmp())
+    d = scratch("gwenedeg-admitc-")
     mf = os.path.join(d, "memavailable")
     kvd = os.path.join(d, "kv")
     env["GWENEDEG_TEST_MEMAVAILABLE"] = mf
@@ -2363,7 +2372,7 @@ def main_groups(a, t):
         a.plain = mtp_plain(a, t, base, env)
         if a.plain is None:
             return 1
-        dump = tempfile.mkdtemp(prefix="gwenedeg-mtpdump-", dir=disk_tmp())
+        dump = scratch("gwenedeg-mtpdump-")
         env.update(GWENEDEG_TEST_MTP_CHECK="1", GWENEDEG_TEST_MTP_DUMP=dump)
         if a.mtp_dump_max > 0:
             a.dump_pruner = DumpPruner(dump, a.mtp_dump_max)

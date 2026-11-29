@@ -464,6 +464,12 @@ static void out_end(Out *o) {
             int bad = 0;
             ink_call_push(&o->ink, &o->j->calls, &bad);
         }
+        // (cut mid-name: a name that never reached its tool content is text -- chat_ink.c's ink_parse_tail, the
+        // post-hoc parser the CLI reads the reply with, appends the same bytes to the content)
+        if (o->ink.st == INK_ST_NAME && o->ink.name.n > 0) {
+            o->mode = 2;
+            out_bytes(o, o->ink.name.p, (int)o->ink.name.n);
+        }
         if (!o->stopped) pub_content(o, 1);
         return;
     }

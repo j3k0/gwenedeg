@@ -227,6 +227,19 @@ int main(int argc, char **argv) {
     jb_free(&reason);
     jb_free(&content);
 
+    // the reply cut inside a name (max_tokens while in INK_ST_NAME: no <|end_message|>, no tool payload): the pending
+    // name's bytes are content. engine.c's out_end applies the same rule to the served content (FOV-3139 finding 6:
+    // the streaming branch and this post-hoc one must not disagree)
+    memset(&r, 0, sizeof(r));
+    t = enc(m, "<|message_model|>half_name");
+    rc = ink_reply_parse(m, t.v, t.n, 7, &reason, &content, &calls);
+    ok1 = rc == 0 && calls.n == 0 && content.n == (int)strlen("half_name") && !memcmp(content.p, "half_name", content.n);
+    check(ok1, "cut-mid-name", rc != 0 ? "parse failed" : "a name cut mid-block is not the content");
+    rq_tokens_free(&t);
+    strlist_free(&calls);
+    jb_free(&reason);
+    jb_free(&content);
+
     // unknown added tokens and plain text with no block at all: content
     memset(&r, 0, sizeof(r));
     r.text[0] = "<|unused_200011|>hi";

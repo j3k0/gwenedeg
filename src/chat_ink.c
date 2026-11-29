@@ -127,8 +127,10 @@ static int effort(const Js *req, JBuf *b, char *err, size_t el) {
     return 0;
 }
 
-static void text_block(JBuf *b, const char *hdr, const char *kind, const char *s, int n) {
-    jb_cstr(b, hdr);
+static void text_block(JBuf *b, const char *hdr, int hn, const char *kind, const char *s, int n) {
+    // a block: the message's header (a role's, or a role's + a name: hn bytes, a name may hold any byte, NUL included),
+    // its content marker, the text and the close. Lengths, never C strings: a name is a JSON string, not text
+    jb_raw(b, hdr, (size_t)hn);
     jb_cstr(b, kind);
     jb_raw(b, s, n);
     jb_cstr(b, "<|end_message|>");
@@ -214,31 +216,31 @@ int ink_chat_render(const Js *req, JBuf *out, char *err, size_t el) {
                 }
             }
         } else if (r == 1 && truthy(name) && is_str(name)) jb_raw(&h, name->s, name->n);
-        h.p[h.n] = 0;
         const Js *content = get(msg, "content"), *rc = get(msg, "reasoning_content"), *tcs = get(msg, "tool_calls");
         int asst = r == 1;
         if (asst && is_str(rc) && rc->n > 0) {
-            jb_cstr(out, h.p);
+            jb_raw(out, h.p, (size_t)h.n);
             jb_cstr(out, "<|content_thinking|>");
             jb_raw(out, rc->s, rc->n);
             jb_cstr(out, "<|end_message|>");
         }
         if (is_str(content)) {
             if (content->n > 0 || !(asst && (truthy(tcs) || (is_str(rc) && rc->n > 0))))
-                text_block(out, h.p, "<|content_text|>", content->s, content->n);
+                text_block(out, h.p, h.n, "<|content_text|>", content->s, content->n);
         } else if (truthy(content)) {
             if (content->t != JS_ARR) { jb_free(&h); return fail(err, el, "Unsupported message content", NULL, 0); }
             for (int i = 0; i < content->n; i++) {
                 const Js *part = content->v[i], *pt = get(part, "type");
-                if (is_str(part)) text_block(out, h.p, "<|content_text|>", part->s, part->n);
+                if (is_str(part)) text_block(out, h.p, h.n, "<|content_text|>", part->s, part->n);
                 else if (!pt || str_is(pt, "text") || str_is(pt, "input_text")) {
                     const Js *tx = get(part, "text");
-                    if (is_str(tx)) text_block(out, h.p, "<|content_text|>", tx->s, tx->n);
-                    else text_block(out, h.p, "<|content_text|>", "", 0);
+                    if (is_str(tx)) text_block(out, h.p, h.n, "<|content_text|>", tx->s, tx->n);
+                    else text_block(out, h.p, h.n, "<|content_text|>", "", 0);
                 } else if (str_is(pt, "image") || str_is(pt, "input_image") || str_is(pt, "image_url")) {
-                    if (r != 0 && r != 3) { jb_free(&h); return fail(err, el, "Image content is only supported for user and tool messages", NULL, 0); }
-                    jb_cstr(out, h.p);
-                    jb_cstr(out, "<|content_image|><|unused_200054|><|end_message|>");
+                    // (the HF template renders the two marker tokens; this engine has no image path - PLAN-INKLING's
+                    // images are out of scope - so marker tokens with no image behind them would be a silent lie)
+                    jb_free(&h);
+                    return fail(err, el, "Inkling 2 does not accept image input (a text-only engine)", NULL, 0);
                 } else if (str_is(pt, "audio") || str_is(pt, "input_audio") || str_is(pt, "audio_url")) {
                     jb_free(&h);
                     return fail(err, el, "Inkling 2 does not accept audio input", NULL, 0);

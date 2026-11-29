@@ -97,8 +97,8 @@ ink-parse-test: $(B)/ink_parse_test
 	$(B)/ink_parse_test /var/tmp/inkedeg-tok/synth/ink-tok.gguf
 
 # the Inkling chat e2e (tests/ink_serve_check.py: the tiny-chat fixture, serve + the CLI)
-ink-serve-check: gwenedeg
-	OMP_NUM_THREADS=2 tests/ink_serve_check.py
+ink-serve-check: gwenedeg gwenedeg-generic
+	OMP_NUM_THREADS=2 tests/ink_serve_check.py --generic ./gwenedeg-generic
 
 $(B)/ink_load_test: tests/ink_load_test.c src/internal.h src/inkling_model.h $(LIB:%=$(B)/native/%.o)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB:%=$(B)/native/%.o) $(LDLIBS) -o $@

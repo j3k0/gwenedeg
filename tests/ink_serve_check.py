@@ -160,6 +160,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--gwenedeg", default=os.path.join(REPO, "gwenedeg"))
     ap.add_argument("--fixture", default=FIXTURE_OUT)
+    ap.add_argument("--generic", default=None, help="a generic-kernels build: the same requests' replies must be identical")
     ap.add_argument("--fast", action="store_true", help="skip the CLI chat group")
     a = ap.parse_args()
     if not fixture_ready(a):
@@ -170,11 +171,42 @@ def main():
     s = Server(a.gwenedeg, a.fixture)
     try:
         groups(s, a)
+        if a.generic and os.path.exists(a.generic):
+            same = cross_build(s, Server(a.generic, a.fixture))
+            for name, ok, detail in same:
+                check(ok, name, detail)
     finally:
         rc = s.stop()
     check(rc == 0, "shutdown", f"serve exited {rc}")
     print(f"ink_serve_check: {n - failed} passed, {failed} failed")
     return 1 if failed else 0
+
+
+def cross_build(s, g):
+    """the same requests on the native and the generic build: the message (content, reasoning, calls) and the
+    finish reason bit-identical (the forward is bit-exact across the builds)"""
+    out = []
+    reqs = [
+        ("xbuild/think-text", {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "high",
+                               "force_reply": {"role": "assistant", "reasoning_content": "Hmm.", "content": "Hi there"}}),
+        ("xbuild/tool-call", {"messages": [{"role": "user", "content": "w?"}],
+                              "force_reply": {"role": "assistant", "tool_calls": [
+                                  {"id": "c", "type": "function", "function": {"name": "gw", "arguments": {"city": "Aveiro"}}}]}}),
+        ("xbuild/greedy", {"messages": [{"role": "user", "content": "hi"}], "temperature": 0, "max_completion_tokens": 6}),
+    ]
+    try:
+        for name, body in reqs:
+            st1, d1 = s.chat(body)
+            st2, d2 = g.chat(body)
+            m1 = d1["choices"][0]["message"] if st1 == 200 else d1
+            m2 = d2["choices"][0]["message"] if st2 == 200 else d2
+            f1 = d1["choices"][0]["finish_reason"] if st1 == 200 else None
+            f2 = d2["choices"][0]["finish_reason"] if st2 == 200 else None
+            ok = st1 == st2 and m1 == m2 and f1 == f2 and d1["usage"]["completion_tokens"] == d2["usage"]["completion_tokens"]
+            out.append((name, ok, "" if ok else f"{json.dumps(m1)[:200]} vs {json.dumps(m2)[:200]}"))
+    finally:
+        g.stop()
+    return out
 
 
 def groups(s, a):

@@ -1071,10 +1071,24 @@ static inline float dot_q8(const int8_t *wq, const float *ws, const int8_t *xq, 
 // no reassociation; the 16 lanes may still be one vector register (each lane's operations stay in their order).
 // Tiny: 2 x 48 rows per linear layer (~1 MB each; decode splits them into items of AB_ROWS rows)
 KQ_EXACT static void f32_rows(float *out, const float *w, const float *x, int k, int i0, int i1) { RQ_FP_EXACT
-    // out[i] = row i . x: 16 partial sums (column mod 16, increasing) and the tree (src/ink_kern.h's rq_dot16: the same
-    // arithmetic in one zmm, or the same scalar loop in a generic build)
-    for (int i = i0; i < i1; i++)
-        out[i] = rq_dot16(w + (size_t)i * k, x, k);
+    // (The loop below is the definition: s_j = s_j + w * x, the product rounded then the sum, no FMA. gcc's -Ofast
+    // fp-contract=fast is a backend option that the KQ_EXACT / RQ_FP_EXACT attributes turn off for this function, so
+    // the compiler emits vmulps + vaddps -- do NOT replace it with src/ink_kern.h's rq_dot16, whose _mm512_fmadd_ps
+    // (or fmaf) is one rounding: it changes the bits of Qwen3.5's F32 / BF16 ssm_alpha / ssm_beta -- the real 27B
+    // IQ3_S file stores those 96 tensors BF16 -- and of the shared MoE op's F32 rows, breaking compare_bins.sh)
+    for (int i = i0; i < i1; i++) {
+        const float *wr = w + (size_t)i * k;
+        float s[16];
+        for (int j = 0; j < 16; j++)
+            s[j] = 0;
+        for (int c = 0; c < k; c += 16)
+            for (int j = 0; j < 16; j++)
+                s[j] = s[j] + wr[c + j] * x[c + j];
+        for (int h = 8; h >= 1; h /= 2)
+            for (int j = 0; j < h; j++)
+                s[j] = s[j] + s[j + h];
+        out[i] = s[0];
+    }
 }
 
 // decode's (and the batched decode rows') alpha / beta items of a linear layer: one for both if quantized (item 0,

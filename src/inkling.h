@@ -107,7 +107,7 @@ static void ink_wmatb(float *out, int ldo, const InkW *w, const float *x, int ld
                                               : rq_dot16(f + (size_t)i * k, x + (size_t)b * ldx, k);
 }
 
-static double ink_tprof[8]; // (GWENEDEG_INK_PROF: the pass's groups' wall times, ms)
+static double ink_tprof[12]; // (GWENEDEG_INK_PROF: the pass's groups' wall times, ms)
 static int ink_prof_on;
 typedef struct InkMoeOp InkMoeOp;
 static void ink_moe_op_free(InkMoeOp *M);
@@ -614,6 +614,7 @@ static int ink_app(InkRow *R, int nrows, RqSeq *s, int a, RqSync *S, int k0, int
     size_t nhi = (size_t)nh * hd, kvd = (size_t)kv_dim;
     InkMoeOp *M = Sc->mop;
     int k_ = k0;
+    double app_t0_ = ink_prof_on ? rq_now() : 0;
     InkApp app_ = { L, Sc->cht_of ? Sc->cht_of[a] : NULL, a, l, glob, loopapp,
                     glob ? ink->rel_ext : ink->window, ap->pass, msgs };
     const InkApp *APP = &app_;
@@ -621,6 +622,7 @@ static int ink_app(InkRow *R, int nrows, RqSeq *s, int a, RqSync *S, int k0, int
         return RQ_ERR_NOMEM;
     (void)kv_mul;
     double tt_ = ink_prof_on ? rq_now() : 0;
+    if (ink_prof_on) ink_tprof[10] += tt_ - app_t0_; // (the application's prologue)
     // 1. the messages (passes 1-2): each row's four rows of mix(bank, loop_msg_query)
     if (msgs)
         PH_BEGIN(nrows, 1)
@@ -988,7 +990,11 @@ static int ink_app(InkRow *R, int nrows, RqSeq *s, int a, RqSync *S, int k0, int
         }
     }
     PH_END_NOEPI
-    if (ink_prof_on) ink_tprof[4] += rq_now() - tt_;
+    if (ink_prof_on) {
+        ink_tprof[4] += rq_now() - tt_; // (the post-FFN conv)
+        ink_tprof[9] += rq_now() - app_t0_; // (the application's whole span)
+        ink_tprof[11] += rq_now() - tt_;    // (after the FPO's timing: the app's tail)
+    }
     return RQ_OK;
 }
 
@@ -1122,6 +1128,7 @@ static int ink_pass(RqCtx *c, RqSeq *s, const int *tokens, int n, float *logits,
             }
         }
     }
+    double pp_ = ink_prof_on ? rq_now() : 0;
     // the embedding rows (the tests' hook may dump from the first application on)
     PH_BEGIN(n, 1)
     for (int i = lo; i < hi; i++) {
@@ -1132,6 +1139,7 @@ static int ink_pass(RqCtx *c, RqSeq *s, const int *tokens, int n, float *logits,
         Sc->nbank[i] = 0;
     }
     PH_END_NOEPI
+    if (ink_prof_on) { ink_tprof[5] += rq_now() - pp_; pp_ = rq_now(); }
     int ls = ink->loop_start, le = ink->loop_end, np = ink->loop_passes, na = m->n_apps, e = RQ_OK, a = 0;
     for (; a < na && m->app[a].phys < ls; a++)
         if ((e = ink_app(R, n, s, a, S, k_, tid, nt, T)) != RQ_OK) return e;
@@ -1193,6 +1201,7 @@ static int ink_pass(RqCtx *c, RqSeq *s, const int *tokens, int n, float *logits,
         if ((e = ink_app(R, n, s, a, S, k_, tid, nt, T)) != RQ_OK) return e;
         k_ += ink_app_phases(ink, &m->app[a]) + moe_phases(&((InkMoeOp *)Sc->mop)->specs[0]);
     }
+    if (ink_prof_on) { ink_tprof[6] += rq_now() - pp_; pp_ = rq_now(); }
     // the output: mix([blocks, x], output_res_query), RMSNorm(output_norm), the classifier
     PH_BEGIN(n, 1)
     for (int i = lo; i < hi; i++) {
@@ -1229,13 +1238,18 @@ static int ink_pass(RqCtx *c, RqSeq *s, const int *tokens, int n, float *logits,
         }
         PH_END
     }
+    if (ink_prof_on) ink_tprof[7] += rq_now() - pp_; // (the output + the classifier)
     if (tid == 0 && ink_prof_on) {
-        const char *nm[5] = { "ains+prj", "cnv..wo", "glue", "moe", "fpost" };
-        fprintf(stderr, "ink_prof: ");
-        for (int i = 0; i < 5; i++)
-            fprintf(stderr, "%s %.0f ms  ", nm[i], ink_tprof[i] * 1e3);
-        fprintf(stderr, "| total %.0f ms\n", (ink_tprof[0] + ink_tprof[1] + ink_tprof[2] + ink_tprof[3] + ink_tprof[4]) * 1e3);
-        for (int i = 0; i < 8; i++) ink_tprof[i] = 0;
+        const char *nm[8] = { "ains+prj", "cnv..wo", "glue", "moe", "fpost", "embed", "passlv", "out+cls" };
+        double tot = 0;
+        fprintf(stderr, "ink_prof/14: ");
+        for (int i = 0; i < 8; i++) {
+            fprintf(stderr, "%s %.0f  ", nm[i], ink_tprof[i] * 1e3 / 14);
+            tot += ink_tprof[i];
+        }
+        fprintf(stderr, "| apptot %.0f pro %.0f tail %.0f total %.0f ms\n", ink_tprof[9] * 1e3 / 14,
+                ink_tprof[10] * 1e3 / 14, ink_tprof[11] * 1e3 / 14, tot * 1e3 / 14);
+        for (int i = 0; i < 11; i++) ink_tprof[i] = 0;
     }
     return RQ_OK;
 }

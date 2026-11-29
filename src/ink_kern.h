@@ -270,6 +270,119 @@ static inline __m512i inkk_u8x8(const uint8_t *p) { return _mm512_cvtepu8_epi32(
         (v1) = _mm512_mul_ps(s1_, _mm512_cvtepi32_ps(_mm512_sub_epi32(q1_, _mm512_set1_epi32(32))));      \
     } while (0)
 
+
+static inline __m512 inkk_sign16(__m512 v, unsigned m) {
+    // v * (-1) on the lanes of the 16-bit mask m (the reference's * (sg ? -1 : 1): a sign flip)
+    return _mm512_mask_xor_ps(v, (__mmask16)m, v, _mm512_set1_ps(-0.0f));
+}
+
+static inline __m512 inkk_g8x2(uint64_t g0, uint64_t g1, float dv, unsigned m) {
+    // 16 values from two 8-byte grid entries (8 unsigned bytes each), scaled by dv, negated by the mask
+    __m128i g = _mm_unpacklo_epi64(_mm_cvtsi64_si128((long long)g0), _mm_cvtsi64_si128((long long)g1));
+    return inkk_sign16(_mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(g)), _mm512_set1_ps(dv)), m);
+}
+
+static inline __m512 inkk_g44x2(uint64_t a1, uint64_t a2, uint64_t b1, uint64_t b2, float dv, unsigned m) {
+    // the 3-bit grids' layout: values 8 l + j = g1[j] (j < 4) and 8 l + 4 + j = g2[j]; two l's per vector
+    uint64_t lo = (a1 & 0xffffffffu) | (a2 << 32), hi = (b1 & 0xffffffffu) | (b2 << 32);
+    __m128i g = _mm_set_epi64x((long long)hi, (long long)lo);
+    return inkk_sign16(_mm512_mul_ps(_mm512_cvtepi32_ps(_mm512_cvtepu8_epi32(g)), _mm512_set1_ps(dv)), m);
+}
+
+static inline __m512 inkk_s8x2(uint64_t g0, uint64_t g1, float dl, float delta) {
+    // IQ1_S: dl * ((float)(int8_t) grid + delta)
+    __m128i g = _mm_unpacklo_epi64(_mm_cvtsi64_si128((long long)g0), _mm_cvtsi64_si128((long long)g1));
+    return _mm512_mul_ps(_mm512_add_ps(_mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(g)), _mm512_set1_ps(delta)),
+                         _mm512_set1_ps(dl));
+}
+
+// the 256-value super-blocks of the experts' formats: sub-block ib = (c / 32) % 8, 32 values each
+#define INKK_GRP_IQ2_XXS(row, c, v0, v1)                                                                 \
+    do {                                                                                                 \
+        const uint8_t *sb_ = (row) + (size_t)((c) / QK_K) * 66;                                           \
+        int ib_ = ((c) >> 5) % 8;                                                                         \
+        uint32_t a0_ = iq_u32(sb_ + 2 + 8 * ib_), a1_ = iq_u32(sb_ + 6 + 8 * ib_);                         \
+        float db_ = fp16_to_f32(kq_u16(sb_)) * (0.5f + (float)(a1_ >> 28)) * 0.25f;                        \
+        (v0) = inkk_g8x2(iq2xxs_grid[a0_ & 255], iq2xxs_grid[(a0_ >> 8) & 255], db_,                        \
+                         (unsigned)iq_ksigns(a1_ & 127) | (unsigned)iq_ksigns((a1_ >> 7) & 127) << 8);       \
+        (v1) = inkk_g8x2(iq2xxs_grid[(a0_ >> 16) & 255], iq2xxs_grid[(a0_ >> 24) & 255], db_,               \
+                         (unsigned)iq_ksigns((a1_ >> 14) & 127) | (unsigned)iq_ksigns((a1_ >> 21) & 127) << 8); \
+    } while (0)
+
+#define INKK_GRP_IQ2_XS(row, c, v0, v1)                                                                  \
+    do {                                                                                                 \
+        const uint8_t *sb_ = (row) + (size_t)((c) / QK_K) * 74;                                           \
+        int ib_ = ((c) >> 5) % 8;                                                                         \
+        float d_ = fp16_to_f32(kq_u16(sb_));                                                              \
+        float dl0_ = d_ * (0.5f + (float)(sb_[66 + ib_] & 15)) * 0.25f;                                    \
+        float dl1_ = d_ * (0.5f + (float)((sb_[66 + ib_] >> 4) & 15)) * 0.25f;                             \
+        uint16_t q0_ = kq_u16(sb_ + 2 + 2 * (4 * ib_ + 0)), q1_ = kq_u16(sb_ + 2 + 2 * (4 * ib_ + 1));     \
+        uint16_t q2_ = kq_u16(sb_ + 2 + 2 * (4 * ib_ + 2)), q3_ = kq_u16(sb_ + 2 + 2 * (4 * ib_ + 3));     \
+        (v0) = inkk_g8x2(iq2xs_grid[q0_ & 511], iq2xs_grid[q1_ & 511], dl0_,                               \
+                         (unsigned)iq_ksigns(q0_ >> 9) | (unsigned)iq_ksigns(q1_ >> 9) << 8);              \
+        (v1) = inkk_g8x2(iq2xs_grid[q2_ & 511], iq2xs_grid[q3_ & 511], dl1_,                               \
+                         (unsigned)iq_ksigns(q2_ >> 9) | (unsigned)iq_ksigns(q3_ >> 9) << 8);              \
+    } while (0)
+
+#define INKK_GRP_IQ2_S(row, c, v0, v1)                                                                   \
+    do {                                                                                                 \
+        const uint8_t *sb_ = (row) + (size_t)((c) / QK_K) * 82;                                           \
+        int ib_ = ((c) >> 5) % 8;                                                                         \
+        float d_ = fp16_to_f32(kq_u16(sb_));                                                              \
+        float dl0_ = d_ * (0.5f + (float)(sb_[74 + ib_] & 15)) * 0.25f;                                    \
+        float dl1_ = d_ * (0.5f + (float)((sb_[74 + ib_] >> 4) & 15)) * 0.25f;                             \
+        int hb_ = sb_[66 + ib_], b0_ = 2 + 4 * ib_;                                                       \
+        (v0) = inkk_g8x2(iq2s_grid[sb_[b0_ + 0] | ((hb_ << 8) & 0x300)],                                   \
+                         iq2s_grid[sb_[b0_ + 1] | ((hb_ << 6) & 0x300)], dl0_,                             \
+                         (unsigned)sb_[34 + 4 * ib_ + 0] | (unsigned)sb_[34 + 4 * ib_ + 1] << 8);          \
+        (v1) = inkk_g8x2(iq2s_grid[sb_[b0_ + 2] | ((hb_ << 4) & 0x300)],                                   \
+                         iq2s_grid[sb_[b0_ + 3] | ((hb_ << 2) & 0x300)], dl1_,                             \
+                         (unsigned)sb_[34 + 4 * ib_ + 2] | (unsigned)sb_[34 + 4 * ib_ + 3] << 8);          \
+    } while (0)
+
+#define INKK_GRP_IQ3_XXS(row, c, v0, v1)                                                                 \
+    do {                                                                                                 \
+        const uint8_t *sb_ = (row) + (size_t)((c) / QK_K) * 98;                                           \
+        int ib_ = ((c) >> 5) % 8;                                                                         \
+        uint32_t a_ = iq_u32(sb_ + 66 + 4 * ib_);                                                         \
+        float db_ = fp16_to_f32(kq_u16(sb_)) * (0.5f + (float)(a_ >> 28)) * 0.5f;                          \
+        const uint8_t *g_ = sb_ + 2 + 8 * ib_;                                                            \
+        (v0) = inkk_g44x2(iq3xxs_grid[g_[0]], iq3xxs_grid[g_[1]], iq3xxs_grid[g_[2]], iq3xxs_grid[g_[3]],  \
+                          db_, (unsigned)iq_ksigns(a_ & 127) | (unsigned)iq_ksigns((a_ >> 7) & 127) << 8); \
+        (v1) = inkk_g44x2(iq3xxs_grid[g_[4]], iq3xxs_grid[g_[5]], iq3xxs_grid[g_[6]], iq3xxs_grid[g_[7]],  \
+                          db_, (unsigned)iq_ksigns((a_ >> 14) & 127) | (unsigned)iq_ksigns((a_ >> 21) & 127) << 8); \
+    } while (0)
+
+#define INKK_GRP_IQ3_S(row, c, v0, v1)                                                                   \
+    do {                                                                                                 \
+        const uint8_t *sb_ = (row) + (size_t)((c) / QK_K) * 110;                                          \
+        int ib_ = ((c) >> 5) % 8;                                                                         \
+        float db_ = fp16_to_f32(kq_u16(sb_)) *                                                             \
+                    (1.0f + 2.0f * (float)((sb_[106 + ib_ / 2] >> (4 * (ib_ % 2))) & 15));                 \
+        int qh_ = sb_[66 + ib_];                                                                          \
+        const uint8_t *g_ = sb_ + 2 + 8 * ib_, *sg_ = sb_ + 74 + 4 * ib_;                                 \
+        (v0) = inkk_g44x2(iq3s_grid[g_[0] | ((qh_ << 8) & 256)], iq3s_grid[g_[1] | ((qh_ << 7) & 256)],     \
+                          iq3s_grid[g_[2] | ((qh_ << 6) & 256)], iq3s_grid[g_[3] | ((qh_ << 5) & 256)],     \
+                          db_, (unsigned)sg_[0] | (unsigned)sg_[1] << 8);                                  \
+        (v1) = inkk_g44x2(iq3s_grid[g_[4] | ((qh_ << 4) & 256)], iq3s_grid[g_[5] | ((qh_ << 3) & 256)],     \
+                          iq3s_grid[g_[6] | ((qh_ << 2) & 256)], iq3s_grid[g_[7] | ((qh_ << 1) & 256)],     \
+                          db_, (unsigned)sg_[2] | (unsigned)sg_[3] << 8);                                  \
+    } while (0)
+
+#define INKK_GRP_IQ1_S(row, c, v0, v1)                                                                   \
+    do {                                                                                                 \
+        const uint8_t *sb_ = (row) + (size_t)((c) / QK_K) * 50;                                           \
+        int ib_ = ((c) >> 5) % 8;                                                                         \
+        int qh_ = kq_u16(sb_ + 34 + 2 * ib_);                                                             \
+        float dl_ = fp16_to_f32(kq_u16(sb_)) * (2.0f * (float)((qh_ >> 12) & 7) + 1.0f);                   \
+        float dt_ = (qh_ & 0x8000) ? -0.125f : 0.125f;                                                    \
+        const uint8_t *g_ = sb_ + 2 + 4 * ib_;                                                            \
+        (v0) = inkk_s8x2(iq1s_grid[g_[0] | (((qh_ >> 0) & 7) << 8)], iq1s_grid[g_[1] | (((qh_ >> 3) & 7) << 8)], \
+                         dl_, dt_);                                                                       \
+        (v1) = inkk_s8x2(iq1s_grid[g_[2] | (((qh_ >> 6) & 7) << 8)], iq1s_grid[g_[3] | (((qh_ >> 9) & 7) << 8)], \
+                         dl_, dt_);                                                                       \
+    } while (0)
+
 // ------------------------------------------------------------------------------------ the GEMV and the widening
 
 // one row, one activation row
@@ -345,20 +458,29 @@ INKK_ALL(q2_0, INKK_GRP_Q2_0)
 INKK_ALL(q4_k, INKK_GRP_Q4_K)
 INKK_ALL(q5_k, INKK_GRP_Q5_K)
 INKK_ALL(q6_k, INKK_GRP_Q6_K)
+INKK_ALL(iq1_s, INKK_GRP_IQ1_S)
+INKK_ALL(iq2_xxs, INKK_GRP_IQ2_XXS)
+INKK_ALL(iq2_xs, INKK_GRP_IQ2_XS)
+INKK_ALL(iq2_s, INKK_GRP_IQ2_S)
+INKK_ALL(iq3_xxs, INKK_GRP_IQ3_XXS)
+INKK_ALL(iq3_s, INKK_GRP_IQ3_S)
 #endif // __AVX512F__
 
 typedef void (*InkGemvFn)(const uint8_t *, size_t, int, const float *, int, float *, int, int, int);
 typedef void (*InkWidenFn)(const uint8_t *, size_t, int, int, int, float *);
 
-static int inkk_on(int type) {
+static int inkk_mask = -1; // (ink_kern_init: set once, serially, before any job)
+
+static void ink_kern_init(void) {
     // the kernels of a type can be turned off by name for an A/B against the generic path
     // (GWENEDEG_INK_KERN="q8_0,iq4_nl,iq4_xs,q2_0,q4_k,q5_k,q6_k": only the listed ones; "" : none)
-    static int mask = -1;
-    if (mask < 0) {
+    if (inkk_mask >= 0)
+        return;
+    {
         const char *e = getenv("GWENEDEG_INK_KERN");
-        mask = 0;
+        int mask = 0;
         if (!e)
-            mask = 0x7f;
+            mask = 0x7fff;
         else {
             if (strstr(e, "q8_0")) mask |= 1;
             if (strstr(e, "iq4_nl")) mask |= 2;
@@ -367,9 +489,20 @@ static int inkk_on(int type) {
             if (strstr(e, "q4_k")) mask |= 16;
             if (strstr(e, "q5_k")) mask |= 32;
             if (strstr(e, "q6_k")) mask |= 64;
+            if (strstr(e, "iq1_s")) mask |= 128;
+            if (strstr(e, "iq2_xxs")) mask |= 256;
+            if (strstr(e, "iq2_xs")) mask |= 512;
+            if (strstr(e, "iq2_s")) mask |= 1024;
+            if (strstr(e, "iq3_xxs")) mask |= 2048;
+            if (strstr(e, "iq3_s")) mask |= 4096;
         }
+        inkk_mask = mask;
     }
-    return mask;
+}
+
+static inline int inkk_on(int type) {
+    (void)type;
+    return inkk_mask < 0 ? 0x7fff : inkk_mask;
 }
 
 static int inkk_fns(int type, void **g1, void **g4, void **w) {
@@ -385,6 +518,12 @@ static int inkk_fns(int type, void **g1, void **g4, void **w) {
     case GGML_Q4_K: if (!(m & 16)) return 0; *g1 = (void *)inkk_gemv_q4_k_1; *g4 = (void *)inkk_gemv_q4_k_4; *w = (void *)inkk_dq_q4_k; return 1;
     case GGML_Q5_K: if (!(m & 32)) return 0; *g1 = (void *)inkk_gemv_q5_k_1; *g4 = (void *)inkk_gemv_q5_k_4; *w = (void *)inkk_dq_q5_k; return 1;
     case GGML_Q6_K: if (!(m & 64)) return 0; *g1 = (void *)inkk_gemv_q6_k_1; *g4 = (void *)inkk_gemv_q6_k_4; *w = (void *)inkk_dq_q6_k; return 1;
+    case GGML_IQ1_S: if (!(m & 128)) return 0; *g1 = (void *)inkk_gemv_iq1_s_1; *g4 = (void *)inkk_gemv_iq1_s_4; *w = (void *)inkk_dq_iq1_s; return 1;
+    case GGML_IQ2_XXS: if (!(m & 256)) return 0; *g1 = (void *)inkk_gemv_iq2_xxs_1; *g4 = (void *)inkk_gemv_iq2_xxs_4; *w = (void *)inkk_dq_iq2_xxs; return 1;
+    case GGML_IQ2_XS: if (!(m & 512)) return 0; *g1 = (void *)inkk_gemv_iq2_xs_1; *g4 = (void *)inkk_gemv_iq2_xs_4; *w = (void *)inkk_dq_iq2_xs; return 1;
+    case GGML_IQ2_S: if (!(m & 1024)) return 0; *g1 = (void *)inkk_gemv_iq2_s_1; *g4 = (void *)inkk_gemv_iq2_s_4; *w = (void *)inkk_dq_iq2_s; return 1;
+    case GGML_IQ3_XXS: if (!(m & 2048)) return 0; *g1 = (void *)inkk_gemv_iq3_xxs_1; *g4 = (void *)inkk_gemv_iq3_xxs_4; *w = (void *)inkk_dq_iq3_xxs; return 1;
+    case GGML_IQ3_S: if (!(m & 4096)) return 0; *g1 = (void *)inkk_gemv_iq3_s_1; *g4 = (void *)inkk_gemv_iq3_s_4; *w = (void *)inkk_dq_iq3_s; return 1;
     default: return 0;
     }
 #else

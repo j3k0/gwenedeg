@@ -12,6 +12,8 @@ the ids of the specials (message / content tokens, eos) stay in the same relativ
 vocab_size 4096, vocab_size_unpadded 3800 (the specials are samplable), no merges (the inkling2 tokenizer
 builds without them; unencodable chunks fall back to token 0 -- fixture-only, see the loader report).
 Everything is stdlib: the GGUF is parsed and written here, the weights are seeded gaussian noise.
+NOT a tokenizer reference: with only the 256 byte tokens a text's ids are its bytes (tests/ink_tok_check.py
+must be run on the real-vocabulary fixture or the real file; this one's ids do not match HF's by design).
 
 Usage: python3 -I tests/ink_chat_make_model.py TINYGGUF OUT.gguf
 """
@@ -123,7 +125,8 @@ def scal_raw(t, v):
 
 
 def bytes_unicode():
-    # GPT-2's byte-to-unicode table (tokenizers' / tiktoken's): every byte -> a printable codepoint
+    # GPT-2's byte-to-unicode table (tokenizers' / tiktoken's): every byte -> a printable codepoint; the list is
+    # indexed BY BYTE (token id b is the byte b's form), so a text's ids are its bytes
     bs = list(range(33, 127)) + list(range(161, 173)) + list(range(174, 256))
     cs = bs[:]
     n = 0
@@ -132,7 +135,10 @@ def bytes_unicode():
             bs.append(b)
             cs.append(256 + n)
             n += 1
-    return [chr(c).encode("utf-8") for c in cs]
+    form = [b""] * 256
+    for i in range(256):
+        form[bs[i]] = chr(cs[i]).encode("utf-8")
+    return form
 
 
 def tensor_bytes(ne, typ, data_off, data):

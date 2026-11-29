@@ -2,7 +2,10 @@
 """Compare gwenedeg's tokenizer with the HF reference ids (run once the inkling2 pre-tokenizer exists in C).
 usage: python3 -I check_c.py GWENEDEG_BIN MODEL.gguf OUT_DIR [--jobs 4] [--show 5]
 Calls `GWENEDEG_BIN MODEL -m tokenize -i TEXT` per case (argv: cases with NUL or > 120 KiB are skipped;
-the 64 KiB file pieces are fine). The tokenize mode only needs the metadata, but mmaps the file."""
+the 64 KiB file pieces are fine). The tokenize mode only needs the metadata, but mmaps the file.
+The model must carry Inkling-2's REAL vocabulary (the 11 GB file, or the tokenizer-only fixture
+build/.../ink-tok.gguf made by ink_tok_make_gguf.py). The chat fixture of tests/ink_chat_make_model.py
+has a synthetic byte-only vocabulary (its ids are the text's bytes): its ids do not match HF's, by design."""
 import json, subprocess, sys, concurrent.futures as cf
 bin_, model, out = sys.argv[1:4]
 jobs = int(sys.argv[sys.argv.index('--jobs') + 1]) if '--jobs' in sys.argv else 4

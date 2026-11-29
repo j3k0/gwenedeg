@@ -185,6 +185,22 @@ def groups(s, a):
     st, d = s.get("/health")
     check(st == 200 and d["status"] == "ok", "basic/health", str(d)[:200])
 
+    # ---- tokenizer: this fixture is NOT a tokenizer reference (256 byte tokens, no merges). Its text is the
+    # byte alphabet in GPT-2's byte-unicode order, so `-m tokenize` must give one id per byte: that proves the
+    # ids the chat tests rely on are deterministic and byte-faithful. Real tokenizer correctness is
+    # tests/ink_tok_check.py on the real-vocabulary fixture (/var/tmp/inkedeg-tok/synth/ink-tok.gguf).
+    for text in ("Hello there", '{"name":"x","args":{"k":1}}', "a\tb\nc \xc3\xa9"):
+        want = list(text.encode())  # (token id b is the byte b: tests/ink_chat_make_model.py's byte alphabet)
+        r = subprocess.run([gw, fx, "-m", "tokenize", "-i", text], capture_output=True, text=True)
+        got = [int(x) for x in r.stdout.split()]
+        check(r.returncode == 0 and got == want, "tokenizer/bytes", f"{text!r}: {got[:8]} vs {want[:8]}")
+    r = subprocess.run([gw, fx, "-m", "tokenize", "-i", "<|message_model|><|content_thinking|>x<|end_message|>"],
+                       capture_output=True, text=True)
+    got = [int(x) for x in r.stdout.split()]
+    # the real Inkling ids were 200001 / 200008 / 200010; the fixture keeps their relative order at 3740..
+    check(r.returncode == 0 and got[0] == 3740 + 3 and got[1] == 3740 + 10 and got[-1] == 3740 + 12,
+          "tokenizer/specials", str(got[:4]))
+
     # ---- force: reasoning + content
     body = {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "high", "max_tokens": 64,
             "force_reply": {"role": "assistant", "reasoning_content": "Hmm.", "content": "Hi there"}}

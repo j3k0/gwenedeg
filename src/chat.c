@@ -233,7 +233,7 @@ int rq_chat_reply_history(const RqModel *m, const int *r, int n, int thinking, R
     }
     if (!chat_mode(m, thinking)) return rq_tokens_push(out, r, n);
     RqTokens te = { 0 };
-    e = rq_tokenize(m, "<|e\nd\nof\nthink>", -1, &te);
+    e = rq_tokenize(m, "</think>", -1, &te);
     int think_end = e == RQ_OK && te.n == 1 ? te.v[0] : -1;
     rq_tokens_free(&te);
     if (e != RQ_OK) return e;

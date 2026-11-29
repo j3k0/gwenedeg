@@ -26,13 +26,14 @@
  *   - one output is computed whole by one work item, so any thread count gives the same bits;
  *   - the phase count (moe_phases) does not depend on the routing: the slot plans come from phase 0's epilogue.
  *
- * Phases, in order (moe_phases = 2 + 4 * (n_used + sh)):
+ * Phases, in order (moe_phases = 5 + n_used + sh):
  *   0     per row: the router's logits, the top-k, the shared expert's gate
- *         epilogue: the slot plans (active experts, row groups), the routed sum = 0
- *   then per slot j: [prepare the group's matrices + gather its input rows]
- *                    [gate_up over the group's rows]
- *                    [activation + quantize per grouped row]
- *                    [down over the group's rows, accumulated into the row's sum in top-k order]
+ *         epilogue: the slot plans (active experts, row groups), the routed sum = 0, the merged phases' item ranges
+ *   1     gather: every slot's group input rows (items = the slots' groups, one phase)
+ *   2     gate_up: every slot's gate / up blocks (items = the slots' (group, block) pairs)
+ *   3     activation (+ quantize): every slot's compact rows
+ *   then per slot j: [down over the group's rows, accumulated into the row's sum in top-k order]
+ *   last  the rows out (the sum of the slots)
  *   last  the rows out: out[b * ldo + i] = the sum, i < dim
  * A group is one (slot, expert) pair: a contiguous run of the compact buffers in row order, so a sequence's
  * rows keep their order and a batch's rows are visited in ascending order everywhere.
@@ -374,6 +375,8 @@ typedef struct {
     int32_t *xg_corr; float *xg_xf; int32_t *xg_c16;
     QuantizedTensor *gm;             // (nt, 3): the gate / up / down 16-row block a thread works on
     int *ng, *tot;                   // (Kx): groups, compact rows, of each slot
+    int *pxg, *pxu, *pxr;            // (Kx + 1) each: the first item of each slot in the merged gather / gate_up /
+                                     // activation phases (so those phases are one each, not one per slot)
     int *acte;                       // (Kx, E): the active experts of each slot
     int *cnt, *goff;                 // (Kx, E): rows per (slot, expert), their compact offsets
     int *rowpos, *crow;              // (Kx, nb): row -> compact index, compact index -> row
@@ -385,8 +388,10 @@ typedef struct {
 static inline size_t moe_ld(int n) { return (size_t)((n + 63) / 64 * 64); } // (row strides keep vector loads in bounds)
 
 static inline int moe_phases(const MoeSpec *s) {
-    // the phases one MoE FFN adds to a worker (data-independent: the plans come from phase 0's epilogue)
-    return 2 + 4 * (s->n_used + (s->sh ? 1 : 0));
+    // the phases one MoE FFN adds to a worker (data-independent: the plans come from phase 0's epilogue):
+    // the router, the gather / gate_up / activation of every slot (one phase each), the down of each slot (its own:
+    // a row's sum is accumulated in top-k order) and the output rows
+    return 5 + (s->n_used + (s->sh ? 1 : 0));
 }
 
 static size_t moe_block_bytes(const MoeSpec *s) {
@@ -410,11 +415,14 @@ MOE_UNUSED static int moe_work_alloc(MoeWork *wk, const MoeSpec *s, int nb) {
     if (nsh && (nb + KQ_ROWS - 1) / KQ_ROWS > maxg) maxg = (nb + KQ_ROWS - 1) / KQ_ROWS;
     if (maxg < 1) maxg = 1;
     size_t nbz = (size_t)(nb > 0 ? nb : 1), ld = moe_ld(dim), ld2 = 2 * moe_ld(ffn), ldh = moe_ld(ffn);
-    size_t nq = nbz * ld, nh = nbz * ldh, nh2 = nbz * ld2, ngs = nq / GS, nhg = nh / GS;
-    size_t fl = nh2 + nh /* hact */ + 2 * nq /* y, acc */ + nq /* xg32 */ + nbz * K /* wt */ + nbz;
+    // the compact rows of every slot at once (the gather / gate_up / activation phases of all slots are one phase
+    // each), so a row's compact index is its slot's base (wk->pxr) plus its offset in that slot
+    size_t ncr = (size_t)Kx * nbz;
+    size_t nq = ncr * ld, nh = ncr * ldh, nh2 = ncr * ld2, ngs = nq / GS, nhg = nh / GS;
+    size_t fl = nh2 + nh /* hact */ + 2 * nbz * ld /* y, acc */ + nq /* xg32 */ + nbz * K /* wt */ + nbz;
     size_t i32 = nhg + ngs;
     size_t c32 = (nh / 16 + 1) + (nq / 16 + 1);
-    size_t nin = (size_t)Kx * E * 3 + (size_t)Kx * 2 + (size_t)Kx * nbz * 2 + nbz * K;
+    size_t nin = (size_t)Kx * E * 3 + (size_t)Kx * 2 + (size_t)Kx * nbz * 2 + nbz * K + (size_t)(Kx + 1) * 3;
     float *f = malloc(fl * sizeof(float));
     int8_t *q = malloc(2 * nh + nq + 1);
     int32_t *i = malloc(i32 * sizeof(int32_t));
@@ -434,8 +442,8 @@ MOE_UNUSED static int moe_work_alloc(MoeWork *wk, const MoeSpec *s, int nb) {
     wk->ld = ld; wk->ld2 = ld2; wk->ldh = ldh;
     wk->hh = f; f += nh2;
     wk->hact = f; f += nh;
-    wk->y = f; f += nq;
-    wk->acc = f; f += nq;
+    wk->y = f; f += nbz * ld;
+    wk->acc = f; f += nbz * ld;
     wk->xg32 = f; f += nq;
     wk->wt = f; f += nbz * K;
     wk->shg = f;
@@ -455,6 +463,9 @@ MOE_UNUSED static int moe_work_alloc(MoeWork *wk, const MoeSpec *s, int nb) {
     wk->acte = ip; ip += (size_t)Kx * E;
     wk->cnt = ip; ip += (size_t)Kx * E;
     wk->goff = ip; ip += (size_t)Kx * E;
+    wk->pxg = ip; ip += Kx + 1;
+    wk->pxu = ip; ip += Kx + 1;
+    wk->pxr = ip; ip += Kx + 1;
     wk->gm = gm;
     wk->prep = pr;
     wk->poff_step = moe_block_bytes(s);
@@ -536,6 +547,30 @@ static void moe_plan(MoeWork *wk) {
             wk->crow[(size_t)j * nb + b] = b;
         }
     }
+}
+
+static void moe_prefix(MoeWork *wk) {
+    // the merged phases' item ranges: slot j owns the items [px[j], px[j + 1]) of the gather (one per group), the
+    // gate_up (one per (group, block)) and the activation (one per compact row) phases
+    int Kx = wk->Kx, nbg = wk->ffn / KQ_ROWS, g = 0, u = 0, r = 0;
+    for (int j = 0; j < Kx; j++) {
+        wk->pxg[j] = g;
+        wk->pxu[j] = u;
+        wk->pxr[j] = r;
+        g += wk->ng[j];
+        u += wk->ng[j] * nbg;
+        r += wk->tot[j];
+    }
+    wk->pxg[Kx] = g;
+    wk->pxu[Kx] = u;
+    wk->pxr[Kx] = r;
+}
+
+static inline int moe_slot_of(const int *px, int Kx, int it) {
+    // the slot that owns item it (Kx <= 8: a scan is cheaper than a search)
+    int j = 0;
+    while (j + 1 < Kx && px[j + 1] <= it) j++;
+    return j;
 }
 
 static inline void moe_group(const MoeWork *wk, int j, int o, int *e, int *c0, int *n) {
@@ -620,69 +655,71 @@ MOE_UNUSED static void moe_run(RqSync *S, void *ctx, const MoeSpec *s, MoeWork *
     }
     PH_EPILOGUE
         moe_plan(wk);
+        moe_prefix(wk);
     PH_END
-
+    // [gather every slot's group input rows] (one phase: the slots' groups, their items ranged by wk->pxg)
+    PH_BEGIN(wk->pxg[Kx], 1)
+    for (int it = lo; it < hi; it++) {
+        int j = moe_slot_of(wk->pxg, Kx, it), o = it - wk->pxg[j], e, c0, n;
+        moe_group(wk, j, o, &e, &c0, &n);
+        int b0 = wk->pxr[j] + c0; // (this slot's rows in the compact buffers)
+        for (int c = 0; c < n; c++) {
+            size_t row = (size_t)wk->crow[(size_t)j * nb + c0 + c];
+            memcpy(wk->xg32 + (size_t)(b0 + c) * ld, in->x32 + row * in->ldx32, (size_t)dim * sizeof(float));
+            if (wd) continue; // (fp32 rows: the quantized copies and their prep are unused)
+            memcpy(wk->xg.q + (size_t)(b0 + c) * ld, in->xq->q + row * in->ldxq, (size_t)dim);
+            memcpy(wk->xg.s + (size_t)(b0 + c) * (ld / GS), in->xq->s + row * (in->ldxq / GS),
+                   (size_t)(dim / GS) * sizeof(float));
+            moe_prep_row(&wk->xg, (int)ld, dim, wk->xg_corr, wk->xg_xf, wk->xg_c16, b0 + c);
+        }
+    }
+    PH_END_NOEPI
+    // [gate_up]: block t of the expert's gate rows and block t of its up rows, for every row of the group, all slots in
+    // one phase. Both blocks come from moe_prep_block, so a row block is always read at its own rows 0 .. 15 (a file's
+    // block is repacked into the thread's scratch; a prepared matrix is addressed at the block's offset).
+    PH_BEGIN(wk->pxu[Kx], 1)
+    for (int it = lo; it < hi; it++) {
+        int j = moe_slot_of(wk->pxu, Kx, it), rel = it - wk->pxu[j], sh = j >= K;
+        int o = rel / nbg, t = rel % nbg, e, c0, n;
+        const MoeMat *mg = sh ? &s->sh_gu : &s->gu;
+        const MoeMat *mu = sh ? (s->fused ? &s->sh_gu : &s->sh_up) : (s->fused ? &s->gu : &s->up);
+        moe_group(wk, j, o, &e, &c0, &n);
+        moe_prep_block(mg, e, t, prep, &gm[0]);
+        moe_prep_block(mu, e, t + ub, prep + rgu, &gm[1]);
+        MoeRows r = { .x = wk->xg, .ldx = (int)ld, .x32 = wk->xg32, .ldx32 = (int)ld, .corr = wk->xg_corr,
+                      .xf = wk->xg_xf, .c16 = wk->xg_c16, .nb = n, .b0 = wk->pxr[j] + c0 };
+        float *dst = wk->hh + (size_t)(wk->pxr[j] + c0) * ld2 + t * KQ_ROWS;
+        moe_mat_rows(ctx, &gm[0], dst, (int)ld2, &r, dim, 0, KQ_ROWS);
+        moe_mat_rows(ctx, &gm[1], dst + ldh, (int)ld2, &r, dim, 0, KQ_ROWS);
+    }
+    PH_END_NOEPI
+    // [activation + quantize per compact row of every slot] (the elementwise activation of a row is split over chunks
+    // when the FFN runs on F32 rows, so one row does not serialize the phase; the int8 path keeps whole rows, its
+    // quantize + prep being per row)
+    if (wd) {
+        const int ach = 128, nch = (ffn + ach - 1) / ach;
+        PH_BEGIN(wk->pxr[Kx] * nch, 1)
+        for (int it = lo; it < hi; it++) {
+            int rg = it / nch, ch = it % nch, a0 = ch * ach, a1 = a0 + ach < ffn ? a0 + ach : ffn;
+            float *g = wk->hh + (size_t)rg * ld2 + a0, *h = wk->hact + (size_t)rg * ldh + a0;
+            moe_act(h, g, g + ldh, s, a1 - a0);
+        }
+        PH_END_NOEPI
+    } else {
+        PH_BEGIN(wk->pxr[Kx], 1)
+        for (int rg = lo; rg < hi; rg++) {
+            float *g = wk->hh + (size_t)rg * ld2, *h = wk->hact + (size_t)rg * ldh;
+            moe_act(h, g, g + ldh, s, ffn);
+            QuantizedTensor hr = MOE_QROW((QuantizedTensor *)&wk->hq, rg, (int)ldh);
+            MOE_QUANTIZE(ctx, &hr, h, ffn);
+            moe_prep_row(&wk->hq, (int)ldh, ffn, wk->hq_corr, wk->hq_xf, wk->hq_c16, rg);
+        }
+        PH_END_NOEPI
+    }
     for (int j = 0; j < Kx; j++) {
         const int ng = wk->ng[j], sh = j >= K;
         // (slot K is the shared expert: one matrix per the model, prepared at load, addressed in place)
-        const MoeMat *mg = sh ? &s->sh_gu : &s->gu;
-        const MoeMat *mu = sh ? (s->fused ? &s->sh_gu : &s->sh_up) : (s->fused ? &s->gu : &s->up);
         const MoeMat *md = sh ? &s->sh_down : &s->down;
-        // [gather the group's input rows] (the expert rows are prepared per block, below)
-        PH_BEGIN(ng, 1)
-        for (int o = lo; o < hi; o++) {
-            int e, c0, n;
-            moe_group(wk, j, o, &e, &c0, &n);
-            for (int c = 0; c < n; c++) {
-                size_t row = (size_t)wk->crow[(size_t)j * nb + c0 + c];
-                memcpy(wk->xg32 + (size_t)(c0 + c) * ld, in->x32 + row * in->ldx32, (size_t)dim * sizeof(float));
-                if (wd) continue; // (fp32 rows: the quantized copies and their prep are unused)
-                memcpy(wk->xg.q + (size_t)(c0 + c) * ld, in->xq->q + row * in->ldxq, (size_t)dim);
-                memcpy(wk->xg.s + (size_t)(c0 + c) * (ld / GS), in->xq->s + row * (in->ldxq / GS),
-                       (size_t)(dim / GS) * sizeof(float));
-                moe_prep_row(&wk->xg, (int)ld, dim, wk->xg_corr, wk->xg_xf, wk->xg_c16, c0 + c);
-            }
-        }
-        PH_END_NOEPI
-        // [gate_up]: block t of the expert's gate rows and block t of its up rows, for every row of the group. Both
-        // blocks come from moe_prep_block, so a row block is always read at its own rows 0 .. 15 (a file's block is
-        // repacked into the thread's scratch; a prepared matrix is addressed at the block's offset).
-        PH_BEGIN(ng * nbg, 1)
-        for (int it = lo; it < hi; it++) {
-            int o = it / nbg, t = it % nbg, e, c0, n;
-            moe_group(wk, j, o, &e, &c0, &n);
-            moe_prep_block(mg, e, t, prep, &gm[0]);
-            moe_prep_block(mu, e, t + ub, prep + rgu, &gm[1]);
-            MoeRows r = { .x = wk->xg, .ldx = (int)ld, .x32 = wk->xg32, .ldx32 = (int)ld, .corr = wk->xg_corr,
-                          .xf = wk->xg_xf, .c16 = wk->xg_c16, .nb = n, .b0 = c0 };
-            float *dst = wk->hh + (size_t)c0 * ld2 + t * KQ_ROWS;
-            moe_mat_rows(ctx, &gm[0], dst, (int)ld2, &r, dim, 0, KQ_ROWS);
-            moe_mat_rows(ctx, &gm[1], dst + ldh, (int)ld2, &r, dim, 0, KQ_ROWS);
-        }
-        PH_END_NOEPI
-        // [activation + quantize per grouped row] (the elementwise activation of a row is split over chunks when the
-        // rows take the int8 kernels' path is not needed: with F32 rows a row's activation is an item per chunk, so
-        // one row does not serialize the phase)
-        if (wd) {
-            const int ach = 128, nch = (ffn + ach - 1) / ach;
-            PH_BEGIN(wk->tot[j] * nch, 1)
-            for (int it = lo; it < hi; it++) {
-                int c = it / nch, ch = it % nch, a0 = ch * ach, a1 = a0 + ach < ffn ? a0 + ach : ffn;
-                float *g = wk->hh + (size_t)c * ld2 + a0, *h = wk->hact + (size_t)c * ldh + a0;
-                moe_act(h, g, g + ldh, s, a1 - a0);
-            }
-            PH_END_NOEPI
-        } else {
-            PH_BEGIN(wk->tot[j], 1)
-            for (int c = lo; c < hi; c++) {
-                float *g = wk->hh + (size_t)c * ld2, *h = wk->hact + (size_t)c * ldh;
-                moe_act(h, g, g + ldh, s, ffn);
-                QuantizedTensor hr = MOE_QROW((QuantizedTensor *)&wk->hq, c, (int)ldh);
-                MOE_QUANTIZE(ctx, &hr, h, ffn);
-                moe_prep_row(&wk->hq, (int)ldh, ffn, wk->hq_corr, wk->hq_xf, wk->hq_c16, c);
-            }
-            PH_END_NOEPI
-        }
         // [down]: block t of the expert's output rows, accumulated into each row's sum in top-k order
         PH_BEGIN(ng * nbd, 1)
         for (int it = lo; it < hi; it++) {
@@ -690,7 +727,7 @@ MOE_UNUSED static void moe_run(RqSync *S, void *ctx, const MoeSpec *s, MoeWork *
             moe_group(wk, j, o, &e, &c0, &n);
             moe_prep_block(md, e, t, prep, &gm[2]);
             MoeRows r = { .x = wk->hq, .ldx = (int)ldh, .x32 = wk->hact, .ldx32 = (int)ldh, .corr = wk->hq_corr,
-                          .xf = wk->hq_xf, .c16 = wk->hq_c16, .nb = n, .b0 = c0 };
+                          .xf = wk->hq_xf, .c16 = wk->hq_c16, .nb = n, .b0 = wk->pxr[j] + c0 };
             float *dst = wk->y + (size_t)c0 * ld + t * KQ_ROWS;
             moe_mat_rows(ctx, &gm[2], dst, (int)ld, &r, ffn, 0, KQ_ROWS);
             for (int c = 0; c < n; c++) {

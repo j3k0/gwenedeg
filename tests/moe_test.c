@@ -68,13 +68,15 @@ typedef struct { int dummy; } TCtx;
 __attribute__((optimize("fp-contract=off", "no-associative-math")))
 #endif
 static void t_f32_rows(float *out, const float *w, const float *x, int k, int i0, int i1) {
-    // f32_rows' arithmetic (16 lanes, then a tree), so the reference and the op agree bit for bit
+    // the op's dot (src/ink_kern.h's rq_dot16): 16 partial sums by column mod 16 in increasing column order, one
+    // fused multiply-add per term (an FMA: the engine's -Ofast build compiles `s + a * b` that way, and the kernels
+    // use _mm512_fmadd_ps), then the tree. This test is built with fp-contract=off, so the fmaf is explicit.
     for (int i = i0; i < i1; i++) {
         const float *wr = w + (size_t)i * k;
         float s[16];
         for (int j = 0; j < 16; j++) s[j] = 0;
         for (int c = 0; c < k; c += 16)
-            for (int j = 0; j < 16; j++) s[j] = s[j] + wr[c + j] * x[c + j];
+            for (int j = 0; j < 16; j++) s[j] = fmaf(wr[c + j], x[c + j], s[j]);
         for (int h = 8; h >= 1; h /= 2)
             for (int j = 0; j < h; j++) s[j] = s[j] + s[j + h];
         out[i] = s[0];

@@ -100,7 +100,7 @@ static void t_f32_rows(float *out, const float *w, const float *x, int k, int i0
         float s[16];
         for (int j = 0; j < 16; j++) s[j] = 0;
         for (int c = 0; c < k; c += 16)
-            for (int j = 0; j < 16; j++) s[j] = s[j] + wr[c + j] * x[c + j];
+            for (int j = 0; j < 16; j++) s[j] = fmaf(wr[c + j], x[c + j], s[j]); // (the op's dot: an FMA per term)
         for (int h = 8; h >= 1; h /= 2)
             for (int j = 0; j < h; j++) s[j] = s[j] + s[j + h];
         out[i] = s[0];
@@ -134,7 +134,7 @@ static void worker(void *arg, int tid, int nt) {
     (void)nt;
     Job *j = arg;
     int kp = 0;
-    moe_run(j->S, NULL, j->s, j->wk, &j->in, j->out, j->ldo, tid, &kp);
+    moe_run(j->S, NULL, j->s, j->wk, &j->in, j->out, j->ldo, tid, &kp, 0);
 }
 
 static int run_op(const MoeSpec *s, MoeWork *wk, MoeIn *in, float *out, int ldo, int nt) {

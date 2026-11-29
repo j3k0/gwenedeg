@@ -109,6 +109,8 @@ static void ink_wmatb(float *out, int ldo, const InkW *w, const float *x, int ld
 
 static double ink_tprof[12]; // (GWENEDEG_INK_PROF: the pass's groups' wall times, ms)
 static int ink_prof_on;
+static int ink_skip; // TEMP ablation: bit 0 the MoE, 1 the projections, 2 the attention block, 3 the glue / controls,
+                     // 4 the post-FFN conv, 5 the output + classifier
 typedef struct InkMoeOp InkMoeOp;
 static void ink_moe_op_free(InkMoeOp *M);
 
@@ -177,7 +179,7 @@ static InkMoeOp *ink_moe_op_alloc(InkMoeOp *M, RqCtx *c, int nb, int dim) {
     return M;
 }
 
-static int ink_moe_run(InkMoeOp *M, RqCtx *c, int a, int nb, int dim, RqSync *S_, int *kp, int tid, int nt) {
+static int ink_moe_run(InkMoeOp *M, RqCtx *c, int a, int nb, int dim, RqSync *S_, int *kp, int tid, int nt, int skip) {
     // one application's FFN over nb rows: the spec, then the op's phases on the job's sync (moe_run advances *kp), on
     // every thread of the job. The rows' activations are quantized only for a model that takes the engine's int8
     // kernels: Inkling's spec dequantizes the expert blocks to fp32 (MoeMat.widen), so moe.h reads M->ffi directly.
@@ -196,7 +198,7 @@ static int ink_moe_run(InkMoeOp *M, RqCtx *c, int a, int nb, int dim, RqSync *S_
     }
     MoeIn in = { .x32 = M->ffi, .ldx32 = dim, .xq = &M->fq, .ldxq = dim, .corr = M->fcorr, .xf = M->fxf,
                  .c16 = M->fc16 };
-    moe_run(S_, c, sp, &M->wk, &in, M->mo, dim, tid, kp);
+    moe_run(S_, c, sp, &M->wk, &in, M->mo, dim, tid, kp, skip);
     return RQ_OK;
 }
 
@@ -723,7 +725,7 @@ static int ink_app(InkRow *R, int nrows, RqSeq *s, int a, RqSync *S, int k0, int
             case 5: out = Sc->gate; ld = nhi; break;
             default: out = Sc->dyn + (t->dst == 7 ? (size_t)nkv * k : 0); ld = (size_t)2 * nkv * k; break;
             }
-            ink_matb(out, (int)ld, t->w, x, 3 * dim, m, T, t->k, nrows, t->i0, t->i1);
+            if (!(ink_skip & 2)) ink_matb(out, (int)ld, t->w, x, 3 * dim, m, T, t->k, nrows, t->i0, t->i1);
         }
         PH_END_NOEPI
     }
@@ -731,6 +733,7 @@ static int ink_app(InkRow *R, int nrows, RqSeq *s, int a, RqSync *S, int k0, int
     // 7. the K / V convs, their clips and the stores (per kv head, the rows in order); the Q / rel clips (per q head)
     PH_BEGIN(nkv + nh, 1)
     for (int it = lo; it < hi; it++) {
+        if (ink_skip & 4) continue;
         if (it < nkv) {
             int g = it;
             for (int i = 0; i < nrows; i++) {
@@ -784,6 +787,7 @@ static int ink_app(InkRow *R, int nrows, RqSeq *s, int a, RqSync *S, int k0, int
     // 8. the relative-bias table: tab[h][d] = R_h . attn_rel_bias[d] for 0 <= d < ext (0 beyond, and for d < 0)
     PH_BEGIN(nrows * nh, 1)
     for (int it = lo; it < hi; it++) {
+        if (ink_skip & 4) continue;
         int i = it / nh, h = it % nh;
         InkRow *r = &R[i];
         const float *rel = Sc->rel + (size_t)i * nh * ink->d_rel + (size_t)h * ink->d_rel;
@@ -795,6 +799,7 @@ static int ink_app(InkRow *R, int nrows, RqSeq *s, int a, RqSync *S, int k0, int
     // 9. the attention per head: the visible positions' scores + bias + sink, the softmax, the V sum, the output gate
     PH_BEGIN(nrows * nh, 1)
     for (int it = lo; it < hi; it++) {
+        if (ink_skip & 4) continue;
         int i = it / nh, h = it % nh;
         InkRow *r = &R[i];
         int g = h / kv_mul, pos = r->pos, ext = APP->ext;
@@ -878,7 +883,7 @@ static int ink_app(InkRow *R, int nrows, RqSeq *s, int a, RqSync *S, int k0, int
         PH_BEGIN(nblk, 1)
         for (int it = lo; it < hi; it++) {
             int i0 = it * 32, i1 = i0 + 32 < dim ? i0 + 32 : dim;
-            ink_matb(Sc->t1, dim, &L->o, Sc->ao, (int)nhi, m, T, (int)nhi, nrows, i0, i1);
+            if (!(ink_skip & 4)) ink_matb(Sc->t1, dim, &L->o, Sc->ao, (int)nhi, m, T, (int)nhi, nrows, i0, i1);
         }
         PH_EPILOGUE
         for (int i = 0; i < nrows; i++) {
@@ -893,6 +898,7 @@ static int ink_app(InkRow *R, int nrows, RqSeq *s, int a, RqSync *S, int k0, int
     // 11. the glue: the block push or the residual, the FFN mix; (passes 1-2) the FFN control's normed inputs
     PH_BEGIN(nrows, 1)
     for (int i = lo; i < hi; i++) {
+        if (ink_skip & 8) continue;
         InkRow *r = &R[i];
         float *x = Sc->x + (size_t)i * dim, *blk = Sc->blk + (size_t)i * Sc->maxb * dim;
         float *attp = Sc->attp + (size_t)i * dim;
@@ -960,7 +966,7 @@ static int ink_app(InkRow *R, int nrows, RqSeq *s, int a, RqSync *S, int k0, int
     if (ink_prof_on) { ink_tprof[2] += rq_now() - tt_; tt_ = rq_now(); }
     // 14. the FFN of every row at once (the shared FFN_MOE op, src/moe.h, on this job's phases)
     {
-        int e2 = ink_moe_run(M, R[0].c, a, nrows, dim, S, &k_, tid, nt);
+        int e2 = ink_moe_run(M, R[0].c, a, nrows, dim, S, &k_, tid, nt, (ink_skip & 1) != 0);
         if (e2 != RQ_OK)
             return e2;
     }
@@ -972,6 +978,7 @@ static int ink_app(InkRow *R, int nrows, RqSeq *s, int a, RqSync *S, int k0, int
         for (int i = 0; i < nrows; i++) {
             InkRow *r = &R[i];
             float *h_f = APP->cht + (size_t)Sc->convoff[3] * (k - 1);
+            if (!(ink_skip & 16))
             ink_conv_part(Sc->t2 + (size_t)i * dim, M->mo + (size_t)i * dim, L->ffn_post_conv, NULL, 0, dim, dim, 1, h_f, k,
                           Sc->postwin);
             for (int j = 0; j < dim; j++)
@@ -1031,6 +1038,8 @@ static int ink_prepare(RqCtx *c, RqSeq *s, int n, int want_logits, int last) {
     {
         const char *pf = getenv("GWENEDEG_INK_PROF"); // (the profile hook: off unless asked for)
         ink_prof_on = pf && *pf;
+        const char *sk = getenv("GWENEDEG_INK_SKIP");
+        ink_skip = sk && *sk ? atoi(sk) : 0;
     }
     InkScratch *S = ink_scratch(c, n, s->cap);
     if (!S)
@@ -1204,7 +1213,7 @@ static int ink_pass(RqCtx *c, RqSeq *s, const int *tokens, int n, float *logits,
     if (ink_prof_on) { ink_tprof[6] += rq_now() - pp_; pp_ = rq_now(); }
     // the output: mix([blocks, x], output_res_query), RMSNorm(output_norm), the classifier
     PH_BEGIN(n, 1)
-    for (int i = lo; i < hi; i++) {
+    for (int i = lo; i < hi && !(ink_skip & 32); i++) {
         int nb = Sc->nblk[i];
         float *nst = T->nst;
         memcpy(nst, Sc->blk + (size_t)i * Sc->maxb * dim, (size_t)nb * dim * sizeof(float));
@@ -1220,7 +1229,7 @@ static int ink_pass(RqCtx *c, RqSeq *s, const int *tokens, int n, float *logits,
     if (logits) { // the classifier's blocks over the rows that want logits
         int nblk = (ink->vocab_unpadded + 31) / 32, nrow = last ? 1 : n;
         PH_BEGIN(nrow * nblk, 1)
-        for (int it = lo; it < hi; it++) {
+        for (int it = lo; it < hi && !(ink_skip & 32); it++) {
             int i = last ? n - 1 : it / nblk, b = it % nblk;
             int i0 = b * 32, i1 = i0 + 32 < ink->vocab_unpadded ? i0 + 32 : ink->vocab_unpadded;
             float *lg = logits + (size_t)(last ? 0 : i) * p->vocab_size;

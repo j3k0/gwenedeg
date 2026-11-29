@@ -409,7 +409,7 @@ static void worker(void *arg, int tid, int nt) {
     (void)nt;
     Job *j = arg;
     int kp = 0;
-    moe_run(j->S, NULL, j->s, j->wk, &j->in, j->out, j->ldo, tid, &kp);
+    moe_run(j->S, NULL, j->s, j->wk, &j->in, j->out, j->ldo, tid, &kp, 0);
 }
 
 static RqSync *test_sync(const MoeSpec *s) {

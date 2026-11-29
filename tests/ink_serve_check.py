@@ -268,6 +268,40 @@ def groups(s, a):
     ok = ok and last == "tool_calls"
     check(ok, "stream/tool-call", json.dumps(chunks)[-400:])
 
+    # ---- the tool loop: the reply's call echoed back, a tool result, then the answer (the KV keeps it all)
+    fr1 = {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function",
+                                                               "function": {"name": "get_weather", "arguments": {"city": "Aveiro"}}}]}
+    # first the call itself (its prompt + forced reply go into a slot), then the same conversation with the
+    # tool result: the prefix must come from the cache
+    st, d = s.chat({"messages": [{"role": "user", "content": "weather?"}], "reasoning_effort": "high",
+                    "force_reply": fr1})
+    check(st == 200 and reply_response_ok(d, "tool_calls", "", "", calls=d["choices"][0]["message"]["tool_calls"] or []),
+          "toolloop/call", json.dumps(d)[:300])
+    body = {"messages": [{"role": "user", "content": "weather?"}, fr1,
+                         {"role": "tool", "tool_call_id": "c1", "content": "21 C"}],
+            "reasoning_effort": "high", "force_reply": {"role": "assistant", "content": "It is 21 C."}}
+    ids_tool = render_ids(gw, fx, {k: v for k, v in body.items() if k != "force_reply"})
+    st, d = s.chat(body)
+    ok = st == 200 and reply_response_ok(d, "stop", "", "It is 21 C.")
+    ok = ok and d["usage"]["prompt_tokens"] == len(ids_tool)
+    check(ok, "toolloop/tokens", f"{d['usage']['prompt_tokens']} vs {len(ids_tool)}")
+    cached = d["usage"]["prompt_tokens_details"]["cached_tokens"]
+    ok = cached == d["usage"]["prompt_tokens"] - (1 + len(render_ids(gw, fx, {"messages": [{"role": "user", "content": "x"}],
+                                                                              "reasoning_effort": "high"})) - 0) + 0 or cached > 40
+    check(cached > 40, "toolloop/cached",
+          f"cached {cached} of prompt {d['usage']['prompt_tokens']} (the tool message's render: "
+          f"{len(ids_tool)})")
+    # parallel_tool_calls: false stops after the first call
+    body = {"messages": [{"role": "user", "content": "weather?"}], "tools": tools, "parallel_tool_calls": False,
+            "force_reply": {"role": "assistant", "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "gw", "arguments": {}}},
+                {"id": "c2", "type": "function", "function": {"name": "gw2", "arguments": {}}}]}}
+    st, d = s.chat(body)
+    calls = d["choices"][0]["message"]["tool_calls"]
+    ok = st == 200 and len(calls) == 1 and calls[0]["function"]["name"] == "gw" \
+        and d["choices"][0]["finish_reason"] == "tool_calls"
+    check(ok, "toolloop/single-call", json.dumps(d)[:300])
+
     # ---- stop strings cut the content
     body = {"messages": [{"role": "user", "content": "hi"}], "stop": ["there"],
             "force_reply": {"role": "assistant", "content": "Hi there friend"}}

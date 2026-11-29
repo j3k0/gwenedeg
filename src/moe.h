@@ -26,14 +26,15 @@
  *   - one output is computed whole by one work item, so any thread count gives the same bits;
  *   - the phase count (moe_phases) does not depend on the routing: the slot plans come from phase 0's epilogue.
  *
- * Phases, in order (moe_phases = 5 + n_used + sh):
+ * Phases, in order (moe_phases = 6):
  *   0     per row: the router's logits, the top-k, the shared expert's gate
  *         epilogue: the slot plans (active experts, row groups), the routed sum = 0, the merged phases' item ranges
  *   1     gather: every slot's group input rows (items = the slots' groups, one phase)
  *   2     gate_up: every slot's gate / up blocks (items = the slots' (group, block) pairs)
  *   3     activation (+ quantize): every slot's compact rows
- *   then per slot j: [down over the group's rows, accumulated into the row's sum in top-k order]
- *   last  the rows out (the sum of the slots)
+ *   4     down: every slot's output blocks, the slots applied in order per output block (a row's sum is still its
+ *         top-k experts' contributions in top-k order)
+ *   5     the rows out (the sum of the slots)
  *   last  the rows out: out[b * ldo + i] = the sum, i < dim
  * A group is one (slot, expert) pair: a contiguous run of the compact buffers in row order, so a sequence's
  * rows keep their order and a batch's rows are visited in ascending order everywhere.
@@ -398,9 +399,9 @@ static inline size_t moe_ld(int n) { return (size_t)((n + 63) / 64 * 64); } // (
 
 static inline int moe_phases(const MoeSpec *s) {
     // the phases one MoE FFN adds to a worker (data-independent: the plans come from phase 0's epilogue):
-    // the router, the gather / gate_up / activation of every slot (one phase each), the down of each slot (its own:
-    // a row's sum is accumulated in top-k order) and the output rows
-    return 5 + (s->n_used + (s->sh ? 1 : 0));
+    // the router, the gather / gate_up / activation of every slot (one phase each), the down of every slot (one phase,
+    // the slots inside each item so a row's sum is still accumulated in top-k order) and the output rows
+    return 6;
 }
 
 static size_t moe_block_bytes(const MoeSpec *s) {
@@ -755,31 +756,36 @@ MOE_UNUSED static void moe_run(RqSync *S, void *ctx, const MoeSpec *s, MoeWork *
         }
         PH_END_NOEPI
     }
-    for (int j = 0; j < Kx; j++) {
-        const int ng = wk->ng[j], sh = j >= K;
-        // (slot K is the shared expert: one matrix per the model, prepared at load, addressed in place)
-        const MoeMat *md = sh ? &s->sh_down : &s->down;
-        // [down]: block t of the expert's output rows, accumulated into each row's sum in top-k order
-        PH_BEGIN(ng * nbd, 1)
-        for (int it = lo; it < hi && !skip; it++) {
-            int o = it / nbd, t = it % nbd, e, c0, n;
-            moe_group(wk, j, o, &e, &c0, &n);
-            float *dst = wk->y + (size_t)c0 * ld + t * KQ_ROWS;
-            float *rt = wk->rt + (size_t)tid * (size_t)(dim > ffn ? dim : ffn);
-            if (!(n == 1 && wd && moe_fused_row(md, e, t, wk->hact + (size_t)(wk->pxr[j] + c0) * ldh, dst, (int)ld, rt))) {
-                moe_prep_block(md, e, t, prep, &gm[2]);
-                MoeRows r = { .x = wk->hq, .ldx = (int)ldh, .x32 = wk->hact, .ldx32 = (int)ldh, .corr = wk->hq_corr,
-                              .xf = wk->hq_xf, .c16 = wk->hq_c16, .nb = n, .b0 = wk->pxr[j] + c0 };
-                moe_mat_rows(ctx, &gm[2], dst, (int)ld, &r, ffn, 0, KQ_ROWS);
-            }
-            for (int c = 0; c < n; c++) {
-                int row = wk->crow[(size_t)j * nb + c0 + c];
-                float w = sh ? wk->shg[row] : wk->wt[(size_t)row * K + j];
-                moe_accum(wk->acc + (size_t)row * ld + t * KQ_ROWS, dst + (size_t)c * ld, w, KQ_ROWS);
+    // [down]: block t of the experts' output rows, the slots applied in order (so every output element still sums its
+    // top-k experts in slot order, one slot's contribution at a time). One item per output block: the slots are inside
+    // it, which keeps the arithmetic and needs no barrier per slot.
+    PH_BEGIN(nbd, 1)
+    for (int ti = lo; ti < hi && !skip; ti++) {
+        int t = ti;
+        for (int j = 0; j < Kx; j++) {
+            const int ng = wk->ng[j], sh = j >= K;
+            // (slot K is the shared expert: one matrix per the model, prepared at load, addressed in place)
+            const MoeMat *md = sh ? &s->sh_down : &s->down;
+            for (int o = 0; o < ng; o++) {
+                int e, c0, n;
+                moe_group(wk, j, o, &e, &c0, &n);
+                float *dst = wk->y + (size_t)c0 * ld + t * KQ_ROWS;
+                float *rt = wk->rt + (size_t)tid * (size_t)(dim > ffn ? dim : ffn);
+                if (!(n == 1 && wd && moe_fused_row(md, e, t, wk->hact + (size_t)(wk->pxr[j] + c0) * ldh, dst, (int)ld, rt))) {
+                    moe_prep_block(md, e, t, prep, &gm[2]);
+                    MoeRows r = { .x = wk->hq, .ldx = (int)ldh, .x32 = wk->hact, .ldx32 = (int)ldh, .corr = wk->hq_corr,
+                                  .xf = wk->hq_xf, .c16 = wk->hq_c16, .nb = n, .b0 = wk->pxr[j] + c0 };
+                    moe_mat_rows(ctx, &gm[2], dst, (int)ld, &r, ffn, 0, KQ_ROWS);
+                }
+                for (int c = 0; c < n; c++) {
+                    int row = wk->crow[(size_t)j * nb + c0 + c];
+                    float w = sh ? wk->shg[row] : wk->wt[(size_t)row * K + j];
+                    moe_accum(wk->acc + (size_t)row * ld + t * KQ_ROWS, dst + (size_t)c * ld, w, KQ_ROWS);
+                }
             }
         }
-        PH_END_NOEPI
     }
+    PH_END_NOEPI
     // [out]
     PH_BEGIN(nb, 1)
     for (int b = lo; b < hi; b++)

@@ -3011,7 +3011,8 @@ static int ink_step(RqCtx *c, RqSeq *s, const int *tokens, int n, float *logits,
     int e = ink_prepare(c, s, n, logits != NULL, last);
     if (e != RQ_OK)
         return ctx_fail(c, e, "inkling: no memory for the pass");
-    if (rq_begin(&c->sync, ink_phases(c, n, logits != NULL, last), 0, rq_nthreads(), n == 1 ? rq_spin_dec : rq_spin_pf) != 0)
+    if (rq_begin(&c->sync, ink_phases(c->m, n, logits != NULL, last), 0, rq_nthreads(),
+                 n == 1 ? rq_spin_dec : rq_spin_pf) != 0)
         return ctx_fail(c, RQ_ERR_NOMEM, "malloc failed!");
     InkJob job = { c, s, tokens, n, last, logits, hidden };
     rq_parallel(ink_worker, &job);
@@ -3851,8 +3852,11 @@ int rq_forward_batch(RqCtx *c, const RqSegment *sg, int nseg, float *out, float 
     if (m->ink) { // Inkling-2: one sequence per pass (its rows run in order through ink_pass: the same bits as decode)
         if (nseg > 1) return ctx_fail(c, RQ_ERR_ARG, "inkling2_loop: one sequence per batched pass");
         RqSeq *s = sg[0].seq;
-        // logits: every row of the segment, or only its last one (into c->logits)
-        float *lg = sg[0].logits == RQ_LOGITS_ALL ? out : sg[0].logits == RQ_LOGITS_LAST ? c->logits : NULL;
+        // logits: every row of the segment, or only its last one -- into the caller's out when it gave
+        // one (the contract every other family honours: engine.c's per-segment fallback samples from
+        // its rows), else into c->logits (the one-row rq_decode-style case, gemv above)
+        float *lg = sg[0].logits == RQ_LOGITS_ALL ? out
+                  : sg[0].logits == RQ_LOGITS_LAST ? (out ? out : c->logits) : NULL;
         int e = ink_step(c, s, sg[0].tokens, sg[0].n, lg, sg[0].hidden, sg[0].logits == RQ_LOGITS_LAST);
         if (e == RQ_OK) {
             memcpy(s->tokens + s->len, sg[0].tokens, (size_t)sg[0].n * sizeof(int));

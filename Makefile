@@ -31,7 +31,7 @@ HDR = $(wildcard src/*.h)
 Q8  = models/Qwen3-0.6B-q8.bin
 B   = build
 
-.PHONY: all debug generic clean test test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq-gemm-test iq64-test moe-test moe-bench ink-moe-test v4h-bench flat-bench api-test tools-test ink-chat-test ink-load-test ink-parse-test ink-serve-check bench-batch bench-verify long-ctx bench-long bench-mtp ink-bench spec-sweep teacher-force mem-probe bf16dp-test FORCE
+.PHONY: all debug generic clean test test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq-gemm-test iq64-test moe-test moe-bench ink-moe-test v4h-bench flat-bench api-test tools-test ink-chat-test ink-load-test ink-parse-test ink-serve-check ink-api-test ink-shape-test bench-batch bench-verify long-ctx bench-long bench-mtp ink-bench spec-sweep teacher-force mem-probe bf16dp-test FORCE
 
 all: gwenedeg
 
@@ -95,6 +95,19 @@ $(B)/ink_parse_test: tests/ink_parse_test.c src/serve.h src/json.h $(LIB:%=$(B)/
 
 ink-parse-test: $(B)/ink_parse_test
 	$(B)/ink_parse_test /var/tmp/inkedeg-tok/synth/ink-tok.gguf
+
+# Inkling-2's library API regressions (tests/ink_api_test.c: rq_forward_batch's RQ_LOGITS_LAST / ALL with a caller's
+# out -- engine.c's per-segment fallback samples it -- and the seqfile refusal), on the tiny fixtures that are present
+$(B)/ink_api_test: tests/ink_api_test.c src/gwenedeg.h $(LIB:%=$(B)/native/%.o)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB:%=$(B)/native/%.o) $(LDLIBS) -o $@
+
+ink-api-test: $(B)/ink_api_test
+	@set -e; f=""; \
+	if [ -f build/ink_ref/tiny.gguf ]; then d=build/ink_ref; else d=/var/tmp/inkedeg-ref-hf/tiny-out; fi; \
+	for m in tiny tiny2 tiny_q8 tiny_bf16; do [ -f "$$d/$$m.gguf" ] && f="$$f $$d/$$m.gguf"; done; \
+	[ -f build/ink_chat/tiny-chat.gguf ] && f="$$f build/ink_chat/tiny-chat.gguf"; \
+	if [ -z "$$f" ]; then echo "ink-api-test: SKIP (no Inkling fixtures: run tests/ink_ref/make_tiny.sh)"; \
+	else OMP_NUM_THREADS=2 $(B)/ink_api_test $$f; fi
 
 # the Inkling chat e2e (tests/ink_serve_check.py: the tiny-chat fixture, serve + the CLI)
 ink-serve-check: gwenedeg gwenedeg-generic

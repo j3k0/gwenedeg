@@ -17,10 +17,15 @@ Checks:
                reasoning_content round trip buys)
   stop         stop strings cut the content; stream and not
   generate     a real greedy generation (temperature 0) runs and counts its tokens
+  concurrent   two greedy requests in flight (serve --parallel 2, the shipped `launch-server inkling` default): both
+               jobs are active at once, so every engine step is a two-segment batched pass -- which Inkling refuses (one
+               sequence per pass) and the engine reruns per segment, sampling from the logits buffer it passed in. The
+               concurrent replies must equal the sequential ones and not be the degenerate all-NUL rows of an unwritten
+               buffer (FOV-3139 finding 1: RQ_LOGITS_LAST must write the caller's out)
   errors       bad role, reasoning_effort out of range, audio content, n = 2, stream+logprobs, tool_choice
   cli          -m render (array + request forms) == the server's prompt (the same ids), -m chat end to end
 """
-import argparse, json, os, re, subprocess, sys, time, urllib.request, urllib.error
+import argparse, json, os, re, subprocess, sys, threading, time, urllib.request, urllib.error
 from http.client import HTTPConnection
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -141,6 +146,26 @@ class Server:
             self.p.kill()
         self.log.close()
         return self.p.returncode
+
+
+def concurrently(fn, n):
+    """fn(i) for every i, all started at the same moment (one thread each): the results in order"""
+    out = [None] * n
+    barrier = threading.Barrier(n)
+
+    def go(i):
+        barrier.wait()
+        try:
+            out[i] = fn(i)
+        except Exception as ex:  # (a broken reply is a failure of the case, not of the run)
+            out[i] = (0, {"error": {"message": f"{type(ex).__name__}: {ex}"}})
+
+    ts = [threading.Thread(target=go, args=(i,)) for i in range(n)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(timeout=300)
+    return out
 
 
 def reply_response_ok(d, reason, think, content, calls=None):
@@ -367,6 +392,34 @@ def groups(s, a):
     ok = st == 200 and d["choices"][0]["finish_reason"] == "length" and d["usage"]["completion_tokens"] == 6 \
         and isinstance(d["choices"][0]["message"]["content"], str)
     check(ok, "generate/greedy", json.dumps(d)[:300])
+
+    # ---- two requests in flight: --parallel 2 is what launch-server inkling ships, and it puts two segments into
+    # every engine step; Inkling refuses a batched pass (one sequence per pass) so the engine takes its per-segment
+    # fallback, which samples the logits the single-segment call was told to write into its buffer (`out`). Both
+    # replies must be the sequential ones bit for bit, and neither may be the degenerate NUL filler of a buffer that
+    # was never written
+    bodies = [{"messages": [{"role": "user", "content": w}], "temperature": 0, "max_completion_tokens": 12}
+              for w in ("alpha", "bravo")]
+    seq = []
+    for b in bodies:
+        st, d = s.chat(b)
+        seq.append((st, d["choices"][0]["message"], d["choices"][0]["finish_reason"], d["usage"]["completion_tokens"]))
+    # (the fixture's greedy reply is mostly marker tokens and its text may be empty; what a two-segment step that
+    # sampled an unwritten row produced was ~11 NUL bytes of token 0. So: the run is real (a full length, 12 tokens),
+    # the two prompts' replies are not one and the same, and neither reply is all NUL)
+    txt = "".join(((m.get("reasoning_content") or "") + (m.get("content") or "")) for _, m, _, _ in seq)
+    ok = all(st == 200 and fin == "length" and nt == 12 for st, _, fin, nt in seq)
+    ok = ok and txt != "" and txt != "\x00" * len(txt) and seq[0][1] != seq[1][1]
+    check(ok, "concurrent/sequential", f"{[(st, m, fin, nt) for st, m, fin, nt in seq]!r}"[:400])
+    for rnd in range(2):
+        got = concurrently(lambda i: s.chat(bodies[i]), len(bodies))
+        bad = [f"request {i}: {json.dumps(g[1])[:200]}" for i, g in enumerate(got) if g[0] != 200]
+        if not bad:
+            rows = [(g[1]["choices"][0]["message"], g[1]["choices"][0]["finish_reason"],
+                     g[1]["usage"]["completion_tokens"]) for g in got]
+            bad = [f"request {i}: {rows[i]!r} != sequential {seq[i][1:]!r}" for i in range(len(bodies))
+                   if rows[i] != seq[i][1:]]
+        check(not bad, f"concurrent/two-in-flight-{rnd + 1}", "; ".join(bad)[:500])
 
     # ---- errors (the template's and the layer's)
     st, d = s.chat({"messages": [{"role": "robot", "content": "x"}]})

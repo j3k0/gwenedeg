@@ -547,11 +547,12 @@ static int ink_block_ok(int type, const uint8_t *blk) {
 static void ink_check_mapped(RqModel *m) {
     // The load-time checks of a mapped Inkling file that no tensor copy performs: every application's MoE spec is one
     // the shared op takes (moe_spec_ok, which the first pass would otherwise report at inference), and the fp16 scales
-    // of the mapped matrices are finite. Scales: the *first* block of each matrix and of the embedding / classifier --
-    // a full scan is an 11 GB file's whole payload (seconds of I/O on the real model), so a corrupt block past the
-    // first gives NaN logits (a wrong answer, never memory unsafety). The F32 / BF16 rows (norms, conv weights, relative
-    // biases, routers) are validated completely by ink_f32 / ink_router, and the expert blocks by the op's own
-    // moe_prep_mat on the blocks it reads
+    // of the mapped matrices are finite. Scales: the *first* block of each matrix and of the embedding / classifier.
+    // A full scan is an 11 GB file's whole payload, so it is not done, and nothing else re-validates the mapped blocks:
+    // a corrupt block past the first (a NaN scale, say) is NOT rejected -- not here, not by the forward pass -- and
+    // gives NaN logits, a wrong answer, never memory unsafety. What is validated completely is what the load copies or
+    // narrows (ink_f32 / ink_router, every value: the norms, the conv taps, the relative biases, the routers and
+    // controllers) and every tensor's type and shape (ink_mat)
     const Gguf *g = &m->gguf;
     InkModel *ink = m->ink;
     char nb[96];

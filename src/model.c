@@ -534,6 +534,55 @@ static void ink_router(RqModel *m, InkW *dst, int l, const char *role, int d, in
     *off += n * sizeof(float); // (the reservation is the F32 size even when narrowed: the first pass sized it)
 }
 
+static int ink_block_ok(int type, const uint8_t *blk) {
+    // this block's fp16 scale(s) are finite (kquants.h / iquants.h: prepare_weights' test, which only the families it
+    // converts get). 1 for the types without a scale (F32 / BF16: ink_mat's fp_only rows and the F32 copies, whose
+    // values are finite-checked where they are written)
+    if (type == GGML_Q8_0) return (kq_u16(blk) & 0x7c00) != 0x7c00;
+    if (iq_type(type)) return iq_block_ok(type, blk);
+    if (type >= GGML_Q2_K && type <= GGML_Q6_K) return kq_block_ok(type, blk);
+    return 1;
+}
+
+static void ink_check_mapped(RqModel *m) {
+    // The load-time checks of a mapped Inkling file that no tensor copy performs: every application's MoE spec is one
+    // the shared op takes (moe_spec_ok, which the first pass would otherwise report at inference), and the fp16 scales
+    // of the mapped matrices are finite. Scales: the *first* block of each matrix and of the embedding / classifier --
+    // a full scan is an 11 GB file's whole payload (seconds of I/O on the real model), so a corrupt block past the
+    // first gives NaN logits (a wrong answer, never memory unsafety). The F32 / BF16 rows (norms, conv weights, relative
+    // biases, routers) are validated completely by ink_f32 / ink_router, and the expert blocks by the op's own
+    // moe_prep_mat on the blocks it reads
+    const Gguf *g = &m->gguf;
+    InkModel *ink = m->ink;
+    char nb[96];
+    const struct { const QuantizedTensor *t; const char *role; } first[] = { { &ink->embd, "token_embd.weight" },
+                                                                            { &ink->head, "output.weight" } };
+    for (size_t j = 0; j < sizeof(first) / sizeof(first[0]); j++) {
+        if (!first[j].t->b || ink_block_ok(first[j].t->type, first[j].t->b)) continue;
+        gguf_fail(g, "tensor %s: a weight scale (fp16 d / dmin) is inf or NaN", first[j].role);
+    }
+    for (int l = 0; l < m->config.n_layers; l++) {
+        const InkLayer *x = &ink->layer[l];
+        const QuantizedTensor *mat[] = { &x->q, &x->k, &x->v, &x->gate, &x->o, &x->rel, &x->sink_proj, &x->k_conv_proj,
+                                         &x->v_conv_proj, &x->gate_up, &x->down };
+        const char *roles[] = { "attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_gate.weight", "attn_output.weight",
+                                "attn_rel.weight", "attn_sink_proj.weight", "attn_k_conv_proj.weight",
+                                "attn_v_conv_proj.weight", "ffn_gate_up_exps.weight", "ffn_down_exps.weight" };
+        for (size_t j = 0; j < sizeof(mat) / sizeof(mat[0]); j++) {
+            if (!mat[j]->b || ink_block_ok(mat[j]->type, mat[j]->b)) continue;
+            gguf_fail(g, "tensor %s: a weight scale (fp16 d / dmin) is inf or NaN",
+                      ink_name(nb, sizeof(nb), l, roles[j]));
+        }
+        if (!rq_ink_moe_ok(m, l)) {
+            char msg[220];
+            snprintf(msg, sizeof(msg), "inkling2_loop layer %d: the FFN shapes are not ones the MoE op takes (dim and "
+                     "expert_feed_forward_length multiples of 16 and of the group size %d; expert_count and "
+                     "expert_used_count within the op's bounds)", l, GS);
+            gguf_fail(g, "%s", msg);
+        }
+    }
+}
+
 static void ink_weights(RqModel *m, int copy) {
     // every tensor of an inkling2_loop file, from report-np.md section 1. The mapping pass validates the
     // complete directory before any tensor data is read; the copy pass reads only the F32 tensors and the
@@ -626,6 +675,7 @@ static void ink_weights(RqModel *m, int copy) {
             ink->read_experts += gguf_tensor(g, ink_name(nb, sizeof(nb), l, "ffn_gate_up_exps.weight"))->size +
                                  gguf_tensor(g, ink_name(nb, sizeof(nb), l, "ffn_down_exps.weight"))->size;
         }
+        ink_check_mapped(m); // (the checks no copy performs: the MoE shapes and the mapped scales)
     } else if (off != ink->buf_bytes) load_fail(g->err, "internal error: Inkling weight buffer size mismatch");
 }
 
@@ -1266,7 +1316,12 @@ static void model_mem(RqModel *m, int kv_type, int ck) {
         o->weights = embd + ink->read_head + ink->read_mapped + ink->read_experts + ink->buf_bytes;
         o->read = ink->read_mapped + ink->read_experts + ink->read_head + ink->buf_bytes +
                   ink_row_bytes(ink->embd.type, m->config.dim);
-        o->runtime = V * (sizeof(char *) + 3 * sizeof(int)) + cap * 8 + 2 * meta + ((size_t)8 << 20);
+        // the context: ctx_mem's shared buffers (rq_ctx_new makes them for every family) and the Inkling pass's own
+        // scratch, MoE op and rows (rq_ink_ctx_bytes: at RQ_BATCH_MAX rows and the model's whole context this is the
+        // larger of the two - hundreds of MB at a real dim - and it is what --mem's admission must see)
+        o->runtime = V * (sizeof(char *) + 3 * sizeof(int)) + cap * 8 + 2 * meta +
+                     ctx_mem(m, RQ_BATCH_MAX, m->config.seq_len, rq_threads()) +
+                     rq_ink_ctx_bytes(m, RQ_BATCH_MAX, m->config.seq_len, rq_threads()) + ((size_t)8 << 20);
         seq_mem(m, m->config.seq_len, kv_type, ck, &o->seq);
         o->total = o->weights + o->runtime + o->seq.total;
         return;

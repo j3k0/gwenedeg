@@ -20,7 +20,7 @@ Checks:
   errors       bad role, reasoning_effort out of range, audio content, n = 2, stream+logprobs, tool_choice
   cli          -m render (array + request forms) == the server's prompt (the same ids), -m chat end to end
 """
-import argparse, json, os, subprocess, sys, time, urllib.request, urllib.error
+import argparse, json, os, re, subprocess, sys, time, urllib.request, urllib.error
 from http.client import HTTPConnection
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -310,8 +310,20 @@ def groups(s, a):
                        capture_output=True, text=True)
     ids = [int(x) for x in r.stdout.split()]
     check(r.returncode == 0 and len(ids) == server_prompt, "cli/render-ids", f"{r.returncode} {len(ids)} vs {server_prompt}")
-    r = subprocess.run([gw, fx, "-m", "chat", "-i", "hi", "-n", "4", "--threads", "1"], capture_output=True, text=True, timeout=300)
-    check(r.returncode == 0 and len(r.stdout) > 0, "cli/chat", (r.stderr[-300:] if r.returncode else ""))
+    r = subprocess.run([gw, fx, "-m", "chat", "-i", "hi", "-n", "4"], capture_output=True, timeout=300,
+                       env=dict(os.environ, OMP_NUM_THREADS="1"), stdin=subprocess.DEVNULL)
+    # (the tiny random model's reply can carry raw byte tokens: not text=True)
+    out = r.stdout.decode("utf-8", "replace")
+    if r.returncode != 0:
+        check(False, "cli/chat", r.stderr.decode(errors="replace")[-300:])
+    else:
+        r2 = subprocess.run([gw, fx, "-m", "chat"], input=b"t3\nt7\n", capture_output=True, timeout=300,
+                            env=dict(os.environ, OMP_NUM_THREADS="1"))
+        out2 = r2.stderr.decode("utf-8", "replace")  # (the [timing] lines are on stderr)
+        prompts = [int(x) for x in re.findall(r"prompt: (\d+) tok", out2)]
+        # (turn 2's prompt = turn 1's + the reply's fed tokens + the eos + the new user turn: the history lines up)
+        ok = r2.returncode == 0 and len(prompts) == 2 and prompts[1] > prompts[0] + 2
+        check(ok, "cli/chat", r2.stderr.decode(errors="replace")[-300:] if not ok else "")
 
 
 main()

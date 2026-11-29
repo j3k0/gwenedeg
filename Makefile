@@ -120,11 +120,17 @@ ink-shape-test: $(B)/ink_api_test gwenedeg
 	if [ ! -f $(B)/ink_shape/manyprj.gguf ] || [ ! -f $(B)/ink_shape/manyblocks.gguf ]; then \
 	    python3 -I tests/ink_shape_cases.py $$src $(B)/ink_shape; fi; \
 	OMP_NUM_THREADS=2 $(B)/ink_api_test $(B)/ink_shape/manyprj.gguf $(B)/ink_shape/manyblocks.gguf --cap 8; \
+	for c in badffn:MoE badscale:"weight scale"; do \
+	    f=$${c%%:*}; want=$${c#*:}; \
+	    if ./gwenedeg $(B)/ink_shape/$$f.gguf --load-only >$(B)/ink_shape/$$f.log 2>&1; then \
+	        echo "ink-shape-test: $$f.gguf loaded: the load-time check did not fire"; exit 1; fi; \
+	    grep -q "$$want" $(B)/ink_shape/$$f.log || { echo "ink-shape-test: $$f.gguf: unexpected message:"; \
+	        cat $(B)/ink_shape/$$f.log; exit 1; }; done; \
 	for b in 1 5; do \
 	    OMP_NUM_THREADS=2 ./gwenedeg $(B)/ink_shape/manyprj.gguf -c 64 -m logits --ids 1,2,3,5,7 -b $$b -o $(B)/ink_shape/mp-$$b.bin >/dev/null 2>&1; \
 	    OMP_NUM_THREADS=2 ./gwenedeg $(B)/ink_shape/manyblocks.gguf -c 8 -m logits --ids 1,2,3,5,7 -b $$b -o $(B)/ink_shape/mb-$$b.bin >/dev/null 2>&1; done; \
 	cmp $(B)/ink_shape/mp-1.bin $(B)/ink_shape/mp-5.bin && cmp $(B)/ink_shape/mb-1.bin $(B)/ink_shape/mb-5.bin && \
-	    echo "ink-shape-test: both configs' -b 1 and -b 5 logits identical"
+	    echo "ink-shape-test: both configs' -b 1 and -b 5 logits identical, and the two malformed ones refused at load"
 
 # the Inkling chat e2e (tests/ink_serve_check.py: the tiny-chat fixture, serve + the CLI)
 ink-serve-check: gwenedeg gwenedeg-generic

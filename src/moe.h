@@ -79,7 +79,17 @@ enum { MOE_ACT_SWIGLU = 0, MOE_ACT_SITU };         // 0: the zero default (Qwen:
 #define MOE_QUANTIZE(c, qx, x, n) quantize((qx), (x), (n)) // (per GS: an expert's columns need not be 256-multiples)
 #endif
 #ifndef MOE_F32_ROWS
-#define MOE_F32_ROWS(out, w, x, k, i0, i1) f32_rows((out), (w), (x), (k), (i0), (i1))
+// The op's own F32 row dot: src/ink_kern.h's rq_dot16 (16 partial sums by column mod 16, one FMA per term, then the
+// fixed tree). This is NOT forward.c's f32_rows, which keeps the product-and-sum order (no FMA; the same bits as a
+// KQ_EXACT build of the naive loop): the Inkling MoE's single-row (moe_f32_dot) and multi-row paths must agree bit for
+// bit, and the op's F32 rows (routers, shared expert, a tiny F32 model's experts) belong to Inkling, whose reference is
+// fp32 with a cos threshold, so either order is correct as long as it is one. Qwen's ssm_alpha / ssm_beta are the only
+// other F32 rows and they are f32_rows'
+static MOE_EXACT MOE_UNUSED void moe_f32_rows(float *out, const float *w, const float *x, int k, int i0, int i1) { RQ_FP_EXACT
+    for (int i = i0; i < i1; i++)
+        out[i] = rq_dot16(w + (size_t)i * k, x, k);
+}
+#define MOE_F32_ROWS(out, w, x, k, i0, i1) moe_f32_rows((out), (w), (x), (k), (i0), (i1))
 #endif
 #ifndef MOE_ACT_PREP
 #define MOE_ACT_PREP(qx, k, corr, xf, c16, b) act_prep_row((qx), (k), (corr), (xf), (c16), (b))

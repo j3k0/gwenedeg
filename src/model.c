@@ -1395,7 +1395,7 @@ static int drop_page_cache(const RqModel *m, const RqModelOpts *o) {
 
 const char *rq_chat_name(int v) {
     return v == RQ_CHAT_INSTRUCT ? "instruct-2507" : v == RQ_CHAT_THINKING ? "thinking-2507" : v == RQ_CHAT_QWEN35 ? "qwen3.5"
-         : v == RQ_CHAT_QWEN38 ? "qwen3.8" : "qwen3";
+         : v == RQ_CHAT_QWEN38 ? "qwen3.8" : v == RQ_CHAT_INKLING ? "inkling2" : "qwen3";
 }
 
 const char *chat_gen_suffix(const RqModel *m, int thinking) {

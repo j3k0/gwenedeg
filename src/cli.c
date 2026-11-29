@@ -12,6 +12,7 @@
     #include <unistd.h>
 #endif
 #include "gwenedeg.h"
+#include "serve.h" // (-m render request: serve_render; Inkling's -m render / chat: ink_chat_render / ink_reply_parse)
 #include "json.h" // (-m render: the messages as JSON)
 
 static int max_new_tokens = 0; // -n: stop after this many generated tokens, 0 = unlimited
@@ -426,35 +427,56 @@ static void tokenize(const RqModel *m, char *text, double t_load) {
     rq_tokens_free(&t);
 }
 
+static const char *ink_effort_name(int thinking) {
+    // -r / -e for Inkling's template: the effort line's value (RQ_THINK_ON = its default 0.9, "high";
+    // xhigh / max also give RQ_THINK_ON for the CLI: the template's name for 0.9 is printed instead)
+    return !thinking ? "none" : thinking == RQ_THINK_MEDIUM ? "medium" : thinking == RQ_THINK_LOW ? "low" : "high";
+}
+
 static void render_one(const RqModel *m, const Js *a, int thinking) {
     // one conversation (a JSON array of messages) rendered: its ids on a line of stdout
-    RqMessage *msg = calloc(a->n + 1, sizeof(RqMessage));
-    if (!msg) die("malloc failed!");
-    for (int i = 0; i < a->n; i++) {
-        const Js *r = json_get(a->v[i], "role"), *c = json_get(a->v[i], "content");
-        if (!r || !c || c->t != JS_STR) die("-m render: each message needs a role and a string content");
-        msg[i].role = json_str_eq(r, "system") || json_str_eq(r, "developer") ? RQ_ROLE_SYSTEM : json_str_eq(r, "user") ? RQ_ROLE_USER
-                    : json_str_eq(r, "assistant") ? RQ_ROLE_ASSISTANT : -1;
-        msg[i].content = c->s;
-    }
+    RqModelInfo info;
+    rq_model_info(m, &info);
     RqTokens t = { 0 };
-    int e = rq_chat_render(m, msg, a->n, thinking, &t);
-    if (e != RQ_OK) { fprintf(stderr, "-m render: %s\n", rq_strerror(e)); exit(EXIT_FAILURE); }
+    if (info.chat == RQ_CHAT_INKLING) {
+        // Inkling-2's own template: ink_chat_render over the messages as given (its roles / contents / effort)
+        JBuf b = { 0 };
+        char err[300] = "";
+        jb_cstr(&b, "{\"messages\": ");
+        jb_value(&b, a, ":", ", ");
+        jb_printf(&b, ", \"reasoning_effort\": \"%s\"}", ink_effort_name(thinking));
+        JsDoc *doc = b.p ? json_parse(b.p, b.n, err, sizeof(err)) : NULL;
+        int e = doc && !b.oom && ink_chat_render(json_root(doc), &b, err, sizeof(err)) == 0 && !b.oom
+              ? rq_tokenize(m, b.p, (long)b.n, &t) : RQ_ERR_ARG;
+        jb_free(&b);
+        if (!doc)
+            die("-m render: bad conversation JSON (Inkling)");
+        json_free(doc);
+        if (e != RQ_OK) { fprintf(stderr, "-m render: %s\n", e == RQ_ERR_ARG ? err[0] ? err : "cannot render" : rq_strerror(e)); exit(EXIT_FAILURE); }
+    } else {
+        RqMessage *msg = calloc(a->n + 1, sizeof(RqMessage));
+        if (!msg) die("malloc failed!");
+        for (int i = 0; i < a->n; i++) {
+            const Js *r = json_get(a->v[i], "role"), *c = json_get(a->v[i], "content");
+            if (!r || !c || c->t != JS_STR) die("-m render: each message needs a role and a string content");
+            msg[i].role = json_str_eq(r, "system") || json_str_eq(r, "developer") ? RQ_ROLE_SYSTEM : json_str_eq(r, "user") ? RQ_ROLE_USER
+                        : json_str_eq(r, "assistant") ? RQ_ROLE_ASSISTANT : -1;
+            msg[i].content = c->s;
+        }
+        int e = rq_chat_render(m, msg, a->n, thinking, &t);
+        if (e != RQ_OK) { fprintf(stderr, "-m render: %s\n", rq_strerror(e)); exit(EXIT_FAILURE); }
+        free(msg);
+    }
     for (int i = 0; i < t.n; i++)
         printf(i ? " %d" : "%d", t.v[i]);
     printf("\n");
-    RqModelInfo info;
-    rq_model_info(m, &info);
-    if (info.chat == RQ_CHAT_QWEN38) // (the effort: Qwen3.8 only, the other lines unchanged)
+    if (info.chat == RQ_CHAT_QWEN38 || info.chat == RQ_CHAT_INKLING) // (the effort: Qwen3.8 / Inkling)
         fprintf(stderr, "[render] chat template %s, thinking %d (%s): %d tokens\n", rq_chat_name(info.chat), thinking != 0,
-                rq_chat_effort_name(thinking), t.n);
+                info.chat == RQ_CHAT_INKLING ? ink_effort_name(thinking) : rq_chat_effort_name(thinking), t.n);
     else
         fprintf(stderr, "[render] chat template %s, thinking %d: %d tokens\n", rq_chat_name(info.chat), thinking != 0, t.n);
     rq_tokens_free(&t);
-    free(msg);
 }
-
-int serve_render(RqModel *m, const Js *body, RqTokens *out, int *thinking, char *err, size_t errlen); // serve.c
 
 static void render_request(RqModel *m, const Js *body) {
     // one chat completion request body rendered as gwenedeg serve renders it (tools, tool messages: serve.c, tools.c)
@@ -504,9 +526,10 @@ static void render_chat(const RqModel *m, const char *json, int thinking) {
 
 static int thinking_for(const RqModel *m, int thinking, int given) {
     // -r for the template variant: Instruct-2507 has no thinking mode, Thinking-2507 always thinks (a note
-    // when -r asked for the other); thinking: 0 or the effort (RQ_THINK_*)
+    // when -r asked for the other); thinking: 0 or the effort (RQ_THINK_*); Inkling-2's effort as given
     RqModelInfo info;
     rq_model_info(m, &info);
+    if (info.chat == RQ_CHAT_INKLING) return thinking;
     if (info.chat == RQ_CHAT_INSTRUCT && thinking) {
         fprintf(stderr, "note: this model (chat template %s) has no thinking mode: -r 1 ignored\n", rq_chat_name(info.chat));
         return 0;
@@ -519,10 +542,10 @@ static int thinking_for(const RqModel *m, int thinking, int given) {
 }
 
 static int thinking_default(const RqModel *m, int thinking, int given, int effort, int effort_given, int note) {
-    // Qwen3.8: thinking on unless -r 0 (its template's default); -e for another template: a note (chat)
+    // Qwen3.8 / Inkling-2: thinking on unless -r 0 (its template's default); -e for another template: a note (chat)
     RqModelInfo info;
     rq_model_info(m, &info);
-    if (info.chat == RQ_CHAT_QWEN38) return given ? thinking : effort;
+    if (info.chat == RQ_CHAT_QWEN38 || info.chat == RQ_CHAT_INKLING) return given ? thinking : effort;
     if (effort_given && note)
         fprintf(stderr, "note: this model (chat template %s) has no reasoning effort: -e ignored\n", rq_chat_name(info.chat));
     return thinking != 0;
@@ -1040,8 +1063,7 @@ int main(int argc, char *argv[]) {
         if (!m) die(err);
         RqModelInfo mi;
         rq_model_info(m, &mi);
-        if (mi.inkling && strcmp(mode, "tokenize") && strcmp(mode, "logits"))
-            die("inkling2_loop: -m tokenize / -m logits only so far (serve and the chat path are INK.5)");
+        (void)mi; // (-m render supports Inkling-2 via ink_chat_render too)
         enable_thinking = thinking_default(m, enable_thinking, thinking_given, effort, effort_given, 0);
         // (-m render: the library's rendering for -r as given, e.g. Thinking-2507 with thinking off as gwenedeg serve
         // renders a constrained request; the chat forces the variant's mode: thinking_for)

@@ -314,7 +314,11 @@ void build_tokenizer_gguf(Tokenizer *t, const Gguf *g, int vocab_size) {
         gguf_fail(g, "tokenizer.ggml.eos_token_id missing or out of range%s", NULL);
     t->eos_token_id = (unsigned int)v;
     t->bos_token_id = t->eos_token_id;
-    if (gguf_get_int(g, "tokenizer.ggml.bos_token_id", &v)) {
+    if (kind == TOK_PRE_INKLING2) {
+        // Inkling-2: no BOS in its metadata, and its pad token (199999) IS a 13-byte "<|endoftext|>"
+        // match, so the search below would make bos = the pad id and generation would stop on the pad
+        // token too. bos stays the eos <|content_model_end_sampling|> (200006): the only end of generation
+    } else if (gguf_get_int(g, "tokenizer.ggml.bos_token_id", &v)) {
         if (v < 0 || v >= vocab_size) gguf_fail(g, "tokenizer.ggml.bos_token_id out of range%s", NULL);
         t->bos_token_id = (unsigned int)v;
     } else {

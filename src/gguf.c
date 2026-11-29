@@ -424,7 +424,7 @@ static int has_text(const char *s, uint64_t n, const char *pat) {
 }
 
 int gguf_chat_variant(const Gguf *g) {
-    // The Qwen3 chat template variant, from the Jinja source in tokenizer.chat_template (not interpreted:
+    // The chat template variant, from the Jinja source in tokenizer.chat_template (not interpreted:
     // the renderings are built in, model.c). The Qwen3 / Qwen3-2507 templates (HF's and Unsloth's
     // rewrites in their GGUFs) differ in the generation prompt:
     //   hybrid (Qwen3-0.6B .. 14B): enable_thinking; '<|im_start|>assistant\n' + '<think>\n\n</think>\n\n'
@@ -438,6 +438,8 @@ int gguf_chat_variant(const Gguf *g) {
     uint64_t n = 0, tn = 0;
     const char *arch = gguf_get_str(g, "general.architecture", &n);
     const char *t = gguf_get_str(g, "tokenizer.chat_template", &tn);
+    if (arch && n == 13 && !memcmp(arch, "inkling2_loop", 13)) // (its own template: src/chat_ink.c, not ChatML)
+        return RQ_CHAT_INKLING;
     if (arch && n == 6 && !memcmp(arch, "qwen35", 6)) // (by architecture and one keyword)
         return t && has_text(t, tn, "<|im_start|>") && has_text(t, tn, "reasoning_effort") ? RQ_CHAT_QWEN38 : RQ_CHAT_QWEN35;
     n = tn;

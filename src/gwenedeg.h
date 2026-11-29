@@ -89,6 +89,9 @@ typedef struct {
                         // .act256: what was taken); > 0 on (gwenedeg --act256), < 0 off (--no-act256). Every build and path
                         // gives the same results under either. Never on for NariQ (trellis) files or a hidden size not a
                         // multiple of 256 (> 0: a warning)
+    int load_only;      // validate the metadata and every required tensor header / shape / type, then stop before
+                        // reading tensor payloads or building the tokenizer (gwenedeg --load-only). The memory
+                        // estimate is still computed, but not checked: no sequence or runtime buffers are needed
 } RqModelOpts;
 enum { RQ_REPACK_ALL = 1, RQ_REPACK_IQ3_S = 2, RQ_REPACK_IQ3_XXS = 4 };
 
@@ -155,6 +158,7 @@ typedef struct {
                            // rq_seq_checkpoint_at); 0 for Qwen3
     unsigned long long fingerprint; // of the model file (its size, first MiB, last 64 KiB): the owner of saved sequences
     int act256;            // one activation scale per 256 (RqModelOpts.act256 as taken: the file's choice or forced)
+    int inkling;           // an inkling2_loop model (the looped MoE; loader only until its forward pass lands)
 } RqModelInfo;
 void rq_model_info(const RqModel *m, RqModelInfo *info);
 
@@ -469,8 +473,13 @@ int rq_detok_flush(RqDetok *d, char *out, size_t cap);
 //                     "<|im_start|>assistant\n<think>\n" REASONING "\n</think>\n\n" ANSWER, in both modes:
 //                     rq_chat_user_history ends with the assistant header, rq_chat_reply_history is the generation
 //                     suffix + the reply as generated (the KV cache never diverges from the history)
-enum { RQ_CHAT_HYBRID = 0, RQ_CHAT_INSTRUCT = 1, RQ_CHAT_THINKING = 2, RQ_CHAT_QWEN35 = 3, RQ_CHAT_QWEN38 = 4 };
-const char *rq_chat_name(int variant); // "qwen3", "instruct-2507", "thinking-2507", "qwen3.5", "qwen3.8"
+//   RQ_CHAT_INKLING   Inkling-2 (arch inkling2_loop): its own message format (<|message_user|> .. <|end_message|>),
+//                     rendered by ink_chat_render (src/chat_ink.c) from a request's {messages, tools, reasoning_effort},
+//                     the reply parsed from its blocks (chat_ink.c's InkScan; engine.c drives it per token). No
+//                     generation prompt: the model emits <|message_model|> and its content token itself; the turn ends
+//                     at the eos <|content_model_end_sampling|>. The rq_chat_* ChatML functions below refuse it
+enum { RQ_CHAT_HYBRID = 0, RQ_CHAT_INSTRUCT = 1, RQ_CHAT_THINKING = 2, RQ_CHAT_QWEN35 = 3, RQ_CHAT_QWEN38 = 4, RQ_CHAT_INKLING = 5 };
+const char *rq_chat_name(int variant); // "qwen3", "instruct-2507", "thinking-2507", "qwen3.5", "qwen3.8", "inkling2"
 // the thinking argument below: 0 off, nonzero on; Qwen3.8 reads the reasoning effort from it: RQ_THINK_ON = its default
 // xhigh ("high" too, as its template), RQ_THINK_MEDIUM, RQ_THINK_LOW (the other variants: all the same, on)
 enum { RQ_THINK_OFF = 0, RQ_THINK_ON = 1, RQ_THINK_MEDIUM = 2, RQ_THINK_LOW = 3 };

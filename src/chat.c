@@ -38,6 +38,12 @@ static int chat_mode(const RqModel *m, int thinking) {
     return m->chat == RQ_CHAT_INSTRUCT ? 0 : thinking != 0;
 }
 
+static int chat_ml_ok(const RqModel *m) {
+    // the ChatML template functions below are Qwen's; an Inkling-2 model renders and parses its own
+    // message format (src/chat_ink.c). rq_chat_checkpoint_pos / trim / effort / check are generic and work
+    return m->chat == RQ_CHAT_INKLING ? RQ_ERR_STATE : RQ_OK;
+}
+
 // Qwen3.8's reasoning-effort instructions (its template's strings; medium: none)
 #define QWEN38_XHIGH "Reasoning effort is set to xhigh. Please think carefully through the task, validate key assumptions, " \
     "consider plausible alternatives, and prioritize correctness, consistency, and clarity in the final answer."
@@ -168,8 +174,10 @@ static int qwen38_system(const RqModel *m, const char *text, size_t tl, int thin
 }
 
 int rq_chat_system(const RqModel *m, const char *text, int thinking, RqTokens *out) {
+    int e = chat_ml_ok(m);
+    if (e != RQ_OK) return e;
     int mode = chat_mode(m, thinking);
-    int e = tmpl_ok(m, mode);
+    e = tmpl_ok(m, mode);
     if (e != RQ_OK) return e;
     if (m->chat == RQ_CHAT_QWEN38) {
         size_t tl = 0;
@@ -180,23 +188,33 @@ int rq_chat_system(const RqModel *m, const char *text, int thinking, RqTokens *o
 }
 
 int rq_chat_user(const RqModel *m, const char *text, int thinking, RqTokens *out) {
+    int e = chat_ml_ok(m);
+    if (e != RQ_OK) return e;
     thinking = chat_mode(m, thinking);
-    int e = tmpl_ok(m, thinking);
+    e = tmpl_ok(m, thinking);
     return e != RQ_OK ? e : render_tokens(m, m->user_tmpl[thinking], text, out);
 }
 
-int rq_chat_end(const RqModel *m, RqTokens *out) { return rq_tokenize(m, "<|im_end|>\n", -1, out); }
+int rq_chat_end(const RqModel *m, RqTokens *out) {
+    int e = chat_ml_ok(m);
+    if (e != RQ_OK) return e;
+    return rq_tokenize(m, "<|im_end|>\n", -1, out);
+}
 
 int rq_chat_user_history(const RqModel *m, const char *text, int thinking, RqTokens *out) {
+    int e = chat_ml_ok(m);
+    if (e != RQ_OK) return e;
     thinking = chat_mode(m, thinking);
     if (m->chat == RQ_CHAT_QWEN38) thinking = 1; // (the assistant header alone in both modes: the reply's piece has the rest)
     if ((m->chat != RQ_CHAT_THINKING && m->chat != RQ_CHAT_QWEN35 && m->chat != RQ_CHAT_QWEN38) || !thinking)
         return rq_chat_user(m, text, thinking, out);
-    int e = tmpl_ok(m, thinking);
+    e = tmpl_ok(m, thinking);
     return e != RQ_OK ? e : render_tokens(m, "<|im_start|>user\n%s<|im_end|>\n<|im_start|>assistant\n", text, out);
 }
 
 int rq_chat_assistant(const RqModel *m, int thinking, RqTokens *out) {
+    int e = chat_ml_ok(m);
+    if (e != RQ_OK) return e;
     if (!m->has_tok) return RQ_ERR_STATE;
     char s[64];
     snprintf(s, sizeof(s), "<|im_start|>assistant\n%s", chat_gen_suffix(m, chat_mode(m, thinking)));
@@ -207,13 +225,15 @@ int rq_chat_reply_history(const RqModel *m, const int *r, int n, int thinking, R
     // thinking: the reply as the template renders an earlier assistant turn: the text after the last
     // </think> (if any), leading "\n" stripped (content.split('</think>')[-1].lstrip('\n')); a token
     // of newlines + text is re-encoded without the newlines. Qwen3.8: the generation suffix + the reply as generated
+    int e = chat_ml_ok(m);
+    if (e != RQ_OK) return e;
     if (m->chat == RQ_CHAT_QWEN38) {
-        int e = rq_tokenize(m, chat_gen_suffix(m, chat_mode(m, thinking)), -1, out);
+        e = rq_tokenize(m, chat_gen_suffix(m, chat_mode(m, thinking)), -1, out);
         return e != RQ_OK ? e : rq_tokens_push(out, r, n);
     }
     if (!chat_mode(m, thinking)) return rq_tokens_push(out, r, n);
     RqTokens te = { 0 };
-    int e = rq_tokenize(m, "</think>", -1, &te);
+    e = rq_tokenize(m, "</think>", -1, &te);
     int think_end = e == RQ_OK && te.n == 1 ? te.v[0] : -1;
     rq_tokens_free(&te);
     if (e != RQ_OK) return e;
@@ -278,6 +298,8 @@ static int qwen38_reply(const RqModel *m, const char *text, RqTokens *out) {
 }
 
 int rq_chat_reply(const RqModel *m, const char *text, int thinking, RqTokens *out) {
+    int e = chat_ml_ok(m);
+    if (e != RQ_OK) return e;
     if (!m->has_tok) return RQ_ERR_STATE;
     if (m->chat == RQ_CHAT_QWEN38) return qwen38_reply(m, text, out);
     size_t cl;
@@ -290,7 +312,9 @@ int rq_chat_reply(const RqModel *m, const char *text, int thinking, RqTokens *ou
 
 int rq_chat_render(const RqModel *m, const RqMessage *msgs, int n, int thinking, RqTokens *out) {
     // [system] + per user message P_i, per assistant message H_i (from its text) + E
-    int i = 0, e = RQ_OK, expect = RQ_ROLE_USER, users = 0, effort = thinking;
+    int e = chat_ml_ok(m);
+    if (e != RQ_OK) return e;
+    int i = 0, expect = RQ_ROLE_USER, users = 0, effort = thinking;
     thinking = chat_mode(m, thinking);
     if (m->chat == RQ_CHAT_QWEN38) { // the leading system messages, merged; the effort instruction
         size_t tot = 0, l;

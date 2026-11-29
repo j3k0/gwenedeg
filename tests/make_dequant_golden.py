@@ -12,6 +12,15 @@ Needs the `gguf` package (pip install gguf; written with gguf 0.19.0) and numpy,
 venv:  python3 -m venv /tmp/g && /tmp/g/bin/pip install gguf && /tmp/g/bin/python tests/make_dequant_golden.py
 The gwenedeg tests themselves only need numpy.
 
+--nl: tests/golden/dequant/nl_blocks.npz and nl_blocks.bin, for IQ4_NL and Q2_0 (src/iquants.h; needs numpy only, no gguf-py:
+the dequantization here is written from ggml's dequantize_row_iq4_nl / dequantize_row_q2_0 on its own, with integer bit
+operations per value, not tests/ggufmini.py's or the C code's): per type 16 rows each of (a) the first and the last 16 rows
+of an expert of Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf's ffn_down_exps (read with pread: --model, default
+models/Inkling-2-Mini-GSQ-RCO-GGUF/...; IQ4_NL: blk.5, Q2_0: blk.0; 1152 columns) and (b) 16 rows of 128 random block bytes (seed
+11; fp16 scales incl. 0, subnormals, negative, the largest). The .bin is the same for tests/kernels/iq64_test.c (int32 ncases,
+then per case int32 type, nrows, ncols, the raw bytes, the float32 rows); check_models.py checks ggufmini's dequantization
+against the npz, iq64_test the C code's (blocks and repacked layout) against the bin, bitwise.
+
 --iq: tests/golden/dequant/iq_blocks.npz, for Q2_K and the i-quants (src/iquants.h): per type the raw blocks and gguf-py's
 float32 of (a) the first 1024 values of row 17 of the first tensor of that type in Underdog Saluki 27B's file
 (--model, default models/Underdog-Saluki-27B-1.0-GGUF/...: all nine types) and (b) 4 x 256 random block bytes (seed 7;
@@ -20,10 +29,15 @@ dequantization against these, bitwise (gwenedeg is checked against ggufmini on t
 """
 import argparse
 import os
+import struct
+import sys
 
 import numpy as np
-from gguf import GGUFReader
-from gguf.quants import dequantize
+try:
+    from gguf import GGUFReader
+    from gguf.quants import dequantize
+except ImportError:  # (--nl needs numpy only)
+    GGUFReader = dequantize = None
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MODEL = os.path.join(ROOT, "models", "Qwen3-0.6B-GGUF", "Qwen3-0.6B-Q4_K_M.gguf")
@@ -34,7 +48,76 @@ MODEL3 = os.path.join(ROOT, "models", "Qwen3.5-0.8B-GGUF", "Qwen3.5-0.8B-Q3_K_M.
 OUT3 = os.path.join(ROOT, "tests", "golden", "dequant", "q3_k.npz")
 MODEL_IQ = os.path.join(ROOT, "models", "Underdog-Saluki-27B-1.0-GGUF", "Underdog-Saluki-27B-1.0-IQ2-mix.gguf")
 OUT_IQ = os.path.join(ROOT, "tests", "golden", "dequant", "iq_blocks.npz")
+MODEL_INK = os.path.join(ROOT, "models", "Inkling-2-Mini-GSQ-RCO-GGUF", "Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf")
+OUT_NL = os.path.join(ROOT, "tests", "golden", "dequant", "nl_blocks.npz")
+KV_IQ4NL = (-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113)  # ggml-common.h kvalues_iq4nl
+NL = {20: "IQ4_NL", 42: "Q2_0"}  # ggml type: name; blocks of 32 / 64 values, 18 bytes each
 IQ = {10: 84, 16: 66, 17: 74, 18: 98, 19: 50, 21: 110, 22: 82, 23: 136, 29: 56}  # ggml type: block bytes
+
+
+def f16(b0, b1):
+    return float(np.array([b0 | b1 << 8], dtype=np.uint16).view(np.float16)[0])
+
+
+def nl_dequant(ty, raw):
+    """ggml's dequantize_row_iq4_nl / dequantize_row_q2_0 on raw (nrows, row bytes) uint8, value by value"""
+    nrows = raw.shape[0]
+    nb = raw.shape[1] // 18
+    out = np.zeros((nrows, nb * (32 if ty == 20 else 64)), dtype=np.float32)
+    for r in range(nrows):
+        for ib in range(nb):
+            blk = [int(v) for v in raw[r, 18 * ib:18 * ib + 18]]
+            d = np.float32(f16(blk[0], blk[1]))
+            if ty == 20:
+                for j in range(16):
+                    out[r, 32 * ib + j] = d * np.float32(KV_IQ4NL[blk[2 + j] & 0xf])
+                    out[r, 32 * ib + j + 16] = d * np.float32(KV_IQ4NL[blk[2 + j] >> 4])
+            else:
+                for j in range(64):
+                    q = (blk[2 + j // 4] >> ((j % 4) * 2)) & 3
+                    out[r, 64 * ib + j] = np.float32(q - 1) * d
+    return out
+
+
+def make_nl(model, out_path):
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import ggufmini as G
+    f = G.GgufFile(model)
+    cases, names, kinds = [], [], []
+    rng = np.random.default_rng(11)
+    for ty, tname in ((20, "blk.5.ffn_down_exps.weight"), (42, "blk.0.ffn_down_exps.weight")):
+        ne, tt, _ = f.tensors[tname]
+        assert tt == ty and ne == (1152, 2304, 128), (tname, ne, tt)
+        tb = f.tensor_bytes(tname)  # (128 * 2304, row bytes), a view of the mapping: only these rows are read
+        for label, row0 in (("e0", 0), ("e127_last", 127 * 2304 + 2304 - 16)):
+            cases.append((ty, np.ascontiguousarray(tb[row0:row0 + 16])))
+            names.append(f"{NL[ty]}_real_{label}")
+        rb = 128 // (32 if ty == 20 else 64) * 18
+        rnd = rng.integers(0, 256, size=(16, rb), dtype=np.uint8)
+        for r in range(16):
+            for ib in range(rb // 18):
+                k = r % 8
+                h = (0, 0x0001 + int(rng.integers(0, 0x3ff)), 0x7bff, 0x8000 | int(rng.integers(0x0400, 0x7bff)),
+                     int(rng.integers(0x1000, 0x4000)), 0x8000 | int(rng.integers(0x1000, 0x4000)), 0x3c00, 0xbc00)[k]
+                rnd[r, 18 * ib] = h & 255
+                rnd[r, 18 * ib + 1] = h >> 8
+        cases.append((ty, rnd))
+        names.append(f"{NL[ty]}_random")
+    out, bins = {}, [struct.pack("<i", len(cases))]
+    for i, (ty, raw) in enumerate(cases):
+        rows = nl_dequant(ty, raw)
+        assert np.isfinite(rows).all(), names[i]
+        # ggufmini's dequantization is a second implementation: equal here, or one of the two is wrong
+        assert np.array_equal(G.dequant(ty, raw, rows.shape[0], rows.shape[1]).view(np.uint32), rows.view(np.uint32)), names[i]
+        out[f"raw{i}"], out[f"rows{i}"] = raw, rows
+        bins += [struct.pack("<iii", ty, rows.shape[0], rows.shape[1]), raw.tobytes(), rows.astype("<f4").tobytes()]
+        print(f"{names[i]}: {rows.shape}")
+    out["names"], out["type"] = np.array(names), np.array([c[0] for c in cases], dtype=np.int32)
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    np.savez_compressed(out_path, **out)
+    with open(os.path.splitext(out_path)[0] + ".bin", "wb") as fh:
+        fh.write(b"".join(bins))
+    print(f"wrote {os.path.relpath(out_path, ROOT)} and .bin")
 
 
 def make_iq(model, out_path):
@@ -113,7 +196,11 @@ def main():
     ap.add_argument("--q5", action="store_true", help="the Qwen3.5 Q5_K cases (q5_k.npz) instead of the 0.6B ones")
     ap.add_argument("--q3", action="store_true", help="the Qwen3.5 Q3_K cases (q3_k.npz) instead of the 0.6B ones")
     ap.add_argument("--iq", action="store_true", help="Q2_K and the i-quants (iq_blocks.npz, from Underdog Saluki 27B's file)")
+    ap.add_argument("--nl", action="store_true", help="IQ4_NL and Q2_0 (nl_blocks.npz / .bin, from the Inkling-2-Mini file; numpy only)")
     a = ap.parse_args()
+    if a.nl:
+        make_nl(a.model or MODEL_INK, a.out or OUT_NL)
+        return
     if a.iq:
         make_iq(a.model or MODEL_IQ, a.out or OUT_IQ)
         return

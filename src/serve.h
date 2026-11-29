@@ -77,6 +77,8 @@ int tools_reply_text(const RqModel *m, int chat, const Msg *x, int thinking, JBu
 
 typedef struct { char **v; int n, cap; } StrList;
 void strlist_free(StrList *l);
+int strlist_push(StrList *l, char *s); // takes ownership of s; -1 on allocation failure (s freed)
+unsigned long long tool_call_id(unsigned long long seed, int k); // the calls' ids ("call_%016llx")
 // the inside of a <tool_call> block -> tool_calls items ('"id": ..., "type": "function", "function": {...}', the
 // members without the braces) appended to calls; the number of calls, -1 if malformed (complete: the block was closed)
 int tool_parse_calls(const ToolSet *ts, const char *s, size_t n, int complete, StrList *calls, unsigned long long seed);
@@ -96,6 +98,47 @@ void tscan_free(ToolScan *s);
 void py_json(JBuf *b, const Js *v);
 void py_str(JBuf *b, const char *s, size_t n);
 void py_float(JBuf *b, double x);
+
+// Inkling-2's chat template (src/chat_ink.c): the JSON object {messages, tools, reasoning_effort} rendered to text appended
+// to out; 0, or -1 with the template's error message
+int ink_chat_render(const Js *req, JBuf *out, char *err, size_t errlen);
+
+// Inkling-2's reply parsing (chat_ink.c): the generated reply is a sequence of <|message_model|> messages, each
+//   <|content_thinking|> TEXT <|end_message|>   reasoning (-> reasoning_content)
+//   <|content_text|> TEXT <|end_message|>       the answer (-> content, stop strings)
+//   NAME <|content_invoke_tool_json|> {"name": .., "args": {..}} <|end_message|>  a tool call
+// then <|content_model_end_sampling|> (the eos). The parser walks the tokens (the special tokens are added
+// tokens, one id each); the engine drives it per generated token, the CLI re-runs it over a reply.
+typedef struct {
+    const RqModel *m;
+    int st;            // the state: INK_ST_* below
+    int mmsg, mthink, mtext, mtoolj, mend, meos; // the special ids (-1: absent, never matched)
+    JBuf name, args;   // a tool call's name (raw bytes of the tokens between the header and the tool content)
+                       // and its payload (the bytes after <|content_invoke_tool_json|>)
+    unsigned long long seed; // the calls' ids
+    int ncalls, single;      // calls parsed; parallel_tool_calls: false (stop after the first)
+} InkScan;
+// the parser's states (which a token's bytes belong to)
+enum { INK_ST_HEAD = 0, INK_ST_NAME, INK_ST_THINK, INK_ST_TEXT, INK_ST_ARGS };
+// inkscan_token's events (a bitmask): the state changed / a call is complete / the reply is over
+enum { INK_EV_NONE = 0, INK_EV_MEND = 1, INK_EV_CALL = 2, INK_EV_DONE = 4 };
+void inkscan_init(InkScan *s, const RqModel *m, unsigned long long seed, int single); // looks up the special ids
+int inkscan_token(InkScan *s, int tok);       // walk one token; the events (INK_EV_CALL: s->name / s->args ready;
+                                              // INK_EV_DONE at <|content_model_end_sampling|>); the new state in s->st
+void inkscan_free(InkScan *s);
+// s->name / s->args -> one tool_calls item ('"id": ..., "type": "function", "function": {...}', without the braces)
+// appended to out, the calls' id from the seed and s->ncalls (which it then bumps); the arguments re-serialized as the
+// template renders them (the top level sorted). 0, or -1 if there is no usable call (nothing written)
+int ink_call_item(InkScan *s, JBuf *out);
+// ink_call_item (if it made a call) into calls; *bad set when the push failed. The engine uses it at the call's
+// <|end_message|> and at out_end (a payload cut by the reply's end: the call if its JSON made it)
+void ink_call_push(InkScan *s, StrList *calls, int *bad);
+// a whole reply (the token ids) parsed after the fact: the reasoning and content blocks (joined in order) and the calls
+int ink_reply_parse(const RqModel *m, const int *toks, int n, unsigned long long seed, JBuf *reasoning, JBuf *content,
+                    StrList *calls);
+// an assistant message (reasoning / content / tool_calls) as the template renders the reply the model generated
+// (<|message_model|> per block, no trailing <|content_model_end_sampling|>: that is generated after it); force_reply
+int ink_reply_text(const Msg *x, JBuf *out);
 
 // the conversation of a chat completion request as gwenedeg serve renders it (`gwenedeg -m render` with "request"); RQ_OK or
 // an error with its message; *thinking: the request's thinking mode

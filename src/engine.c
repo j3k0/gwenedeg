@@ -300,6 +300,7 @@ typedef struct {
     int lead;           // content after </think>: leading newlines still to strip
     int stopped;        // a stop string matched
     int tstop;          // tool calls: the reply is complete (tscan_push)
+    InkScan ink;        // Inkling-2 (chat INKLING): the reply's blocks and tool calls (chat_ink.c)
     ToolScan ts;        // tool calls (j->tools): the content scanned for <tool_call> blocks before it goes on to `text`
 } Out;
 
@@ -363,9 +364,75 @@ static void out_bytes(Out *o, const char *b, int n) {
     pub_content(o, o->ts.ncalls > 0); // (after a call no more content comes: all of it out, before the call's delta)
 }
 
+// Inkling-2's reply (RQ_CHAT_INKLING): the tokens routed by chat_ink.c's InkScan (serve.h); the reasoning
+// blocks go to pub_reasoning, the text blocks through out_bytes (the stop strings), a tool call's payload
+// accumulates raw and completes at its <|end_message|>
+static void ink_emit(Out *o, const char *b, size_t n) {
+    // a block's bytes: reasoning, or content (the stop strings)
+    o->lead = 0;
+    if (o->ink.st == INK_ST_THINK) {
+        o->mode = 1;
+        pub_reasoning(o, b, n);
+    } else { // (INK_ST_TEXT and HEAD: content)
+        o->mode = 2;
+        out_bytes(o, b, (int)n);
+    }
+}
+
+static void ink_flush(Out *o) {
+    // the detokenizer's pending bytes (a character split over tokens) into the block they belong to
+    char buf[16];
+    int n = rq_detok_flush(&o->dt, buf, sizeof(buf));
+    if (n > 0) ink_emit(o, buf, (size_t)n);
+}
+
+static void ink_call(Out *o) {
+    // the args payload closed: the tool call into the job's list; single: the generation stops there
+    int bad = 0;
+    ink_call_push(&o->ink, &o->j->calls, &bad);
+    if (o->j->single_call) o->tstop = 1;
+    pub_content(o, 1); // (the content before the call: out, before the call's delta)
+}
+
+static void ink_out_token(Out *o, int tok) {
+    Engine *e = o->e;
+    int added = rq_token_is_added(e->m, tok);
+    int st0 = o->ink.st;
+    if (added) ink_flush(o); // (the pending bytes belong to the block the state leaves)
+    int ev = inkscan_token(&o->ink, tok);
+    if (ev & INK_EV_CALL) ink_call(o);
+    if ((ev & INK_EV_MEND) && st0 == INK_ST_THINK) o->held_nl = 0; // (the reasoning block's end: its trailing newlines go)
+    if ((ev & INK_EV_MEND) && st0 == INK_ST_NAME && o->ink.name.n > 0) { // (a name without its tool content: text)
+        o->mode = 2;
+        out_bytes(o, o->ink.name.p, (int)o->ink.name.n);
+    }
+    if (ev & INK_EV_DONE) return; // (the eos: unreachable here, out_token is not called for an end token)
+    int len;
+    rq_token_bytes(e->m, tok, &len);
+    if (o->ink.st == INK_ST_NAME || o->ink.st == INK_ST_ARGS) { // (raw bytes; no incremental publication)
+        if (!added && len > 0) jb_raw(o->ink.st == INK_ST_NAME ? &o->ink.name : &o->ink.args,
+                                      rq_token_bytes(e->m, tok, &len), (size_t)len);
+        return;
+    }
+    if (o->ink.mmsg >= 0 && tok == o->ink.mmsg) return; // (the markers: no bytes; the state machine took them)
+    if (o->ink.mthink >= 0 && tok == o->ink.mthink) return;
+    if (o->ink.mtext >= 0 && tok == o->ink.mtext) return;
+    if (o->ink.mtoolj >= 0 && tok == o->ink.mtoolj) return;
+    if (o->ink.mend >= 0 && tok == o->ink.mend) return;
+    char buf[256 + 16];
+    char *big = len + 8 > (int)sizeof(buf) ? malloc((size_t)len + 8) : NULL;
+    int n = rq_detok_push(e->m, &o->dt, tok, big ? big : buf, big ? (size_t)len + 8 : sizeof(buf));
+    ink_emit(o, big ? big : buf, (size_t)n); // (unknown added tokens: literal bytes of the block)
+    free(big);
+}
+
 static void out_token(Out *o, int tok) {
     // a generated token's text, under the job's lock (the connection thread reads content / reasoning)
     Engine *e = o->e;
+    if (e->chat == RQ_CHAT_INKLING) {
+        ink_out_token(o, tok);
+        return;
+    }
     char buf[256 + 16];
     if (o->mode == 0) {
         o->mode = 2;
@@ -391,6 +458,21 @@ static void out_token(Out *o, int tok) {
 }
 
 static void out_end(Out *o) {
+    if (o->e->chat == RQ_CHAT_INKLING) {
+        ink_flush(o);
+        if (o->ink.st == INK_ST_ARGS) { // (cut mid-payload: the call if its JSON made it)
+            int bad = 0;
+            ink_call_push(&o->ink, &o->j->calls, &bad);
+        }
+        // (cut mid-name: a name that never reached its tool content is text -- chat_ink.c's ink_parse_tail, the
+        // post-hoc parser the CLI reads the reply with, appends the same bytes to the content)
+        if (o->ink.st == INK_ST_NAME && o->ink.name.n > 0) {
+            o->mode = 2;
+            out_bytes(o, o->ink.name.p, (int)o->ink.name.n);
+        }
+        if (!o->stopped) pub_content(o, 1);
+        return;
+    }
     char buf[16];
     int n = rq_detok_flush(&o->dt, buf, sizeof(buf));
     out_bytes(o, buf, n);
@@ -845,21 +927,33 @@ static void force_feed(Engine *e, Run *r) {
     int k = j->force.n, room = rq_seq_capacity(s) - rq_seq_len(s);
     if (k > j->max_new) k = j->max_new;
     if (k > room) k = room;
+    int fed = 0, stopped = 0;
     job_lock(j);
-    for (int i = 0; i < k; i++) out_token(&r->o, j->force.v[i]);
-    j->n_gen += k;
+    for (int i = 0; i < k; i++) { // (its stops are the sampled reply's: a stop string or single_call ends it
+        out_token(&r->o, j->force.v[i]); // there, before the token that completed the match is fed)
+        fed = i + 1;
+        if (r->o.stopped || r->o.tstop) {
+            stopped = 1;
+            break;
+        }
+    }
+    j->n_gen += fed;
     job_notify(j);
     job_unlock(j);
+    if (stopped) {
+        end_run(e, r, FINISH_STOP, 0, RQ_OK, NULL);
+        return;
+    }
     for (int i = 0; i < k && j->thinking; i++)
         if (j->force.v[i] == e->think_end) {
             ck_think(e, r, rq_seq_len(s) + i + 1);
             break;
         }
-    r->forcing = k < j->force.n ? 2 : 1;
+    r->forcing = fed < j->force.n ? 2 : 1;
     r->feed.n = r->fed = 0;
-    int err = rq_tokens_push(&r->feed, j->force.v, k);
+    int err = fed > 0 ? rq_tokens_push(&r->feed, j->force.v, fed) : RQ_OK;
     if (err != RQ_OK) end_run(e, r, 0, 0, err, NULL);
-    else if (k == 0) end_run(e, r, r->forcing == 2 ? FINISH_LENGTH : FINISH_STOP, 0, RQ_OK, NULL);
+    else if (fed == 0) end_run(e, r, r->forcing == 2 ? FINISH_LENGTH : FINISH_STOP, 0, RQ_OK, NULL);
 }
 
 static void take_token(Engine *e, Run *r, int tok) {
@@ -2274,6 +2368,7 @@ static void start_run(Engine *e, Job *j, int si, int src, int L) {
     r->o.e = e;
     r->o.j = j;
     if (j->tools) tscan_init(&r->o.ts, j->tools, j->single_call, j->call_seed);
+    if (e->chat == RQ_CHAT_INKLING) inkscan_init(&r->o.ink, e->m, j->call_seed, j->single_call);
     if (j->thinking && (e->chat == RQ_CHAT_THINKING || e->chat == RQ_CHAT_QWEN35 || e->chat == RQ_CHAT_QWEN38))
         r->o.mode = 1; // (Thinking-2507, Qwen3.5 / 3.8: the prompt opened the <think> block, the reply starts in the reasoning)
     for (int i = 0; i < j->nstop; i++)
@@ -3271,6 +3366,7 @@ static void reap(Engine *e) {
         free(r->alist);
         jb_free(&r->o.text);
         tscan_free(&r->o.ts);
+        inkscan_free(&r->o.ink);
         job_release(r->j);
         free(r);
     }

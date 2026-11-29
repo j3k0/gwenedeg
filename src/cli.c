@@ -12,6 +12,7 @@
     #include <unistd.h>
 #endif
 #include "gwenedeg.h"
+#include "serve.h" // (-m render request: serve_render; Inkling's -m render / chat: ink_chat_render / ink_reply_parse)
 #include "json.h" // (-m render: the messages as JSON)
 
 static int max_new_tokens = 0; // -n: stop after this many generated tokens, 0 = unlimited
@@ -293,14 +294,228 @@ static void render_conversation(RqTokens *out, const RqTokens *sys, const ChatTu
     push(out, turns[k].prompt.v, turns[k].prompt.n);
 }
 
+static const char *ink_effort_name(int thinking) {
+    // -r / -e for Inkling's template: the effort line's value (RQ_THINK_ON = its default 0.9, "high";
+    // xhigh / max also give RQ_THINK_ON for the CLI: the template's name for 0.9 is printed instead)
+    return !thinking ? "none" : thinking == RQ_THINK_MEDIUM ? "medium" : thinking == RQ_THINK_LOW ? "low" : "high";
+}
+
+// Inkling-2's chat (its template, chat_ink.c): the conversation kept as messages and rendered by
+// ink_chat_render every turn, exactly like a serve request; the reply's messages parsed back by
+// ink_reply_parse into reasoning_content / content / tool_calls for the history (the KV keeps the raw
+// generated tokens: the next turn's prefill reuses them while the model followed the template).
+// A rewind would lose Inkling's conv state, so when the context fills, the cache is empty anyway: the
+// oldest turns are dropped and everything is prefilled again.
+static void ink_msg_json(JBuf *b, const char *role, const char *text, const char *reason, const StrList *calls) {
+    jb_cstr(b, "{\"role\": \"");
+    jb_cstr(b, role);
+    jb_cstr(b, "\", \"content\": ");
+    py_str(b, text ? text : "", text ? strlen(text) : 0);
+    if (reason && reason[0]) {
+        jb_cstr(b, ", \"reasoning_content\": ");
+        py_str(b, reason, strlen(reason));
+    }
+    if (calls && calls->n > 0) { // (the reply parser's OpenAI items: the arguments (their string) parsed and
+        // inlined as the object the template renders; a string is refused there)
+        jb_cstr(b, ", \"tool_calls\": [");
+        for (int i = 0; i < calls->n; i++) {
+            if (i) jb_cstr(b, ", ");
+            char perr[128], aerr[128];
+            char *item = malloc(strlen(calls->v[i]) + 3);
+            if (!item) { b->oom = 1; return; }
+            snprintf(item, strlen(calls->v[i]) + 3, "{%s}", calls->v[i]);
+            JsDoc *d = json_parse(item, strlen(item), perr, sizeof(perr));
+            free(item);
+            const Js *r = d ? json_root(d) : NULL, *f = r ? json_get(r, "function") : NULL;
+            if (!r || !f || f->t != JS_OBJ) { // (not parseable: the item verbatim, best effort)
+                jb_raw(b, calls->v[i], strlen(calls->v[i]));
+                if (d) json_free(d);
+                continue;
+            }
+            jb_cstr(b, "{\"id\": ");
+            jb_value(b, json_get(r, "id"), ":", ",");
+            jb_cstr(b, ", \"type\": \"function\", \"function\": {\"name\": ");
+            jb_value(b, json_get(f, "name"), ":", ",");
+            jb_cstr(b, ", \"arguments\": ");
+            const Js *ar = json_get(f, "arguments");
+            JsDoc *ad = ar && ar->t == JS_STR ? json_parse(ar->s, ar->n, aerr, sizeof(aerr)) : NULL;
+            if (ad) jb_value(b, json_root(ad), ":", ",");
+            else if (ar && ar->t != JS_STR && ar->t != JS_NULL) jb_value(b, ar, ":", ",");
+            else jb_cstr(b, "{}");
+            if (ad) json_free(ad);
+            jb_cstr(b, "}}");
+            json_free(d);
+        }
+        jb_cstr(b, "]");
+    }
+    jb_cstr(b, "}");
+}
+
+static void ink_req_json(JBuf *b, const char *sys, const void *turns_v, int n_turns, const char *effort) {
+    typedef struct { char *user, *reason, *content; StrList calls; RqTokens reply_tokens; } InkTurn;
+    const InkTurn *turns = turns_v;
+    jb_cstr(b, "{\"messages\": [");
+    int first = 1;
+    if (sys && sys[0]) {
+        ink_msg_json(b, "system", sys, NULL, NULL);
+        first = 0;
+    }
+    for (int i = 0; i < n_turns; i++) {
+        if (!first) jb_cstr(b, ", ");
+        first = 0;
+        ink_msg_json(b, "user", turns[i].user, NULL, NULL);
+        jb_cstr(b, ", ");
+        ink_msg_json(b, "assistant", turns[i].content, turns[i].reason, &turns[i].calls);
+    }
+    jb_printf(b, "], \"reasoning_effort\": \"%s\"}", effort);
+}
+
+typedef struct { const RqModel *m; RqTokens *reply; } InkReplyOut;
+
+static int ink_on_reply_token(void *user, int token) {
+    InkReplyOut *r = user;
+    print_token((RqModel *)r->m, token);
+    fflush(stdout);
+    return rq_tokens_push(r->reply, &token, 1) != RQ_OK;
+}
+
+static void ink_chat(RqModel *m, RqCtx *c, RqSeq *s, const RqSampling *cfg, char *cli_user_prompt, char *system_prompt,
+                     int thinking) {
+    int seq_len = rq_seq_capacity(s);
+    typedef struct { char *user, *reason, *content; StrList calls; RqTokens reply_tokens; } InkTurn;
+    InkTurn *turns = NULL;
+    int n_turns = 0;
+    char *sys = system_prompt ? strdup(system_prompt) : NULL;
+    int reserve = max_new_tokens > 0 ? max_new_tokens : seq_len / 4;
+    if (reserve > seq_len / 2) reserve = seq_len / 2;
+    if (reserve < 1) reserve = 1;
+    cdump.prefix = rq_getenv("GWENEDEG_CHAT_DUMP");
+    RqModelInfo info;
+    rq_model_info(m, &info);
+    cdump.vocab = info.vocab_size;
+    RqTokens et = { 0 };
+    int eos_id = rq_tokenize(m, "<|content_model_end_sampling|>", -1, &et) == RQ_OK && et.n == 1 ? et.v[0] : info.eos;
+    rq_tokens_free(&et);
+#ifndef _WIN32
+    int echo = !isatty(fileno(stdin));
+#else
+    int echo = 0;
+#endif
+    for (int asked = 0;; asked++) {
+        char *user;
+        if (cli_user_prompt) {
+            if (asked) break;
+            user = strdup(cli_user_prompt);
+            if (!user) die("malloc failed!");
+        } else {
+            printf("\n> ");
+            fflush(stdout);
+            user = read_line(stdin);
+            if (!user || !user[0]) { free(user); break; }
+            if (echo) printf("%s\n", user);
+            fflush(stdout);
+        }
+        turns = realloc(turns, (size_t)(n_turns + 1) * sizeof(InkTurn));
+        if (!turns) die("malloc failed!");
+        memset(&turns[n_turns], 0, sizeof(turns[n_turns]));
+        turns[n_turns].user = user;
+        int k = n_turns, j = 0, kept_from = 0, ok = 0, e;
+        n_turns = k + 1; // (the new turn is in the render; dropped turns are freed as they go)
+
+        // the canonical sequence = ink_chat_render of the whole conversation; the context full: the oldest
+        // turns are dropped (the system prompt kept) like the ChatML chat does
+        RqTokens want = { 0 };
+        JBuf req = { 0 }, text = { 0 };
+        char err[300] = "";
+        for (;;) {
+            jb_reset(&req);
+            jb_reset(&text);
+            ink_req_json(&req, sys, turns + j, n_turns - j, ink_effort_name(thinking));
+            JsDoc *doc = req.oom ? NULL : json_parse(req.p, req.n, err, sizeof(err));
+            e = RQ_ERR_NOMEM;
+            if (doc && !req.oom && ink_chat_render(json_root(doc), &text, err, sizeof(err)) == 0 && !text.oom)
+                e = rq_tokenize(m, text.p, (long)text.n, &want);
+            if (doc) json_free(doc);
+            if (e != RQ_OK) break;
+            if (want.n + reserve <= seq_len) {
+                ok = 1;
+                break;
+            }
+            if (j >= k) break; // (even the new turn alone does not fit)
+            rq_tokens_free(&want);
+            free(turns[j].user);
+            free(turns[j].reason);
+            free(turns[j].content);
+            strlist_free(&turns[j].calls);
+            memset(&turns[j], 0, sizeof(turns[j]));
+            j++;
+            kept_from = j;
+        }
+        jb_free(&req);
+        jb_free(&text);
+        if (!ok) {
+            fprintf(stderr, "(conversation too long: %s; the turn was skipped)\n",
+                    e != RQ_OK && e != RQ_ERR_CONTEXT ? err[0] ? err : rq_strerror(e) : "it does not fit in the context (-c)");
+            rq_tokens_free(&want);
+            free(turns[k].user);
+            free(turns[k].reason);
+            free(turns[k].content);
+            strlist_free(&turns[k].calls);
+            memset(&turns[k], 0, sizeof(turns[k]));
+            n_turns = k;
+            continue;
+        }
+        if (kept_from > 0)
+            fprintf(stderr, "[context] full (-c %d): dropped the %d oldest turn(s), the cache is re-prefilled\n", seq_len, kept_from);
+        // (rq_seq_truncate rewinds to 0 below the current length: Inkling's conv state cannot be rewound)
+        int L = rq_seq_common_prefix(s, want.v, want.n);
+        check(rq_seq_truncate(s, L), c);
+        L = rq_seq_len(s);
+        cdump_truncate(L);
+        InkReplyOut ro = { m, &turns[k].reply_tokens };
+        RqCallbacks cb = { ink_on_reply_token, on_reply_logits, &ro };
+        RqGenStats st;
+        check(rq_generate(c, s, want.v + L, want.n - L, cfg, max_new_tokens, &cb, &st), c);
+        check(rq_tokens_push(&turns[k].reply_tokens, &eos_id, 1), c); // (the sampled <|content_model_end_sampling|>:
+        // the cache has it at the next position, so the next turn's prompt (which contains it) keeps the prefix)
+        if (st.stop == RQ_STOP_CONTEXT)
+            fprintf(stderr, "\n(context window full (-c %d): reply cut)", seq_len);
+        printf("\n");
+        report_timing(st.n_prompt, st.t_prefill, st.n_gen, st.t_gen);
+        // the reply's messages for the history (and so that the model's calls are not lost): ink_reply_parse
+        JBuf reason = { 0 }, content = { 0 };
+        if (ink_reply_parse(m, turns[k].reply_tokens.v, turns[k].reply_tokens.n, (unsigned long long)time(NULL),
+                            &reason, &content, &turns[k].calls) != RQ_OK)
+            die("malloc failed!");
+        turns[k].reason = reason.p ? reason.p : NULL;
+        reason = (JBuf){ 0 };
+        turns[k].content = content.p ? content.p : NULL;
+        content = (JBuf){ 0 };
+        rq_tokens_free(&want);
+    }
+    cdump_write(rq_seq_tokens(s), rq_seq_len(s));
+    for (int i = 0; i < n_turns; i++) {
+        free(turns[i].user);
+        free(turns[i].reason);
+        free(turns[i].content);
+        strlist_free(&turns[i].calls);
+        rq_tokens_free(&turns[i].reply_tokens);
+    }
+    free(turns);
+    free(sys);
+}
 static void chat(RqModel *m, RqCtx *c, RqSeq *s, const RqSampling *cfg, char *cli_user_prompt, char *system_prompt,
                  int enable_thinking) {
     int seq_len = rq_seq_capacity(s);
+    RqModelInfo info;
+    rq_model_info(m, &info);
+    if (info.chat == RQ_CHAT_INKLING) {
+        ink_chat(m, c, s, cfg, cli_user_prompt, system_prompt, enable_thinking);
+        return;
+    }
     RqTokens sys = { 0 }, close = { 0 }, want = { 0 };
     ChatTurn *turns = NULL;
     int n_turns = 0, j0 = 0; // turns[j0..] are in the conversation, older ones were dropped (context full)
-    RqModelInfo info;
-    rq_model_info(m, &info);
 
     check(rq_chat_system(m, system_prompt, enable_thinking, &sys), NULL); // (none: Qwen3.8's effort instruction, if any)
     check(rq_chat_end(m, &close), NULL);
@@ -428,33 +643,49 @@ static void tokenize(const RqModel *m, char *text, double t_load) {
 
 static void render_one(const RqModel *m, const Js *a, int thinking) {
     // one conversation (a JSON array of messages) rendered: its ids on a line of stdout
-    RqMessage *msg = calloc(a->n + 1, sizeof(RqMessage));
-    if (!msg) die("malloc failed!");
-    for (int i = 0; i < a->n; i++) {
-        const Js *r = json_get(a->v[i], "role"), *c = json_get(a->v[i], "content");
-        if (!r || !c || c->t != JS_STR) die("-m render: each message needs a role and a string content");
-        msg[i].role = json_str_eq(r, "system") || json_str_eq(r, "developer") ? RQ_ROLE_SYSTEM : json_str_eq(r, "user") ? RQ_ROLE_USER
-                    : json_str_eq(r, "assistant") ? RQ_ROLE_ASSISTANT : -1;
-        msg[i].content = c->s;
-    }
+    RqModelInfo info;
+    rq_model_info(m, &info);
     RqTokens t = { 0 };
-    int e = rq_chat_render(m, msg, a->n, thinking, &t);
-    if (e != RQ_OK) { fprintf(stderr, "-m render: %s\n", rq_strerror(e)); exit(EXIT_FAILURE); }
+    if (info.chat == RQ_CHAT_INKLING) {
+        // Inkling-2's own template: ink_chat_render over the messages as given (its roles / contents / effort)
+        JBuf req = { 0 }, b = { 0 };
+        char err[300] = "";
+        jb_cstr(&req, "{\"messages\": ");
+        jb_value(&req, a, ":", ", ");
+        jb_printf(&req, ", \"reasoning_effort\": \"%s\"}", ink_effort_name(thinking));
+        JsDoc *doc = req.p ? json_parse(req.p, req.n, err, sizeof(err)) : NULL;
+        int e = doc && !req.oom && ink_chat_render(json_root(doc), &b, err, sizeof(err)) == 0 && !b.oom
+              ? rq_tokenize(m, b.p, (long)b.n, &t) : RQ_ERR_ARG;
+        jb_free(&req);
+        jb_free(&b);
+        if (!doc)
+            die("-m render: bad conversation JSON (Inkling)");
+        json_free(doc);
+        if (e != RQ_OK) { fprintf(stderr, "-m render: %s\n", e == RQ_ERR_ARG ? err[0] ? err : "cannot render" : rq_strerror(e)); exit(EXIT_FAILURE); }
+    } else {
+        RqMessage *msg = calloc(a->n + 1, sizeof(RqMessage));
+        if (!msg) die("malloc failed!");
+        for (int i = 0; i < a->n; i++) {
+            const Js *r = json_get(a->v[i], "role"), *c = json_get(a->v[i], "content");
+            if (!r || !c || c->t != JS_STR) die("-m render: each message needs a role and a string content");
+            msg[i].role = json_str_eq(r, "system") || json_str_eq(r, "developer") ? RQ_ROLE_SYSTEM : json_str_eq(r, "user") ? RQ_ROLE_USER
+                        : json_str_eq(r, "assistant") ? RQ_ROLE_ASSISTANT : -1;
+            msg[i].content = c->s;
+        }
+        int e = rq_chat_render(m, msg, a->n, thinking, &t);
+        if (e != RQ_OK) { fprintf(stderr, "-m render: %s\n", rq_strerror(e)); exit(EXIT_FAILURE); }
+        free(msg);
+    }
     for (int i = 0; i < t.n; i++)
         printf(i ? " %d" : "%d", t.v[i]);
     printf("\n");
-    RqModelInfo info;
-    rq_model_info(m, &info);
-    if (info.chat == RQ_CHAT_QWEN38) // (the effort: Qwen3.8 only, the other lines unchanged)
+    if (info.chat == RQ_CHAT_QWEN38 || info.chat == RQ_CHAT_INKLING) // (the effort: Qwen3.8 / Inkling)
         fprintf(stderr, "[render] chat template %s, thinking %d (%s): %d tokens\n", rq_chat_name(info.chat), thinking != 0,
-                rq_chat_effort_name(thinking), t.n);
+                info.chat == RQ_CHAT_INKLING ? ink_effort_name(thinking) : rq_chat_effort_name(thinking), t.n);
     else
         fprintf(stderr, "[render] chat template %s, thinking %d: %d tokens\n", rq_chat_name(info.chat), thinking != 0, t.n);
     rq_tokens_free(&t);
-    free(msg);
 }
-
-int serve_render(RqModel *m, const Js *body, RqTokens *out, int *thinking, char *err, size_t errlen); // serve.c
 
 static void render_request(RqModel *m, const Js *body) {
     // one chat completion request body rendered as gwenedeg serve renders it (tools, tool messages: serve.c, tools.c)
@@ -504,9 +735,10 @@ static void render_chat(const RqModel *m, const char *json, int thinking) {
 
 static int thinking_for(const RqModel *m, int thinking, int given) {
     // -r for the template variant: Instruct-2507 has no thinking mode, Thinking-2507 always thinks (a note
-    // when -r asked for the other); thinking: 0 or the effort (RQ_THINK_*)
+    // when -r asked for the other); thinking: 0 or the effort (RQ_THINK_*); Inkling-2's effort as given
     RqModelInfo info;
     rq_model_info(m, &info);
+    if (info.chat == RQ_CHAT_INKLING) return thinking;
     if (info.chat == RQ_CHAT_INSTRUCT && thinking) {
         fprintf(stderr, "note: this model (chat template %s) has no thinking mode: -r 1 ignored\n", rq_chat_name(info.chat));
         return 0;
@@ -519,16 +751,16 @@ static int thinking_for(const RqModel *m, int thinking, int given) {
 }
 
 static int thinking_default(const RqModel *m, int thinking, int given, int effort, int effort_given, int note) {
-    // Qwen3.8: thinking on unless -r 0 (its template's default); -e for another template: a note (chat)
+    // Qwen3.8 / Inkling-2: thinking on unless -r 0 (its template's default); -e for another template: a note (chat)
     RqModelInfo info;
     rq_model_info(m, &info);
-    if (info.chat == RQ_CHAT_QWEN38) return given ? thinking : effort;
+    if (info.chat == RQ_CHAT_QWEN38 || info.chat == RQ_CHAT_INKLING) return given ? thinking : effort;
     if (effort_given && note)
         fprintf(stderr, "note: this model (chat template %s) has no reasoning effort: -e ignored\n", rq_chat_name(info.chat));
     return thinking != 0;
 }
 
-static void dump_logits(const RqModel *m, RqCtx *c, RqSeq *s, char *text, char *out_path) {
+static void dump_logits(const RqModel *m, RqCtx *c, RqSeq *s, char *text, char *out_path, const char *ids_arg) {
     // file format: int32 n_tokens, int32 vocab_size, int32 ids[n_tokens], float32 logits[n_tokens][vocab_size]
     // -b > 1: batched path (chunks of -b rows, the logits of every row), else one token at a time
     // through the decode path (rq_prefill chooses by the context's batch size)
@@ -536,7 +768,18 @@ static void dump_logits(const RqModel *m, RqCtx *c, RqSeq *s, char *text, char *
     rq_model_info(m, &info);
     int vocab_size = info.vocab_size, seq_len = rq_seq_capacity(s);
     RqTokens t = { 0 };
-    check(rq_tokenize(m, text, -1, &t), NULL);
+    if (ids_arg) { // (test fixtures whose tokenizer is synthetic: --ids 1,2,3)
+        const char *q = ids_arg;
+        while (*q) {
+            char *end;
+            long v = strtol(q, &end, 10);
+            if (end == q || v < 0 || v >= vocab_size) die("--ids: bad token id list");
+            check(rq_tokens_push(&t, (int[]){ (int)v }, 1), NULL);
+            q = *end == ',' ? end + 1 : end;
+        }
+    } else {
+        check(rq_tokenize(m, text, -1, &t), NULL);
+    }
     int n_tokens = t.n;
     if (n_tokens < 1 || n_tokens > seq_len) {
         fprintf(stderr, "dump_logits: need 1..%d tokens, got %d\n", seq_len, n_tokens);
@@ -787,6 +1030,9 @@ static void repack_report(const char *path, RqModelOpts o) {
     o.repack = 0;
     RqModel *m = rq_model_load(path, &o, err, sizeof(err));
     if (!m) die(err);
+    RqModelInfo ri_info;
+    rq_model_info(m, &ri_info);
+    if (ri_info.inkling) { rq_model_free(m); die("--repack-info: inkling2_loop has no forward pass to time yet"); }
     RqRepackInfo ri;
     double c1, c4, w0 = 0, t1, t4, w;
     rq_repack_info(m, &ri);
@@ -898,6 +1144,8 @@ int main(int argc, char *argv[]) {
     int mtp_vocab = -1;         // --mtp-vocab (-D mtp: RqMtpOpts.vocab; 0 all; -1: RQ_MTP_VOCAB_DEFAULT)
     int repack = 0, repack_info = 0; // --repack[=LIST] / --no-repack (-1): RqModelOpts.repack; --repack-info
     int act256 = 0;             // --act256 / --no-act256: RqModelOpts.act256 (0: the file's choice)
+    int load_only = 0;          // --load-only: validate the model and tensor headers, then exit
+    const char *ids_arg = NULL; // --ids: -m logits' prompt as comma-separated token ids (test fixtures with a fake tokenizer)
 
     // poor man's C argparse so we can override the defaults above from the command line
     if (argc >= 2) { checkpoint_path = argv[1]; } else { error_usage(); }
@@ -905,6 +1153,12 @@ int main(int argc, char *argv[]) {
         // the flags without a value (i - 1: the loop's step is 2)
         if (!strcmp(argv[i], "--act256")) { act256 = 1; i--; continue; }
         if (!strcmp(argv[i], "--no-act256")) { act256 = -1; i--; continue; }
+        if (!strcmp(argv[i], "--load-only")) { load_only = 1; i--; continue; }
+        if (!strcmp(argv[i], "--ids")) {
+            if (i + 1 >= argc) error_usage();
+            ids_arg = argv[i + 1];
+            continue;
+        }
         if (!strcmp(argv[i], "--repack") || !strcmp(argv[i], "--no-repack") || !strcmp(argv[i], "--repack-info") ||
             !strncmp(argv[i], "--repack=", 9)) {
             if (argv[i][2] == 'n') repack = -1;
@@ -997,8 +1251,12 @@ int main(int argc, char *argv[]) {
     if (temperature < 0) temperature = 0;
     if (topp < 0 || 1.0 < topp) topp = 0.9;
     if (top_k < 0) top_k = 0;
-    if ((strcmp(mode, "tokenize") == 0 || strcmp(mode, "logits") == 0 || strcmp(mode, "render") == 0) && !prompt) { error_usage(); }
-    if ((strcmp(mode, "logits") == 0 || strcmp(mode, "dequant") == 0) && (!out_path || !prompt)) { error_usage(); }
+    // --ids replaces a prompt for -m logits only (the fixtures whose tokenizer is synthetic); tokenize and render
+    // take their text from -i / -r, so --ids without one is a usage error, never a NULL prompt
+    if (ids_arg && strcmp(mode, "logits") != 0) die("--ids: only -m logits takes token ids in place of a prompt (-i)");
+    if ((strcmp(mode, "tokenize") == 0 || strcmp(mode, "logits") == 0 || strcmp(mode, "render") == 0) && !prompt && !ids_arg)
+        error_usage();
+    if ((strcmp(mode, "logits") == 0 || strcmp(mode, "dequant") == 0) && (!out_path || (!prompt && !ids_arg))) { error_usage(); }
     if (prefill_chunk < 0) prefill_chunk = 0;
     if (prefill_chunk > RQ_BATCH_MAX) prefill_chunk = RQ_BATCH_MAX;
     if (ctx_length < 0) die("-c: the context size must be >= 0");
@@ -1015,6 +1273,9 @@ int main(int argc, char *argv[]) {
         RqModelOpts o = { 0, 1, 0 };
         RqModel *m = rq_model_load(checkpoint_path, &o, err, sizeof(err));
         if (!m) die(err);
+        RqModelInfo mi;
+        rq_model_info(m, &mi);
+        (void)mi; // (-m render supports Inkling-2 via ink_chat_render too)
         enable_thinking = thinking_default(m, enable_thinking, thinking_given, effort, effort_given, 0);
         // (-m render: the library's rendering for -r as given, e.g. Thinking-2507 with thinking off as gwenedeg serve
         // renders a constrained request; the chat forces the variant's mode: thinking_for)
@@ -1038,6 +1299,7 @@ int main(int argc, char *argv[]) {
     int dequant = strcmp(mode, "dequant") == 0;
     RqModelOpts o = { ctx_length, 0, dequant, mem, rq_kv_bits(kv_type), page_cache, 0, repack };
     o.act256 = act256;
+    o.load_only = load_only;
     if (repack_info) { // (the model loaded and timed with each choice in turn)
         repack_report(checkpoint_path, o);
         return 0;
@@ -1049,6 +1311,11 @@ int main(int argc, char *argv[]) {
     if (info.warning) fprintf(stderr, "warning: %s\n", info.warning);
     if (repack > 0) rq_repack_note(m);
     if (mem_given) print_memory(m, info.seq_len);
+    if (load_only) {
+        printf("load ok: %s\n", checkpoint_path);
+        rq_model_free(m);
+        return 0;
+    }
     if (dequant) {
         dump_dequant(m, prompt, out_path);
         rq_model_free(m);
@@ -1118,7 +1385,7 @@ int main(int argc, char *argv[]) {
     } else if (strcmp(mode, "chat") == 0) {
         chat(m, ctx, seq, &cfg, prompt, system_prompt, enable_thinking);
     } else if (strcmp(mode, "logits") == 0) {
-        dump_logits(m, ctx, seq, prompt, out_path);
+        dump_logits(m, ctx, seq, prompt, out_path, ids_arg);
     } else {
         fprintf(stderr, "Unknown mode: %s\n", mode);
         error_usage();

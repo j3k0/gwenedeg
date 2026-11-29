@@ -492,11 +492,33 @@ instruction (Qwen3.8's `xhigh`, its default, reasons longest).
 - **What to expect per turn** (2,500 new tokens + a 500-token reply): ~1.2-1.4 min at 8k, ~1.5-1.8 min at 32k, ~2.1-2.5
   min at 90k (the lower bounds with speculation's x1.2-1.5 on the reply); a compaction ~12 min (~5 turns' worth).
 
+## Inkling-2 (`inkling2_loop`)
+
+The chat endpoints work for Inkling-2-Mini as for the Qwen models, with its own template and reply format
+(`src/chat_ink.c`): the prompt is `ink_chat_render`'s rendering of the request's `messages` / `tools` /
+`reasoning_effort` (no generation prompt: the model emits `<|message_model|>` and its content token itself) and
+the reply is parsed token by token as `<|content_thinking|>` / `<|content_text|>` / name +
+`<|content_invoke_tool_json|>{"name":..,"args":{..}}` messages, each closed by `<|end_message|>`; the turn ends at
+the eos `<|content_model_end_sampling|>` (200006), not at `<|end_message|>`.
+
+- `reasoning_effort`: `none` (0), `minimal` (0.1), `low` (0.2), `medium` (0.7), `high` (0.9, the default),
+  `xhigh` / `max` (0.99), or a number in [0, 0.99]; it is the template's "Thinking effort level" line.
+  `chat_template_kwargs` is ignored.
+- `reasoning_content` is always in the response (empty when the model does not think): sending it back with the
+  turn is what keeps a conversation's KV cache reusable.
+- `tools`: OpenAI's array as sent; the declared names/descriptions/parameters render into the template's
+  `tool_declare` block. A reply's calls come back as `tool_calls` (arguments the JSON string of the model's
+  `args` object, the top level sorted as the template renders it); `parallel_tool_calls: false` stops after the
+  first call. `tool_choice` auto / none.
+- Not available yet: `--kv-disk` and `--admit chunk` (a saved sequence holds no Inkling conv state; serve
+  refuses both), `response_format` json_schema is passed through but untested on this model, and speculative
+  decoding has no Inkling draft.
+
 ## Limitations
 
 - Output is constrained only to JSON schemas with a finite set of outputs (no `json_object`, no free strings);
-  tool calls only with the Qwen3.5 / Qwen3.8 templates, `tool_choice` auto / none, tool parameters not constrained
-  while decoding; no images, `n > 1`; penalties are ignored.
+  tool calls with the Qwen3.5 / Qwen3.8 templates and Inkling-2 (above), `tool_choice` auto / none, tool parameters
+  not constrained while decoding; no images, `n > 1`; penalties are ignored.
 - No TLS: bind it to localhost or a trusted network (`--api-key` is a shared secret over plain HTTP).
 - The KV memory is a fixed pool (`--slots` x `-c`, no paging or preemption; with `--admit bound` the requests'
   leases within `--kv-mem` instead, still no preemption): a request keeps its slot until it ends. With `--admit chunk` a

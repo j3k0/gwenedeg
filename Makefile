@@ -26,12 +26,12 @@ LDLIBS  += -lm -lpthread
 # of the forward passes is in forward.c (docs/library.md)
 LIB = model gguf forward tokenizer sampler chat threads spec seqfile
 # gwenedeg serve (an OpenAI-compatible HTTP server; serve.h): linked into the gwenedeg binary, not part of the library
-SRV = json constrain http engine serve tools
+SRV = json constrain http engine serve tools chat_ink
 HDR = $(wildcard src/*.h)
 Q8  = models/Qwen3-0.6B-q8.bin
 B   = build
 
-.PHONY: all debug generic clean test test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq-gemm-test v4h-bench flat-bench api-test tools-test bench-batch bench-verify long-ctx bench-long bench-mtp spec-sweep teacher-force mem-probe bf16dp-test FORCE
+.PHONY: all debug generic clean test test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq-gemm-test iq64-test moe-test moe-bench ink-moe-test v4h-bench flat-bench api-test tools-test ink-chat-test ink-load-test ink-parse-test ink-serve-check ink-api-test ink-shape-test bench-batch bench-verify long-ctx bench-long bench-mtp ink-bench spec-sweep teacher-force mem-probe bf16dp-test FORCE
 
 all: gwenedeg
 
@@ -81,6 +81,67 @@ $(B)/tools_test: tests/tools_test.c src/serve.h src/json.h $(LIB:%=$(B)/native/%
 
 tools-test: $(B)/tools_test
 
+# Inkling-2's chat template renderer vs the jinja2 goldens (tests/ink_chat_test.c, tests/golden/inkling/chat_golden.json; no model)
+$(B)/ink_chat_test: tests/ink_chat_test.c src/serve.h src/json.h $(B)/native/json.o $(B)/native/tools.o $(B)/native/chat_ink.o $(LIB:%=$(B)/native/%.o)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB:%=$(B)/native/%.o) $(B)/native/json.o $(B)/native/tools.o $(B)/native/chat_ink.o $(LDLIBS) -o $@
+
+ink-chat-test: $(B)/ink_chat_test
+	$(B)/ink_chat_test tests/golden/inkling/chat_golden.json
+
+# the inkling2_loop loader on report-np.md's tiny GGUFs (skipped if absent), with generated negative cases
+# Inkling-2's reply parser (tests/ink_parse_test.c; a tokenizer-only model with the real vocabulary)
+$(B)/ink_parse_test: tests/ink_parse_test.c src/serve.h src/json.h $(LIB:%=$(B)/native/%.o) $(B)/native/json.o $(B)/native/tools.o $(B)/native/chat_ink.o $(B)/native/engine.o
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB:%=$(B)/native/%.o) $(B)/native/json.o $(B)/native/tools.o $(B)/native/chat_ink.o $(B)/native/engine.o $(B)/native/constrain.o $(LDLIBS) -o $@
+
+ink-parse-test: $(B)/ink_parse_test
+	$(B)/ink_parse_test /var/tmp/inkedeg-tok/synth/ink-tok.gguf
+
+# Inkling-2's library API regressions (tests/ink_api_test.c: rq_forward_batch's RQ_LOGITS_LAST / ALL with a caller's
+# out -- engine.c's per-segment fallback samples it -- and the seqfile refusal), on the tiny fixtures that are present
+$(B)/ink_api_test: tests/ink_api_test.c src/gwenedeg.h $(LIB:%=$(B)/native/%.o)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB:%=$(B)/native/%.o) $(LDLIBS) -o $@
+
+ink-api-test: $(B)/ink_api_test
+	@set -e; f=""; \
+	if [ -f build/ink_ref/tiny.gguf ]; then d=build/ink_ref; else d=/var/tmp/inkedeg-ref-hf/tiny-out; fi; \
+	for m in tiny tiny2 tiny_q8 tiny_bf16; do [ -f "$$d/$$m.gguf" ] && f="$$f $$d/$$m.gguf"; done; \
+	[ -f build/ink_chat/tiny-chat.gguf ] && f="$$f build/ink_chat/tiny-chat.gguf"; \
+	if [ -z "$$f" ]; then echo "ink-api-test: SKIP (no Inkling fixtures: run tests/ink_ref/make_tiny.sh)"; \
+	else OMP_NUM_THREADS=2 $(B)/ink_api_test $$f; fi
+
+# The Inkling pass's shape-dependent scratch on synthetic configs (tests/ink_shape_cases.py): a projection plan wider
+# than the 400-entry task list the phase used to fill (a stack overflow on the worker thread before it was indexed
+# from the count) and more mix states than the cap-sized score scratch (a heap overflow for -c 8 on 32 layers with one
+# block each; the scratch is max(cap, maxb + 1) now). The fixtures are generated from the tiny GGUF's metadata.
+ink-shape-test: $(B)/ink_api_test gwenedeg
+	@set -e; src=build/ink_ref/tiny.gguf; [ -f $$src ] || src=/var/tmp/inkedeg-ref-hf/tiny-out/tiny.gguf; \
+	if [ ! -f $$src ]; then echo "ink-shape-test: SKIP (no tiny.gguf: run tests/ink_ref/make_tiny.sh)"; exit 0; fi; \
+	mkdir -p $(B)/ink_shape; \
+	if [ ! -f $(B)/ink_shape/manyprj.gguf ] || [ ! -f $(B)/ink_shape/manyblocks.gguf ]; then \
+	    python3 -I tests/ink_shape_cases.py $$src $(B)/ink_shape; fi; \
+	OMP_NUM_THREADS=2 $(B)/ink_api_test $(B)/ink_shape/manyprj.gguf $(B)/ink_shape/manyblocks.gguf --cap 8; \
+	for c in badffn:MoE badscale:"weight scale"; do \
+	    f=$${c%%:*}; want=$${c#*:}; \
+	    if ./gwenedeg $(B)/ink_shape/$$f.gguf --load-only >$(B)/ink_shape/$$f.log 2>&1; then \
+	        echo "ink-shape-test: $$f.gguf loaded: the load-time check did not fire"; exit 1; fi; \
+	    grep -q "$$want" $(B)/ink_shape/$$f.log || { echo "ink-shape-test: $$f.gguf: unexpected message:"; \
+	        cat $(B)/ink_shape/$$f.log; exit 1; }; done; \
+	for b in 1 5; do \
+	    OMP_NUM_THREADS=2 ./gwenedeg $(B)/ink_shape/manyprj.gguf -c 64 -m logits --ids 1,2,3,5,7 -b $$b -o $(B)/ink_shape/mp-$$b.bin >/dev/null 2>&1; \
+	    OMP_NUM_THREADS=2 ./gwenedeg $(B)/ink_shape/manyblocks.gguf -c 8 -m logits --ids 1,2,3,5,7 -b $$b -o $(B)/ink_shape/mb-$$b.bin >/dev/null 2>&1; done; \
+	cmp $(B)/ink_shape/mp-1.bin $(B)/ink_shape/mp-5.bin && cmp $(B)/ink_shape/mb-1.bin $(B)/ink_shape/mb-5.bin && \
+	    echo "ink-shape-test: both configs' -b 1 and -b 5 logits identical, and the two malformed ones refused at load"
+
+# the Inkling chat e2e (tests/ink_serve_check.py: the tiny-chat fixture, serve + the CLI)
+ink-serve-check: gwenedeg gwenedeg-generic
+	OMP_NUM_THREADS=2 tests/ink_serve_check.py --generic ./gwenedeg-generic
+
+$(B)/ink_load_test: tests/ink_load_test.c src/internal.h src/inkling_model.h $(LIB:%=$(B)/native/%.o)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB:%=$(B)/native/%.o) $(LDLIBS) -o $@
+
+ink-load-test: $(B)/ink_load_test
+	tests/ink_load_test.sh
+
 # the batched decode benchmark (tests/bench_batch.c; scripts/bench_batch.sh)
 $(B)/bench_batch: tests/bench_batch.c src/gwenedeg.h $(LIB:%=$(B)/native/%.o)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB:%=$(B)/native/%.o) $(LDLIBS) -o $@
@@ -108,6 +169,12 @@ $(B)/bench_long: tests/bench_long.c src/gwenedeg.h $(LIB:%=$(B)/native/%.o)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB:%=$(B)/native/%.o) $(LDLIBS) -o $@
 
 bench-long: $(B)/bench_long
+
+# Inkling-2 decode / prefill timing on the real file (tests/ink_bench.c: one row per decode pass, then a prefill chunk)
+$(B)/ink_bench: tests/ink_bench.c src/gwenedeg.h $(LIB:%=$(B)/native/%.o)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB:%=$(B)/native/%.o) $(LDLIBS) -o $@
+
+ink-bench: $(B)/ink_bench
 
 # the MTP drafter's costs (tests/bench_mtp.c: a guess, the catch-up rows and the prompt's share at 1k-96k positions on a
 # full-width synthetic file, tests/make_synth_wide.py; TODO S9w)
@@ -174,6 +241,39 @@ $(B)/iq_gemm_test: tests/kernels/iq_gemm_test.c src/kernels_avx512.h src/iquants
 	$(CC) $(CFLAGS) -fopenmp $< -o $@
 iq-gemm-test: $(B)/iq_gemm_test
 	$(B)/iq_gemm_test
+# IQ4_NL and Q2_0 (iquants.h: 64-value super-blocks, k % 64; INK.2): dequantization, generic definition, GEMV / small-batch
+# kernels and the tiled GEMM, bit-identical, on random blocks (tests/kernels/iq64_test.c; OMP_NUM_THREADS threads)
+$(B)/iq64_test: tests/kernels/iq64_test.c src/kernels_avx512.h src/iquants.h src/iq_grids.h src/kquants.h
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) -fopenmp $< -o $@
+iq64-test: $(B)/iq64_test
+	$(B)/iq64_test
+# (-O2 -march=native -ffp-contract=off, not -Ofast: the harness states the op's pieces and its references as literal
+# expressions, which -Ofast (or -O2's default ffp-contract=fast) would fuse in the *test's* copy and the op's pinned
+# attribute would not. The engine's -Ofast builds are covered by ink_fwd_check.py and compare_bins.sh.)
+# The MoE FFN op (src/moe.h, INK.3): the knobs, the pieces, the expert rows' preparation (F32 / BF16 / Q8_0 and
+# IQ4_NL / Q2_0 / IQ3_S / IQ3_XXS / IQ4_XS), and the three paths' bit-exactness (-b 1 == -b nb, 1-3 threads) on its
+# own harness, then the same op against tests/moe_test.py's numpy reference (OMP_NUM_THREADS threads)
+$(B)/moe_test: tests/moe_test.c src/moe.h src/threads.c src/threads.h src/kquants.h src/iquants.h src/iq_grids.h \
+		src/kernels_avx512.h src/kernels_neon.h
+	@mkdir -p $(@D)
+	$(CC) -O2 -march=native -ffp-contract=off $(CPPFLAGS) -Wno-parentheses -DMOE_REAL_KERNELS $< src/threads.c $(LDLIBS) -o $@
+$(B)/moe_ink_test: tests/moe_ink_test.c src/moe.h src/inkling_model.h src/internal.h $(LIB:%=$(B)/native/%.o)
+	@mkdir -p $(@D)
+	$(CC) -O2 $(CPPFLAGS) -Wno-parentheses $< $(LIB:%=$(B)/native/%.o) $(LDLIBS) -o $@
+ink-moe-test: $(B)/moe_ink_test
+	OMP_NUM_THREADS=4 $(B)/moe_ink_test
+moe-test: $(B)/moe_test
+	OMP_NUM_THREADS=4 $(B)/moe_test $(B)/moe_dump.txt
+	python3 -I tests/moe_test.py $(B)/moe_dump.txt $(B)/moe_test
+	@echo "moe_test: 1..4 threads, harness only"
+	@for t in 1 2 3 4; do OMP_NUM_THREADS=$$t $(B)/moe_test >/dev/null || exit 1; done
+	@echo "moe_test: PASS"
+# The old per-row Inkling FFN path (dequantize every weight row, dot it in fp32: what src/inkling.h's ink_moe did)
+# against the shared op, on Inkling's expert types and shapes (dim 2304, expert ffn 1152, top-8 of 64, Q2_0 +
+# IQ4_NL and IQ3_S + IQ4_NL blocks): seconds per batch at 1 / 8 / 32 / 128 rows, one thread and four
+moe-bench: $(B)/moe_test
+	OMP_NUM_THREADS=4 $(B)/moe_test --bench
 # the V4H prototype kernels (docs/v4h.md) vs their scalar definition, and their micro-benchmark against IQ3_S/r and
 # IQ4_XS (build/v4h_bench -b [NB [D [K [REPS]]]], OMP_NUM_THREADS threads); AVX-512 VNNI only, not part of make test
 $(B)/v4h_bench: tests/kernels/v4h_bench.c src/kernels_avx512.h src/iquants.h src/iq_grids.h src/kquants.h

@@ -176,6 +176,23 @@ All hooks work the same on a GGUF file (tokenizer and templates from the file an
   (EFFORT): N tokens`; thinking on unless `-r 0`, as the chat). Tokenizer only (no weights), so it also
   works on tokenizer-only GGUF files (`make_synth.py`'s `synth-tok-*.gguf`). Unlike the chat, it renders
   Thinking-2507 with `-r 0` as asked (the library's form for a constrained reply in `gwenedeg serve`).
+  For an `inkling2_loop` file it renders the messages with `ink_chat_render` (its own template; the effort from `-r` /
+  `-e`), and `[{"request": BODY}, ...]` goes through `serve_render` (the server's own path).
+
+## Inkling-2 (the tests of its chat paths)
+
+| command | what | golden |
+|---|---|---|
+| `make ink-chat-test` | Inkling-2's chat template renderer (`src/chat_ink.c`) vs the jinja2 renderings: text byte-equal and the rendered texts tokenized == the golden ids, 26 conversations + 4 error cases | `golden/inkling/chat_golden.json` |
+| `make ink-parse-test` | its reply parser (`InkScan` / `ink_reply_parse` / `ink_call_item` / `ink_reply_text`) on the real Inkling vocabulary (the tokenizer-only fixture `/var/tmp/inkedeg-tok/synth/ink-tok.gguf`, skipped when absent): the special ids, thinking / text / one and two tool calls, the arguments sorted as the template renders them, unicode + nested arguments, an unclosed payload completed at the reply's end, an unparsable payload kept as a string, a nameless call dropped, unknown added tokens as literal bytes, the forced text's round trip | the real ids |
+| `make ink-serve-check` | end to end on the tiny-chat fixture (`tests/ink_chat_make_model.py`: the tiny `inkling2_loop` model, the 60 real special tokens, the byte alphabet as ids 0-255; 34 checks with `--generic`): the server's prompts == `-m render`'s ids, forced reasoning / content / tool calls and their OpenAI shape, streaming deltas and finish reasons, multi-turn and tool-loop KV reuse (`cached_tokens`), stop strings, greedy generation, the request errors, the tokenizer's byte ids, the CLI chat's two turns, and native == generic replies | |
+| `make ink-serve-check`'s `--generic` | the same requests on `gwenedeg-generic`: identical messages, finish reasons and token counts | |
+| `tests/ink_golden_render.py MODEL.gguf` | the 26 rendered goldens through the REAL model's tokenizer and the serve request path (`-m render -i '[{"request": ...}]'`): the ids must equal the golden's. Tokenizer-only (0.4 s, a few MiB of the mmap, no forward pass): safe beside a running server | `golden/inkling/chat_golden.json` |
+| `tests/ink_tok_check.py BIN MODEL.gguf OUT` | the tokenizer vs the HF ids: 9,237 cases. Needs a model with the REAL vocabulary (the 11 GB file or `ink-tok.gguf`). The tiny-chat fixture is a chat fixture only (its ids are the text's bytes; they do not match HF's by design) | `out/expected_ids.json` |
+
+The fixture's builder needs `tiny-out/tiny.gguf` from `tests/ink_ref/make_tiny.sh`; both scripts skip with a note
+when it is absent. Nothing here runs the 11 GB model's forward pass.
+
 ## What is checked
 
 | test | what | golden |

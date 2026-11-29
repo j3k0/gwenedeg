@@ -702,7 +702,7 @@ void rq_pass_cost_default(const RqModel *m, RqPassCost *pc) {
         pc->att = pc->att_x = kvb / 80e9;
     } else {
         pc->t_w = w / 60e9 + 1e-3;
-        pc->att_x = 4.0 * m->n_attn * p->n_heads * p->head_dim / 0.3e12; // (a row's arithmetic)
+        pc->att_x = 4.0 * m->n_kvs * p->n_heads * p->head_dim / 0.3e12; // (a row's arithmetic)
         pc->att = kvb / 60e9 + pc->att_x;                                  // (+ the read of the KV entries)
     }
     pc->n = COST_NR;

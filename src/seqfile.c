@@ -109,7 +109,7 @@ static void sf_worker(void *arg, int tid, int nt) {
     SfJob *j = arg;
     RqSeq *s = j->s;
     const RqModel *m = s->m;
-    int nkv = 2 * m->n_attn;
+    int nkv = 2 * m->n_kvs;
     for (int it; (it = __atomic_fetch_add(&j->next, 1, __ATOMIC_RELAXED)) < nkv + j->nst;) {
         if (__atomic_load_n(&j->err, __ATOMIC_RELAXED)) continue;
         void *buf;
@@ -151,7 +151,7 @@ static void sf_header(const RqSeq *s, SeqFileHdr *h, SeqFileExt *x) {
     h->version = SF_VERSION;
     h->endian = 0x01020304;
     h->model_fp = m->fp;
-    h->n_attn = m->n_attn;
+    h->n_attn = m->n_kvs;
     h->kv_dim = m->kv_dim;
     h->n_kv_heads = m->config.n_kv_heads;
     h->head_dim = m->config.head_dim;
@@ -159,7 +159,7 @@ static void sf_header(const RqSeq *s, SeqFileHdr *h, SeqFileExt *x) {
     h->att_t = ATT_T;
     h->att = s->att;
     h->kv_esz = sf_esz(s->att, m->config.head_dim);
-    h->n_lin = m->hy.on ? m->hy.n_lin : 0;
+    h->n_lin = m->n_ssm;
     h->len = s->len;
     h->nblk = (s->len + ATT_P - 1) / ATT_P;
     h->nck = m->hy.on ? rq_seq_checkpoints(s, h->ck, RQ_SEQ_CK_MAX) : 0;
@@ -167,7 +167,7 @@ static void sf_header(const RqSeq *s, SeqFileHdr *h, SeqFileExt *x) {
     h->ssm_stride = sf_round(s->ssm_bytes);
     h->blk_bytes = sf_blk_bytes(s->att, m->config.n_kv_heads, m->config.head_dim, 0);
     h->off_kv = SF_ALIGN + sf_round((uint64_t)s->len * sizeof(int));
-    h->off_ssm = h->off_kv + (uint64_t)m->n_attn * h->nblk * (h->blk_bytes + sf_blk_bytes(s->att, m->config.n_kv_heads, m->config.head_dim, 1));
+    h->off_ssm = h->off_kv + (uint64_t)m->n_kvs * h->nblk * (h->blk_bytes + sf_blk_bytes(s->att, m->config.n_kv_heads, m->config.head_dim, 1));
     h->file_bytes = h->off_ssm + (m->hy.on ? (uint64_t)(1 + h->nck) * h->ssm_stride : 0);
     h->rng = s->rng;
     if (m->mtp_of && s->hprev && s->len > 0 && s->hpos == s->len - 1) {
@@ -185,12 +185,12 @@ static int sf_check(const RqModel *m, const SeqFileHdr *h, const SeqFileExt *x, 
     SeqFileHdr w;
     int v2 = h->version == SF_VERSION_H && m->mtp_of; // (version 2: an MTP view's only)
     if (memcmp(h->magic, sf_magic, 8) || (h->version != SF_VERSION && !v2) || h->endian != 0x01020304 || h->model_fp != m->fp ||
-        h->n_attn != m->n_attn || h->kv_dim != m->kv_dim || h->n_kv_heads != m->config.n_kv_heads ||
+        h->n_attn != m->n_kvs || h->kv_dim != m->kv_dim || h->n_kv_heads != m->config.n_kv_heads ||
         h->head_dim != m->config.head_dim || h->att_p != ATT_P || h->att_t != ATT_T || !kv_type_fits(h->att, h->head_dim) ||
-        h->kv_esz != sf_esz(h->att, h->head_dim) || h->n_lin != (m->hy.on ? m->hy.n_lin : 0) ||
+        h->kv_esz != sf_esz(h->att, h->head_dim) || h->n_lin != (m->n_ssm) ||
         h->len < 1 || h->len > (m->ctx_max > m->config.seq_len ? m->ctx_max : m->config.seq_len) || h->nblk != (h->len + ATT_P - 1) / ATT_P ||
         h->nck < 0 || h->nck > RQ_SEQ_CK_MAX || (!m->hy.on && h->nck) ||
-        h->ssm_bytes != (m->hy.on ? (uint64_t)m->hy.n_lin * m->ssm_layer * sizeof(float) : 0))
+        h->ssm_bytes != (uint64_t)m->n_ssm * m->ssm_layer * sizeof(float))
         return RQ_ERR_MISMATCH;
     for (int i = 0; i < h->nck; i++)
         if (h->ck[i] < 0 || h->ck[i] > h->len || (i && h->ck[i] <= h->ck[i - 1])) return RQ_ERR_MISMATCH;
@@ -247,6 +247,7 @@ fail:
 
 int rq_seq_save(const RqSeq *s, const char *path) {
     if (!s || !path || s->len < 1) return RQ_ERR_ARG;
+    if (s->m && s->m->ink) return RQ_ERR_STATE; // (no file format for Inkling's conv histories: see rq_seq_load)
     SeqFileHdr h;
     SeqFileExt x;
     sf_header(s, &h, &x);
@@ -341,6 +342,10 @@ int rq_seq_file_info(const RqModel *m, const char *path, RqSeqFile *info, int **
 int rq_seq_load(RqSeq *dst, const char *path, int n) {
     if (!dst || !path || n < 0 || n > dst->cap) return RQ_ERR_ARG;
     const RqModel *m = dst->m;
+    // Inkling's sequence state is its KV cache, its tokens *and* every application's four conv histories (s->ink_conv);
+    // the file keeps the first two only, so a reload would decode on a state it never had: refused (gwenedeg serve's
+    // --kv-disk / --admit chunk refuse it too; this closes the public API)
+    if (m && m->ink) return RQ_ERR_STATE;
     SeqFileHdr h;
     SeqFileExt x;
     char *b;

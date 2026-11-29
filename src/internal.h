@@ -209,6 +209,11 @@ enum { GV_U8, GV_I8, GV_U16, GV_I16, GV_U32, GV_I32, GV_F32, GV_BOOL, GV_STR, GV
 enum { GGML_F32 = 0, GGML_F16 = 1, GGML_Q8_0 = 8, GGML_I32 = 26, GGML_BF16 = 30 }; // tensor types (ggml numbering) used here
 #define Q8_0_BLOCK 34 // ggml block_q8_0: fp16 scale d, int8 qs[32]; value = qs[i] * d
 
+#include "ink_kern.h" // (INK.4: the exact fp32 dot and the dequantizing GEMV of the file's block formats)
+
+struct InkModel; // Inkling-2 (arch inkling2_loop): config, weights, schedule (inkling_model.h)
+struct InkScratch; // Inkling-2: the forward pass's scratch (inkling.h), kept in the context
+
 typedef struct { const char *key; uint64_t key_len, off, n; uint32_t type, arr_type; } GgufKV; // off: value / first element
 typedef struct { const char *name; uint64_t name_len, ne[4], off, size; uint32_t type, n_dims; } GgufTensor; // off: in file
 typedef struct {
@@ -219,6 +224,51 @@ typedef struct {
     GgufTensor *t; uint64_t n_t;
     LoadErr *err; // where errors go (gguf_fail)
 } Gguf;
+
+// The op kinds of a layer application (PLAN-INKLING 2.2 / 2.3). The non-Qwen values (MIX_INK, FFN_MOE,
+// GLUE_BLOCKS, HOOK_INK_MSG) are extension points (Inkling / qwen35moe, INK.3+): model.c builds only the
+// Qwen kinds now, and 0 is always the Qwen kind (a zeroed LayerApp is a plain Qwen layer).
+enum { MIX_ATT = 0, MIX_DN, MIX_INK }; // the mixer: attention (layers.h's attn ops), DeltaNet, Inkling's attention
+enum { FFN_DENSE = 0, FFN_MOE };       // the FFN: SwiGLU (layers.h's ffn_dense ops), or the MoE FFN
+enum { GLUE_PLAIN = 0, GLUE_BLOCKS };  // the glue: residual + rmsnorm, or Inkling's block residuals (the mixes)
+enum { HOOK_NONE = 0, HOOK_INK_MSG };  // a hook between the ops: none, or Inkling's messages / controllers (passes 1-2)
+
+// One application of a physical layer in the forward pass. Qwen: one per layer, phys = slot = index.
+typedef struct LayerApp {
+    int phys;  // the physical layer: its weights
+    int slot;  // the application's index: its dependency counters and order
+    int pass;  // loop pass (0: first)
+    int kv;    // the application's KV state slot (its KV cache), or -1
+    int lin;   // the application's DeltaNet state slot (RqSeq.ssm), or -1
+    uint8_t mix;   // the mixer op kind (MIX_*)
+    uint8_t ffn;   // the FFN op kind (FFN_*)
+    uint8_t glue;  // the glue kind (GLUE_*)
+    uint8_t hook;  // the hook kind (HOOK_*)
+    // (the weights of the phys layer: RqModel.kv_layer[phys] / lin_layer[phys])
+} LayerApp;
+_Static_assert(MIX_ATT == 0 && FFN_DENSE == 0 && GLUE_PLAIN == 0 && HOOK_NONE == 0, "the Qwen kinds are the zero default");
+
+// The attention op's variant (PLAN-INKLING 2.3): the arithmetic layers.h's attention ops run for one layer
+// application. Only the Qwen variants are implemented (INK.1); the others are documented extension points
+// for Inkling (INK.3), refused by layers.h's attn_spec_check. 0 is always the Qwen variant.
+typedef struct AttnSpec {
+    uint8_t rope;    // ATTN_ROPE_*: RoPE after the qk-norm, or none (Inkling: position from the distance bias)
+    uint8_t qknorm;  // ATTN_QK_*: the per-head QK-RMSNorm, or the q / k clip hook (Inkling's attn_q_clip)
+    uint8_t gate;    // ATTN_GATE_*: the output gate: none, in the q rows ([q | gate]: Qwen3.5), or its own matrix (Inkling)
+    uint8_t bias;    // ATTN_BIAS_*: none, or the distance-bias hook (Inkling's attn_rel)
+    uint8_t sink;    // ATTN_SINK_*: none, or the sink-score hook (Inkling's attn_sink)
+    uint8_t conv;    // ATTN_CONV_*: none, or the K / V short-conv hook (Inkling's attn_{k,v}_conv)
+    int kv;          // the application's KV state slot (LayerApp.kv)
+    int window;      // sliding window in positions (the K / V a query sees), 0 = full attention
+} AttnSpec;
+enum { ATTN_ROPE_STD = 0, ATTN_ROPE_NONE };
+enum { ATTN_QK_NORM = 0, ATTN_QK_CLIP };
+enum { ATTN_GATE_NONE = 0, ATTN_GATE_QROWS, ATTN_GATE_OWN };
+enum { ATTN_BIAS_NONE = 0, ATTN_BIAS_REL };
+enum { ATTN_SINK_NONE = 0, ATTN_SINK_SCORE };
+enum { ATTN_CONV_NONE = 0, ATTN_CONV_KV };
+_Static_assert(ATTN_ROPE_STD == 0 && ATTN_QK_NORM == 0 && ATTN_GATE_NONE == 0 && ATTN_BIAS_NONE == 0 && ATTN_SINK_NONE == 0 &&
+               ATTN_CONV_NONE == 0, "the Qwen variants are the zero default of an AttnSpec");
 
 typedef struct {
     char **vocab;           // token bytes, NUL-terminated (the token for byte 0x00 reads as "")
@@ -236,8 +286,10 @@ typedef struct {
     int *added;             // added tokens (special or not), longest first
     int n_added;
     unsigned char added_first[256]; // 1 if some added token starts with this byte
-    int marks35;            // pre-tokenizer: Qwen3.5's regex (tokenizer.ggml.pre qwen35: \p{M} joins letters), else Qwen2's
+    int pre;                // pre-tokenizer kind, TOK_PRE_*: Qwen2's regex (also the .bin files), Qwen3.5's (tokenizer.ggml.pre qwen35:
+                            // \p{M} joins letters) or Inkling-2's (inkling2: no NFC, case-aware words, ignore_merges)
 } Tokenizer;
+enum { TOK_PRE_QWEN2 = 0, TOK_PRE_QWEN35 = 1, TOK_PRE_INKLING2 = 2 };
 
 #define TMPL_MAX 1024 // bytes of a chat template (the .bin's .template* files are read up to this)
 
@@ -266,9 +318,14 @@ struct RqModel {
     float rope_log_theta;       // (float)ln(rope_theta), the form rope_row uses
     int rope_dim;               // rotated dims per head (Qwen3: head_dim; Qwen3.5: 64 of 256, the rest passes through)
     Hybrid hy;                  // Qwen3.5's hybrid layers (hy.on), else all 0
+    struct InkModel *ink;       // Inkling-2 (arch inkling2_loop): its config and weights (inkling_model.h), else NULL
     MtpBlock mtp;               // an MTP block (mtp.layer >= 0; with weights only), not used by the model's forward passes
                                 // (an MTP view's: rq_mtp_load)
-    int n_attn;                 // attention layers: the KV cache's layers (Qwen3: n_layers)
+    int n_attn;                 // attention layers: those with weights (Qwen3: n_layers)
+    int n_kvs;                  // KV state slots: the applications with attention (= n_attn without a loop)
+    int n_ssm;                  // DeltaNet state slots: the applications with a linear layer (= hy.n_lin without a loop)
+    int n_apps;                 // layer applications (the schedule's length; Qwen: n_layers, one each)
+    struct LayerApp *app;       // [n_apps]: per application its physical layer, state slot, pass (built by model_layers)
     int *kv_layer;              // [n_layers]: the layer's attention layer index (KV cache, attention weights), or -1
     int *lin_layer;             // [n_layers]: the layer's linear-attention layer index (state, weights), or -1
     int qh;                     // rows of wq per head: head_dim, Qwen3.5 2 x head_dim ([q | gate])
@@ -326,6 +383,8 @@ RQ_NORETURN void gguf_fail(const Gguf *g, const char *fmt, const char *arg);
 uint64_t gguf_str(const Gguf *g, uint64_t *pos, const char **s, const char *what);
 void gguf_parse(Gguf *g);
 int gguf_get_int(const Gguf *g, const char *key, int64_t *v);
+int gguf_get_bool(const Gguf *g, const char *key, int *v);
+int gguf_get_float(const Gguf *g, const char *key, float *v);
 const char *gguf_get_str(const Gguf *g, const char *key, uint64_t *len);
 const GgufKV *gguf_get_array(const Gguf *g, const char *key, uint32_t type);
 const GgufTensor *gguf_tensor(const Gguf *g, const char *name);
@@ -356,6 +415,11 @@ int forward_model_init(RqModel *m); // the derived shape parameters; 0 if the sh
 
 // forward.c: the bytes of a context's NariQ scratch for batches of nb rows on nt threads (rq_ctx_new's, trl_pass)
 size_t trl_ctx_bytes(const RqModel *m, int nb, int nt);
+// forward.c (inkling.h): the bytes of an Inkling model's own context buffers for batches of nb rows and cap positions
+// on nt threads (RqCtx.ink: the pass's scratch, the MoE op, the rows; model.c's estimate adds them to ctx_mem's)
+size_t rq_ink_ctx_bytes(const RqModel *m, int nb, int cap, int nt);
+// forward.c (inkling.h): 1 if application layer l's MoE is one the shared op takes (model.c's load-time check)
+int rq_ink_moe_ok(const RqModel *m, int l);
 // forward.c: pre-fault the KV cache blocks of positions 0..n-1 of item it (attention layer it / 2, K / V: it % 2)
 void seq_kv_populate(const RqSeq *s, int n, int it);
 // forward.c: rq_prefill (its chunking: token by token through the decode path if the context's max_batch <= 1, else
@@ -421,6 +485,11 @@ struct RqSeq {
     // hprev from such a file loaded whole, else -1. The forward passes leave them as they are (spec.c sets them)
     int hvalid, hpos;
     float *hprev;
+    // Inkling-2 (inkling2_loop): the four short convs' input histories of every layer application (n_apps x
+    // 4 x (conv_k - 1) x S->convch floats, allocated by the first Inkling pass; ink_conv_state in inkling.h). They
+    // cannot be rewound: a rewind has to clear them (rq_seq_truncate: no; a reset / a fresh sequence: zeroed)
+    float *ink_conv;
+    size_t ink_conv_n;
 };
 
 // bytes of a cache offset of e elements (a whole number of tiles: layers, blocks of ATT_P positions, kv_tile) in the

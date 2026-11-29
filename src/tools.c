@@ -492,7 +492,7 @@ void strlist_free(StrList *l) {
     memset(l, 0, sizeof(*l));
 }
 
-static int strlist_push(StrList *l, char *s) {
+int strlist_push(StrList *l, char *s) { // (serve.h: also Inkling's parser pushes into a Job's calls)
     if (!s) return -1;
     if (l->n == l->cap) {
         int c = l->cap ? 2 * l->cap : 4;
@@ -659,7 +659,7 @@ static int parse_function(const ToolSet *ts, const char **pp, const char *end, J
     return ok && !call->oom ? 0 : -1;
 }
 
-static unsigned long long call_id(unsigned long long seed, int k) {
+unsigned long long tool_call_id(unsigned long long seed, int k) {
     unsigned long long x = seed + 0x9e3779b97f4a7c15ULL * (unsigned long long)(k + 1);
     x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
     x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
@@ -677,7 +677,7 @@ int tool_parse_calls(const ToolSet *ts, const char *s, size_t n, int complete, S
         if (p >= end && calls->n > n0) return calls->n - n0;
         JBuf c = { 0 };
         const char *q = p;
-        if (parse_function(ts, &q, end, &c, call_id(seed, calls->n)) < 0 ||
+        if (parse_function(ts, &q, end, &c, tool_call_id(seed, calls->n)) < 0 ||
             (!complete && !(q - p >= 11 && !memcmp(q - 11, "</function>", 11)))) {
             jb_free(&c);
             break;

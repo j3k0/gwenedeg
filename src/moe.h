@@ -128,26 +128,9 @@ typedef struct {
 
 MOE_EXACT static float moe_f32_dot(const void *w, int bf16, const float *x, int k) { RQ_FP_EXACT
     // w row . x: f32_rows' arithmetic (16 lanes, then a tree), so that a BF16 row gives the bits of its exact
-    // F32 widening (plan 2.6)
-    float s[16];
-    for (int j = 0; j < 16; j++)
-        s[j] = 0;
-    for (int c = 0; c < k; c += 16) {
-        for (int j = 0; j < 16; j++) {
-            float v;
-            if (!bf16)
-                v = ((const float *)w)[c + j];
-            else {
-                uint32_t u = (uint32_t)((const uint16_t *)w)[c + j] << 16;
-                memcpy(&v, &u, 4);
-            }
-            s[j] = s[j] + v * x[c + j];
-        }
-    }
-    for (int h = 8; h >= 1; h /= 2)
-        for (int j = 0; j < h; j++)
-            s[j] = s[j] + s[j + h];
-    return s[0];
+    // F32 widening (plan 2.6). src/ink_kern.h's rq_dot16: the same sum, in one zmm
+    if (bf16) return rq_dot16_bf16((const uint16_t *)w, x, k);
+    return rq_dot16((const float *)w, x, k);
 }
 
 MOE_EXACT static void moe_router_row(const MoeSpec *s, const float *x, float *logits) { RQ_FP_EXACT
@@ -295,17 +278,8 @@ static void moe_prep_block(const MoeMat *m, int e, int rb, uint8_t *dst, Quantiz
         // this file's reference path used row by row), then dotted in fp32 by f32_rows: one dequantization per
         // block instead of one per row, and the same bits as per-row dequantize-then-dot.
         float *f = (float *)dst;
-        for (int r = 0; r < KQ_ROWS; r++) {
-            const uint8_t *row = src + (size_t)r * moe_file_row_bytes(w->type, k);
-            float *o = f + (size_t)r * k;
-            if (w->type == GGML_Q8_0) // (not a K-quant: d * q, dot_q8's own float expression)
-                for (int g = 0; g < k / 32; g++) {
-                    float sc = fp16_to_f32(kq_u16(row + (size_t)g * Q8_0_BLOCK));
-                    for (int i = 0; i < 32; i++) o[32 * g + i] = (float)(int8_t)row[(size_t)g * Q8_0_BLOCK + 2 + i] * sc;
-                }
-            else if (iq_type(w->type)) iq_dequant_row(w->type, row, k, o);
-            else kq_dequant_row(w->type, row, k, o);
-        }
+        // (src/ink_kern.h: the block's formats vectorized, else ggml's expressions; the same values either way)
+        ink_dq_rows_fast(w->type, src, moe_file_row_bytes(w->type, k), KQ_ROWS, k, f);
         out->f = f;
         out->type = GGML_F32;
         return;
@@ -686,17 +660,29 @@ MOE_UNUSED static void moe_run(RqSync *S, void *ctx, const MoeSpec *s, MoeWork *
             moe_mat_rows(ctx, &gm[1], dst + ldh, (int)ld2, &r, dim, 0, KQ_ROWS);
         }
         PH_END_NOEPI
-        // [activation + quantize per grouped row]
-        PH_BEGIN(wk->tot[j], 1)
-        for (int c = lo; c < hi; c++) {
-            float *g = wk->hh + (size_t)c * ld2, *h = wk->hact + (size_t)c * ldh;
-            moe_act(h, g, g + ldh, s, ffn);
-            if (wd) continue; // (the down matmul reads hact: nothing to quantize)
-            QuantizedTensor hr = MOE_QROW((QuantizedTensor *)&wk->hq, c, (int)ldh);
-            MOE_QUANTIZE(ctx, &hr, h, ffn);
-            moe_prep_row(&wk->hq, (int)ldh, ffn, wk->hq_corr, wk->hq_xf, wk->hq_c16, c);
+        // [activation + quantize per grouped row] (the elementwise activation of a row is split over chunks when the
+        // rows take the int8 kernels' path is not needed: with F32 rows a row's activation is an item per chunk, so
+        // one row does not serialize the phase)
+        if (wd) {
+            const int ach = 128, nch = (ffn + ach - 1) / ach;
+            PH_BEGIN(wk->tot[j] * nch, 1)
+            for (int it = lo; it < hi; it++) {
+                int c = it / nch, ch = it % nch, a0 = ch * ach, a1 = a0 + ach < ffn ? a0 + ach : ffn;
+                float *g = wk->hh + (size_t)c * ld2 + a0, *h = wk->hact + (size_t)c * ldh + a0;
+                moe_act(h, g, g + ldh, s, a1 - a0);
+            }
+            PH_END_NOEPI
+        } else {
+            PH_BEGIN(wk->tot[j], 1)
+            for (int c = lo; c < hi; c++) {
+                float *g = wk->hh + (size_t)c * ld2, *h = wk->hact + (size_t)c * ldh;
+                moe_act(h, g, g + ldh, s, ffn);
+                QuantizedTensor hr = MOE_QROW((QuantizedTensor *)&wk->hq, c, (int)ldh);
+                MOE_QUANTIZE(ctx, &hr, h, ffn);
+                moe_prep_row(&wk->hq, (int)ldh, ffn, wk->hq_corr, wk->hq_xf, wk->hq_c16, c);
+            }
+            PH_END_NOEPI
         }
-        PH_END_NOEPI
         // [down]: block t of the expert's output rows, accumulated into each row's sum in top-k order
         PH_BEGIN(ng * nbd, 1)
         for (int it = lo; it < hi; it++) {

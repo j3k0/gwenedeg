@@ -31,7 +31,7 @@ HDR = $(wildcard src/*.h)
 Q8  = models/Qwen3-0.6B-q8.bin
 B   = build
 
-.PHONY: all debug generic clean test test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq-gemm-test iq64-test moe-test moe-bench ink-moe-test v4h-bench flat-bench api-test tools-test ink-chat-test ink-load-test ink-parse-test ink-serve-check bench-batch bench-verify long-ctx bench-long bench-mtp spec-sweep teacher-force mem-probe bf16dp-test FORCE
+.PHONY: all debug generic clean test test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq-gemm-test iq64-test moe-test moe-bench ink-moe-test v4h-bench flat-bench api-test tools-test ink-chat-test ink-load-test ink-parse-test ink-serve-check bench-batch bench-verify long-ctx bench-long bench-mtp ink-bench spec-sweep teacher-force mem-probe bf16dp-test FORCE
 
 all: gwenedeg
 
@@ -133,6 +133,12 @@ $(B)/bench_long: tests/bench_long.c src/gwenedeg.h $(LIB:%=$(B)/native/%.o)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB:%=$(B)/native/%.o) $(LDLIBS) -o $@
 
 bench-long: $(B)/bench_long
+
+# Inkling-2 decode / prefill timing on the real file (tests/ink_bench.c: one row per decode pass, then a prefill chunk)
+$(B)/ink_bench: tests/ink_bench.c src/gwenedeg.h $(LIB:%=$(B)/native/%.o)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB:%=$(B)/native/%.o) $(LDLIBS) -o $@
+
+ink-bench: $(B)/ink_bench
 
 # the MTP drafter's costs (tests/bench_mtp.c: a guess, the catch-up rows and the prompt's share at 1k-96k positions on a
 # full-width synthetic file, tests/make_synth_wide.py; TODO S9w)

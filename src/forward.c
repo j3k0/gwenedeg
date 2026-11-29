@@ -33,6 +33,7 @@ static inline int trl_cls_phases(const RqModel *m, int nsel);
 // Inkling-2's pass (inkling.h, included by layers.h): its scratch is freed with the context (rq_ctx_free)
 struct InkScratch;
 static void ink_scratch_free(struct InkScratch *S);
+static int ink_phase_capacity(RqCtx *c); // (the most phases one of its jobs takes)
 
 // rows b0..b0+n-1 of a batched pass: seq's positions pos0..; the segment's logits mode, its hidden rows' output and its
 // MTP view's h input rows (RqSegment.hidden / h_in, NULL: none / zeros)
@@ -805,7 +806,9 @@ RqCtx *rq_ctx_new(const RqModel *mc, int nb_max, int max_ctx, int *err) {
         ncnt = 2 * p->n_kv_heads + c->pf_nrb + c->nb_max * (1 + p->n_kv_heads);
     if (m->hy.on && ncnt < 1 + 2 * m->hy.nv) ncnt = 1 + 2 * m->hy.nv; // (the linear layers of batch_decode_worker)
     int dcnt = 2 * m->n_apps * p->n_kv_heads + dn_counters(m); // (decode_worker)
-    if (rq_sync_init(&c->sync, 10 * m->n_apps + 8 + (m->trl ? 12 * m->n_apps + 8 + trl_cls_phases(m, c->nb_max > 1 ? c->nb_max : 1) : 0), dcnt > m->n_apps * ncnt + 64 ? dcnt : m->n_apps * ncnt + 64) != 0) goto fail;
+    // (Inkling-2: ~47 phases per application plus the classifier's blocks: ink_phases; the counters are not used)
+    int nph = m->ink ? ink_phase_capacity(c) : 10 * m->n_apps + 8 + (m->trl ? 12 * m->n_apps + 8 + trl_cls_phases(m, c->nb_max > 1 ? c->nb_max : 1) : 0);
+    if (rq_sync_init(&c->sync, nph, dcnt > m->n_apps * ncnt + 64 ? dcnt : m->n_apps * ncnt + 64) != 0) goto fail;
     if (err) *err = RQ_OK;
     return c;
 fail:
@@ -1068,19 +1071,10 @@ static inline float dot_q8(const int8_t *wq, const float *ws, const int8_t *xq, 
 // no reassociation; the 16 lanes may still be one vector register (each lane's operations stay in their order).
 // Tiny: 2 x 48 rows per linear layer (~1 MB each; decode splits them into items of AB_ROWS rows)
 KQ_EXACT static void f32_rows(float *out, const float *w, const float *x, int k, int i0, int i1) { RQ_FP_EXACT
-    for (int i = i0; i < i1; i++) {
-        const float *wr = w + (size_t)i * k;
-        float s[16];
-        for (int j = 0; j < 16; j++)
-            s[j] = 0;
-        for (int c = 0; c < k; c += 16)
-            for (int j = 0; j < 16; j++)
-                s[j] = s[j] + wr[c + j] * x[c + j];
-        for (int h = 8; h >= 1; h /= 2)
-            for (int j = 0; j < h; j++)
-                s[j] = s[j] + s[j + h];
-        out[i] = s[0];
-    }
+    // out[i] = row i . x: 16 partial sums (column mod 16, increasing) and the tree (src/ink_kern.h's rq_dot16: the same
+    // arithmetic in one zmm, or the same scalar loop in a generic build)
+    for (int i = i0; i < i1; i++)
+        out[i] = rq_dot16(w + (size_t)i * k, x, k);
 }
 
 // decode's (and the batched decode rows') alpha / beta items of a linear layer: one for both if quantized (item 0,
@@ -3002,24 +2996,22 @@ static void decode_norm(RqCtx *c, const Config *p, const TransformerWeights *w, 
 typedef struct { RqCtx *c; RqSeq *s; const int *tokens; int n, last; float *logits, *hidden; } InkJob;
 
 static void ink_worker(void *arg, int tid, int nt) {
-    (void)tid;
-    (void)nt;
     InkJob *job = arg;
     RqCtx *c = job->c;
-    RqSync *S = &c->sync;
-    int k_ = 0;
-    // (no epilogue: PH_END closes the function's brace; the pass's error goes to c->ink_err)
-    PH_BEGIN(1, 1)
-        int e = ink_pass(c, job->s, job->tokens, job->n, job->logits, job->hidden, job->last);
-        if (e != RQ_OK)
-            c->ink_err = e;
-    PH_END
+    // (the pass runs its own phases on this job's sync: src/inkling.h's ink_app / ink_pass)
+    int e = ink_pass(c, job->s, job->tokens, job->n, job->logits, job->hidden, job->last, tid, nt);
+    if (e != RQ_OK)
+        c->ink_err = e;
+}
 
 static int ink_step(RqCtx *c, RqSeq *s, const int *tokens, int n, float *logits, float *hidden, int last) {
     // one Inkling job (n rows of s at its length); logits / hidden as ink_pass's, `last`: only the last row's logits
     // (one row's buffer). The pass's error, if any
     c->ink_err = 0;
-    if (rq_begin(&c->sync, 1, 0, rq_nthreads(), n == 1 ? rq_spin_dec : rq_spin_pf) != 0)
+    int e = ink_prepare(c, s, n, logits != NULL, last);
+    if (e != RQ_OK)
+        return ctx_fail(c, e, "inkling: no memory for the pass");
+    if (rq_begin(&c->sync, ink_phases(c, n, logits != NULL, last), 0, rq_nthreads(), n == 1 ? rq_spin_dec : rq_spin_pf) != 0)
         return ctx_fail(c, RQ_ERR_NOMEM, "malloc failed!");
     InkJob job = { c, s, tokens, n, last, logits, hidden };
     rq_parallel(ink_worker, &job);

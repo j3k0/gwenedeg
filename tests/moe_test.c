@@ -36,6 +36,7 @@ enum { GGML_F32 = 0, GGML_Q8_0 = 8, GGML_BF16 = 30 }; // (internal.h's tensor ty
 #endif
 #include "../src/kquants.h"
 #include "../src/iquants.h"
+#include "../src/ink_kern.h"
 
 // src/internal.h's QuantizedTensor, as much of it as the op reads
 typedef struct {

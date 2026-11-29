@@ -141,8 +141,7 @@ int main(int argc, char **argv) {
     r.call_name[0] = "f";
     r.call_args[0] = "{\"name\":\"f\",\"args\":{\"zz\":1,\"aa\":{\"q\":[]}}}";
     r.ncalls = 1;
-    parse_check(m, "args-sorted", &r, NULL, NULL, "\"arguments\": {\"aa\":{\"q\":[]},\"zz\":1}", NULL);
-
+        parse_check(m, "args-sorted", &r, NULL, NULL, "arguments\": \"{\\\"aa\\\":{\\\"q\\\":[]},\\\"zz\\\":1}\"", NULL);
     // unicode + nested args survive
     memset(&r, 0, sizeof(r));
     r.call_name[0] = "f";
@@ -163,7 +162,7 @@ int main(int argc, char **argv) {
     StrList calls = { 0 };
     int rc = ink_reply_parse(m, t.v, t.n, 7, &reason, &content, &calls);
     int ok1 = rc == 0 && calls.n == 2 && strstr(calls.v[0], "\"a\"") && strstr(calls.v[1], "\"b\"") &&
-              strstr(calls.v[1], "\"p\":2");
+              strstr(calls.v[1], "\\\"p\\\":2");
     check(ok1, "two-calls", rc == 0 && calls.n != 2 ? "wrong call count" : NULL);
     rq_tokens_free(&t);
     jb_free(&reason);

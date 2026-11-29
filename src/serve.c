@@ -309,6 +309,9 @@ typedef struct {
     ToolSet *tools;
     int has_force, force_raw; // force_reply: given; a raw text (force.text) rather than a message
     Msg force;
+    const Js *ink_req;  // Inkling-2 (chat INKLING): the request body itself (ink_chat_render takes the
+                        // messages / tools / reasoning_effort as sent; the Msg pipeline below is ChatML's)
+    int skip_msgs;      // ...: the Msg pipeline skipped (its template does its own validation / rendering)
 } Chat;
 
 static void chat_free(Chat *ch) {
@@ -408,8 +411,8 @@ static int parse_force(App *a, const Js *root, Chat *ch, ReqErr *e) {
         return 0;
     }
     if (fr->t != JS_OBJ) return bad(e, "force_reply", "'force_reply' must be a string or an assistant message object%s", NULL);
-    if (a->info.chat != RQ_CHAT_QWEN35 && a->info.chat != RQ_CHAT_QWEN38)
-        return bad(e, "force_reply", "'force_reply' as a message needs the Qwen3.5 / Qwen3.8 templates (a string works with any)%s", NULL);
+    if (a->info.chat != RQ_CHAT_QWEN35 && a->info.chat != RQ_CHAT_QWEN38 && a->info.chat != RQ_CHAT_INKLING)
+        return bad(e, "force_reply", "'force_reply' as a message needs the Qwen3.5 / Qwen3.8 / Inkling templates (a string works with any)%s", NULL);
     const Js *tc = json_get(fr, "tool_calls");
     if (tc && tc->t != JS_NULL && tc->t != JS_ARR) return bad(e, "force_reply", "'tool_calls' must be an array%s", NULL);
     if (parse_calls(tc, &ch->force, e)) return -1;
@@ -420,7 +423,8 @@ static int parse_force(App *a, const Js *root, Chat *ch, ReqErr *e) {
     ch->force.text[tl] = 0;
     const Js *rc = json_get(fr, "reasoning_content");
     if (rc && rc->t == JS_STR && !(ch->force.reasoning = content_text(rc, "", e))) return -1;
-    if ((ch->force.reasoning && strstr(ch->force.reasoning, "</think>")) || (ch->force.reasoning && strstr(ch->force.text, "</think>")))
+    if (a->info.chat != RQ_CHAT_INKLING &&
+        ((ch->force.reasoning && strstr(ch->force.reasoning, "</think>")) || (ch->force.reasoning && strstr(ch->force.text, "</think>"))))
         return bad(e, "force_reply", "a reply with reasoning_content must not contain </think>%s", NULL);
     ch->force.role = MSG_ASSISTANT;
     return 0;
@@ -483,6 +487,14 @@ static int parse_chat(App *a, const Js *root, Chat *ch, Job *j, ReqErr *e) {
     const Js *ms = json_get(root, "messages");
     if (!ms) return bad(e, "messages", "'messages' is required%s", NULL);
     if (ms->t != JS_ARR || ms->n == 0) return bad(e, "messages", "'messages' must be a non-empty array%s", NULL);
+    // Inkling-2: its template renders the request itself (roles, contents incl. parts, effort validated there);
+    // here only the generic request fields are parsed. thinking = 1: reasoning_content is in the reply whenever
+    // the model thinks (the effort decides, not the request), so a multi-turn prompt carries it back for the KV
+    if (a->info.chat == RQ_CHAT_INKLING) {
+        ch->ink_req = root;
+        ch->skip_msgs = 1;
+        j->thinking = 1;
+    }
     // tool mode (tools_render): tools, a tool message or an earlier tool call; the Qwen3.5 / Qwen3.8 templates only
     int tvar = a->info.chat == RQ_CHAT_QWEN35 || a->info.chat == RQ_CHAT_QWEN38;
     const Js *tools = json_get(root, "tools");
@@ -493,7 +505,7 @@ static int parse_chat(App *a, const Js *root, Chat *ch, Job *j, ReqErr *e) {
         const Js *m = ms->v[i], *role = json_get(m, "role"), *tc = json_get(m, "tool_calls");
         if (json_str_eq(role, "tool") || (json_str_eq(role, "assistant") && tc && tc->t == JS_ARR && tc->n > 0)) ch->tmode = 1;
     }
-    if (ch->tmode && !tvar) {
+    if (ch->tmode && !tvar && !ch->skip_msgs) { // (Inkling-2: its template handles tools itself)
         char msg[200];
         snprintf(msg, sizeof(msg), "tools / function calls are supported with the Qwen3.5 and Qwen3.8 chat templates only (this "
                  "model's: %s)", rq_chat_name(a->info.chat));
@@ -502,7 +514,7 @@ static int parse_chat(App *a, const Js *root, Chat *ch, Job *j, ReqErr *e) {
     const char *sep = ch->tmode ? "" : "\n";
     ch->msgs = calloc(ms->n, sizeof(Msg));
     if (!ch->msgs) return bad(e, NULL, "out of memory%s", NULL);
-    for (int i = 0; i < ms->n; i++) {
+    for (int i = ch->skip_msgs ? ms->n : 0; i < ms->n; i++) {
         const Js *m = ms->v[i], *role = json_get(m, "role");
         if (!m || m->t != JS_OBJ || !role || role->t != JS_STR) return bad(e, "messages", "each message must be an object with a 'role'%s", NULL);
         int r = json_str_eq(role, "system") || json_str_eq(role, "developer") ? 0 : json_str_eq(role, "user") ? 1 : json_str_eq(role, "assistant") ? 2
@@ -547,9 +559,12 @@ static int parse_chat(App *a, const Js *root, Chat *ch, Job *j, ReqErr *e) {
             return bad(e, "tool_choice", "tool_choice must be \"auto\" or \"none\" (\"required\" and a named function are not supported)%s", NULL);
     }
     if (ntools > 0) {
-        char terr[300];
-        if (!(ch->tools = tools_compile(tools, terr, sizeof(terr)))) return bad(e, "tools", "%s", terr);
-        if (parse_calls) j->tools = ch->tools;
+        if (!ch->skip_msgs) { // (Inkling-2: its template renders the declarations; the reply's calls are
+                              // parsed by the reply parser, no ToolSet)
+            char terr[300];
+            if (!(ch->tools = tools_compile(tools, terr, sizeof(terr)))) return bad(e, "tools", "%s", terr);
+            if (parse_calls) j->tools = ch->tools;
+        }
         int par = 1;
         if (get_bool(root, "parallel_tool_calls", &par, e)) return -1;
         j->single_call = !par;
@@ -612,10 +627,12 @@ static int parse_chat(App *a, const Js *root, Chat *ch, Job *j, ReqErr *e) {
 
     // thinking: off unless reasoning_effort low / medium / high / xhigh or chat_template_kwargs.enable_thinking; Qwen3.8
     // (its template): on by default, the effort xhigh (= high), medium or low (RQ_THINK_*), also as
-    // chat_template_kwargs.reasoning_effort (the template's variable: over the request's field)
+    // chat_template_kwargs.reasoning_effort (the template's variable: over the request's field).
+    // Inkling-2: the effort goes into the request's reasoning_effort (any name / number in [0, 0.99], the
+    // template's default 0.9 = high when absent) and thinking is 1 (set above)
     int q38 = a->info.chat == RQ_CHAT_QWEN38, thinking = q38, effort = RQ_THINK_ON;
     const Js *ck = json_get(root, "chat_template_kwargs");
-    for (int k = 0; k < 2; k++) {
+    for (int k = ch->skip_msgs ? 2 : 0; k < 2; k++) {
         const Js *re = k == 0 ? json_get(root, "reasoning_effort") : ck && ck->t == JS_OBJ ? json_get(ck, "reasoning_effort") : NULL;
         if (!re || re->t == JS_NULL) continue;
         if (json_str_eq(re, "none") || json_str_eq(re, "minimal")) thinking = 0;
@@ -652,7 +669,7 @@ static int parse_chat(App *a, const Js *root, Chat *ch, Job *j, ReqErr *e) {
     // the template variant: Instruct-2507 never thinks, Thinking-2507 always (but under a constraint)
     if (a->info.chat == RQ_CHAT_INSTRUCT) thinking = 0;
     else if (a->info.chat == RQ_CHAT_THINKING && !j->con) thinking = 1;
-    j->thinking = thinking;
+    j->thinking = ch->skip_msgs ? 1 : thinking; // (Inkling-2: always; its reply decides whether to think)
     return 0;
 }
 
@@ -876,22 +893,34 @@ static void run_once(App *a, HttpConn *c, HttpReq *r, Chat *ch, Job *j, const ch
 }
 
 static int render_req(App *a, Chat *ch, Job *j, ReqErr *e) {
-    // the prompt: tools_render in tool mode, else render; 0, or -1 with the error in e
+    // the prompt: ink_chat_render for Inkling-2 (the request body as sent), tools_render in tool mode, else
+    // render; 0, or -1 with the error in e
     char msg[400] = "";
-    int rc = ch->tmode ? tools_render(a->m, a->info.chat, ch->tools, ch->msgs, ch->n_msgs, j->thinking, &j->prompt, msg, sizeof(msg))
+    char ierr[300] = "";
+    int rc;
+    JBuf it = { 0 };
+    if (ch->skip_msgs) {
+        rc = ink_chat_render(ch->ink_req, &it, ierr, sizeof(ierr)) ? RQ_ERR_ARG : RQ_OK;
+        if (rc == RQ_OK && it.oom) rc = RQ_ERR_NOMEM;
+        if (rc == RQ_OK) rc = rq_tokenize(a->m, it.p, (long)it.n, &j->prompt);
+    } else
+        rc = ch->tmode ? tools_render(a->m, a->info.chat, ch->tools, ch->msgs, ch->n_msgs, j->thinking, &j->prompt, msg, sizeof(msg))
                        : render(a->m, a->info.chat, ch->msgs, ch->n_msgs, j->thinking, &j->prompt);
     if (rc == RQ_OK && ch->has_force) { // (force_reply: its tokens, as one text after the prompt)
-        if (j->con || j->top_logprobs >= 0) return bad(e, "force_reply", "'force_reply' cannot be combined with json_schema or logprobs%s", NULL);
+        if (j->con || j->top_logprobs >= 0) { jb_free(&it); return bad(e, "force_reply", "'force_reply' cannot be combined with json_schema or logprobs%s", NULL); }
         JBuf t = { 0 };
         if (ch->force_raw) jb_cstr(&t, ch->force.text);
+        else if (ch->skip_msgs) rc = ink_reply_text(&ch->force, &t);
         else rc = tools_reply_text(a->m, a->info.chat, &ch->force, j->thinking, &t);
         if (rc == RQ_OK && t.oom) rc = RQ_ERR_NOMEM;
         if (rc == RQ_OK && t.n > 0) rc = rq_tokenize(a->m, t.p, (long)t.n, &j->force);
         jb_free(&t);
     }
+    jb_free(&it);
     if (rc == RQ_OK) return 0;
     e->status = rc == RQ_ERR_NOMEM ? 500 : 400;
     if (msg[0]) snprintf(e->msg, sizeof(e->msg), "%s", msg);
+    else if (ierr[0]) snprintf(e->msg, sizeof(e->msg), "%s", ierr);
     else snprintf(e->msg, sizeof(e->msg), "cannot render the conversation: %s", rq_strerror(rc));
     e->param = "messages";
     return -1;
@@ -1243,8 +1272,10 @@ int serve_main(int argc, char **argv) {
     pthread_mutex_init(&a.mu, NULL);
     a.m = m;
     rq_model_info(m, &a.info);
-    if (a.info.inkling) {
-        fprintf(stderr, "gwenedeg serve: inkling2_loop's forward pass is not implemented yet (load with --load-only in the CLI)\n");
+    if (a.info.inkling && (kv_disk || admit == ADMIT_CHUNK)) {
+        // (a saved sequence file holds the KV cache, the tokens and Qwen3.5's recurrent state -- not
+        // Inkling's conv histories, which a rewind cannot reconstruct; refusing until they are saved)
+        fprintf(stderr, "gwenedeg serve: --kv-disk / --admit chunk does not save Inkling-2's conv state yet\n");
         rq_model_free(m);
         return 1;
     }

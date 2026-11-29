@@ -440,14 +440,15 @@ static void render_one(const RqModel *m, const Js *a, int thinking) {
     RqTokens t = { 0 };
     if (info.chat == RQ_CHAT_INKLING) {
         // Inkling-2's own template: ink_chat_render over the messages as given (its roles / contents / effort)
-        JBuf b = { 0 };
+        JBuf req = { 0 }, b = { 0 };
         char err[300] = "";
-        jb_cstr(&b, "{\"messages\": ");
-        jb_value(&b, a, ":", ", ");
-        jb_printf(&b, ", \"reasoning_effort\": \"%s\"}", ink_effort_name(thinking));
-        JsDoc *doc = b.p ? json_parse(b.p, b.n, err, sizeof(err)) : NULL;
-        int e = doc && !b.oom && ink_chat_render(json_root(doc), &b, err, sizeof(err)) == 0 && !b.oom
+        jb_cstr(&req, "{\"messages\": ");
+        jb_value(&req, a, ":", ", ");
+        jb_printf(&req, ", \"reasoning_effort\": \"%s\"}", ink_effort_name(thinking));
+        JsDoc *doc = req.p ? json_parse(req.p, req.n, err, sizeof(err)) : NULL;
+        int e = doc && !req.oom && ink_chat_render(json_root(doc), &b, err, sizeof(err)) == 0 && !b.oom
               ? rq_tokenize(m, b.p, (long)b.n, &t) : RQ_ERR_ARG;
+        jb_free(&req);
         jb_free(&b);
         if (!doc)
             die("-m render: bad conversation JSON (Inkling)");

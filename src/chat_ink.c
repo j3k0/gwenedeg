@@ -352,11 +352,16 @@ int ink_call_item(InkScan *s, JBuf *out) {
     }
     jb_printf(out, "\"id\": \"call_%016llx\", \"type\": \"function\", \"function\": {\"name\": ", tool_call_id(s->seed, s->ncalls));
     py_str(out, name, nl);
+    // the arguments as the OpenAI tool_calls' JSON string (tool_parse_calls' form: vLLM's), whose value is the
+    // template's rendering (the top level sorted)
+    JBuf ab = { 0 };
+    if (args && args->t == JS_OBJ) emit_obj(&ab, args, bare ? 0 : 1, 0);
+    else if (args) emit_json(&ab, args, 0);
+    else if (root) emit_json(&ab, root, 0);
     jb_cstr(out, ", \"arguments\": ");
-    if (args && args->t == JS_OBJ) emit_obj(out, args, bare ? 0 : 1, 0); // (the template's dictsort: the top level only)
-    else if (args) emit_json(out, args, 0);
-    else if (root) emit_json(out, root, 0);
+    if (ab.p) jb_str(out, ab.p, ab.n);
     else py_str(out, s->args.p, s->args.n); // (unparsable: the raw bytes, escaped)
+    jb_free(&ab);
     jb_cstr(out, "}");
     json_free(doc);
     s->ncalls++;

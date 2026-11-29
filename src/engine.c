@@ -414,6 +414,11 @@ static void ink_out_token(Out *o, int tok) {
                                       rq_token_bytes(e->m, tok, &len), (size_t)len);
         return;
     }
+    if (o->ink.mmsg >= 0 && tok == o->ink.mmsg) return; // (the markers: no bytes; the state machine took them)
+    if (o->ink.mthink >= 0 && tok == o->ink.mthink) return;
+    if (o->ink.mtext >= 0 && tok == o->ink.mtext) return;
+    if (o->ink.mtoolj >= 0 && tok == o->ink.mtoolj) return;
+    if (o->ink.mend >= 0 && tok == o->ink.mend) return;
     char buf[256 + 16];
     char *big = len + 8 > (int)sizeof(buf) ? malloc((size_t)len + 8) : NULL;
     int n = rq_detok_push(e->m, &o->dt, tok, big ? big : buf, big ? (size_t)len + 8 : sizeof(buf));
@@ -916,21 +921,33 @@ static void force_feed(Engine *e, Run *r) {
     int k = j->force.n, room = rq_seq_capacity(s) - rq_seq_len(s);
     if (k > j->max_new) k = j->max_new;
     if (k > room) k = room;
+    int fed = 0, stopped = 0;
     job_lock(j);
-    for (int i = 0; i < k; i++) out_token(&r->o, j->force.v[i]);
-    j->n_gen += k;
+    for (int i = 0; i < k; i++) { // (its stops are the sampled reply's: a stop string or single_call ends it
+        out_token(&r->o, j->force.v[i]); // there, before the token that completed the match is fed)
+        fed = i + 1;
+        if (r->o.stopped || r->o.tstop) {
+            stopped = 1;
+            break;
+        }
+    }
+    j->n_gen += fed;
     job_notify(j);
     job_unlock(j);
+    if (stopped) {
+        end_run(e, r, FINISH_STOP, 0, RQ_OK, NULL);
+        return;
+    }
     for (int i = 0; i < k && j->thinking; i++)
         if (j->force.v[i] == e->think_end) {
             ck_think(e, r, rq_seq_len(s) + i + 1);
             break;
         }
-    r->forcing = k < j->force.n ? 2 : 1;
+    r->forcing = fed < j->force.n ? 2 : 1;
     r->feed.n = r->fed = 0;
-    int err = rq_tokens_push(&r->feed, j->force.v, k);
+    int err = fed > 0 ? rq_tokens_push(&r->feed, j->force.v, fed) : RQ_OK;
     if (err != RQ_OK) end_run(e, r, 0, 0, err, NULL);
-    else if (k == 0) end_run(e, r, r->forcing == 2 ? FINISH_LENGTH : FINISH_STOP, 0, RQ_OK, NULL);
+    else if (fed == 0) end_run(e, r, r->forcing == 2 ? FINISH_LENGTH : FINISH_STOP, 0, RQ_OK, NULL);
 }
 
 static void take_token(Engine *e, Run *r, int tok) {

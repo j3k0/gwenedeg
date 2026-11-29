@@ -31,7 +31,7 @@ HDR = $(wildcard src/*.h)
 Q8  = models/Qwen3-0.6B-q8.bin
 B   = build
 
-.PHONY: all debug generic clean test test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq-gemm-test iq64-test moe-test moe-bench ink-moe-test v4h-bench flat-bench api-test tools-test ink-chat-test ink-load-test ink-parse-test bench-batch bench-verify long-ctx bench-long bench-mtp spec-sweep teacher-force mem-probe bf16dp-test FORCE
+.PHONY: all debug generic clean test test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq-gemm-test iq64-test moe-test moe-bench ink-moe-test v4h-bench flat-bench api-test tools-test ink-chat-test ink-load-test ink-parse-test ink-serve-check bench-batch bench-verify long-ctx bench-long bench-mtp spec-sweep teacher-force mem-probe bf16dp-test FORCE
 
 all: gwenedeg
 
@@ -95,6 +95,10 @@ $(B)/ink_parse_test: tests/ink_parse_test.c src/serve.h src/json.h $(LIB:%=$(B)/
 
 ink-parse-test: $(B)/ink_parse_test
 	$(B)/ink_parse_test /var/tmp/inkedeg-tok/synth/ink-tok.gguf
+
+# the Inkling chat e2e (tests/ink_serve_check.py: the tiny-chat fixture, serve + the CLI)
+ink-serve-check: gwenedeg
+	OMP_NUM_THREADS=2 tests/ink_serve_check.py
 
 $(B)/ink_load_test: tests/ink_load_test.c src/internal.h src/inkling_model.h $(LIB:%=$(B)/native/%.o)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB:%=$(B)/native/%.o) $(LDLIBS) -o $@

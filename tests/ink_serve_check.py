@@ -1,0 +1,317 @@
+#!/usr/bin/env python3
+"""End-to-end tests of the Inkling-2 chat paths (src/chat_ink.c's renderer + reply parser, src/serve.c's
+OpenAI layer, the engine) on the tiny-chat fixture (tests/ink_chat_make_model.py: the tiny inkling2_loop
+model with Inkling-2's special tokens). Skips (with a note) when the fixtures' inputs are missing.
+
+  tests/ink_serve_check.py [--gwenedeg ./gwenedeg] [--fixture build/ink_chat/tiny-chat.gguf] [-v]
+
+The server runs with at most 2 threads (--threads 2); the reference renders run one at a time on 1.
+Checks:
+  basic        /v1/models, /health, the response's shape on one user message
+  force        force_reply: reasoning_content / content split (thinking), a tool call's tool_calls
+               (arguments sorted the way the template renders them, finish_reason tool_calls,
+               content null), a second call, arguments typed by the model's own JSON
+  stream       SSE chunks: reasoning_content deltas then content, a tool_calls delta, finish_reason, [DONE]
+  multiturn    the conversation's second turn (the reply echoed back): usage.cached_tokens == the first
+               request's prompt + reply, only the eos + the new user turn prefilled (the KV reuse the
+               reasoning_content round trip buys)
+  stop         stop strings cut the content; stream and not
+  generate     a real greedy generation (temperature 0) runs and counts its tokens
+  errors       bad role, reasoning_effort out of range, audio content, n = 2, stream+logprobs, tool_choice
+  cli          -m render (array + request forms) == the server's prompt (the same ids), -m chat end to end
+"""
+import argparse, json, os, subprocess, sys, time, urllib.request, urllib.error
+from http.client import HTTPConnection
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+FIXTURE_BASE = "/var/tmp/inkedeg-ref-hf/tiny-out/tiny.gguf"
+FIXTURE_OUT = os.path.join(REPO, "build", "ink_chat", "tiny-chat.gguf")
+failed = 0
+n = 0
+
+
+def check(ok, name, detail=""):
+    global failed, n
+    n += 1
+    if not ok:
+        failed += 1
+    print(("PASS " if ok else "FAIL ") + name + (f": {detail}" if detail and not ok else ""))
+
+
+def fixture_ready(a) -> bool:
+    # rebuilt on every run (cheap: it invalidates a stale fixture after a change of the builder)
+    if not os.path.exists(FIXTURE_BASE):
+        if os.path.exists(a.fixture):
+            return True
+        print(f"SKIP ink_serve_check: {FIXTURE_BASE} missing (report-np.md's tiny model), "
+              f"and build it with tests/ink_chat_make_model.py; then rerun")
+        return False
+    os.makedirs(os.path.dirname(a.fixture), exist_ok=True)
+    r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "ink_chat_make_model.py"), FIXTURE_BASE, a.fixture],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        print("SKIP ink_serve_check: the fixture build failed:\n" + r.stdout + r.stderr)
+        return False
+    return True
+
+
+def forced_len(gw, fixture, fr) -> int:
+    # the forced reply's tokens (render_req tokenizes ink_reply_text's text: a header per block, no eos)
+    text = ""
+    if fr.get("reasoning_content"):
+        text += "<|message_model|><|content_thinking|>" + fr["reasoning_content"] + "<|end_message|>"
+    if fr.get("content"):
+        text += "<|message_model|><|content_text|>" + fr["content"] + "<|end_message|>"
+    for tc in fr.get("tool_calls") or []:
+        fn = tc["function"]
+        args = fn["arguments"] if isinstance(fn["arguments"], str) else json.dumps(fn["arguments"], sort_keys=True, separators=(",", ":"))
+        text += "<|message_model|>" + fn["name"] + '<|content_invoke_tool_json|>{"name":"' + fn["name"] + '","args":' + args + "}<|end_message|>"
+    r = subprocess.run([gw, fixture, "-m", "tokenize", "-i", text], capture_output=True, text=True)
+    return len(r.stdout.split())
+
+
+def render_ids(gw, fixture, body) -> list:
+    r = subprocess.run([gw, fixture, "-m", "render", "-i", json.dumps([{"request": body}])],
+                       capture_output=True, text=True)
+    line = r.stdout.strip()
+    if r.returncode != 0 or not line:
+        raise RuntimeError(f"-m render failed: {r.stderr.strip()[:400]}")
+    return [int(x) for x in line.split()]
+
+
+class Server:
+    def __init__(self, gw, fixture):
+        self.log = open(f"/var/tmp/ink-chat/serve-{os.getpid()}.log", "wb")
+        self.p = subprocess.Popen([gw, "serve", fixture, "--port", "0", "-c", "1024", "--parallel", "2", "--slots", "4",
+                                   "--chunk", "16", "--queue", "4", "--threads", "2"], stderr=self.log,
+                                  stdout=subprocess.DEVNULL,
+                                  env=dict(os.environ, OMP_NUM_THREADS="2"))
+        self.port = None
+        for _ in range(600):
+            m = None
+            try:
+                with open(self.log.name, "rb") as f:
+                    import re
+                    m = re.search(rb"listening on http://127\.0\.0\.1:(\d+)", f.read())
+            except OSError:
+                pass
+            if m:
+                self.port = int(m.group(1))
+                return
+            if self.p.poll() is not None:
+                break
+            time.sleep(0.05)
+        raise RuntimeError("the server did not start:\n" + open(self.log.name, "rb").read().decode(errors="replace")[-1500:])
+
+    def post(self, path, body, timeout=60):
+        c = HTTPConnection("127.0.0.1", self.port, timeout=timeout)
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        c.request("POST", path, body=data, headers={"Content-Type": "application/json"})
+        r = c.getresponse()
+        out = r.read()
+        c.close()
+        return r.status, out
+
+    def chat(self, body, timeout=60):
+        st, out = self.post("/v1/chat/completions", body, timeout)
+        return st, json.loads(out)
+
+    def sse(self, body, timeout=60):
+        st, out = self.post("/v1/chat/completions", {**body, "stream": True}, timeout)
+        chunks = []
+        for line in out.decode().split("\n\n"):
+            if line.startswith("data: ") and line != "data: [DONE]":
+                chunks.append(json.loads(line[6:]))
+        return st, chunks, b"data: [DONE]" in out
+
+    def get(self, path):
+        c = HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.request("GET", path)
+        r = c.getresponse()
+        out = r.read()
+        c.close()
+        return r.status, json.loads(out)
+
+    def stop(self):
+        self.p.terminate()
+        try:
+            self.p.wait(15)
+        except TimeoutError:
+            self.p.kill()
+        self.log.close()
+        return self.p.returncode
+
+
+def reply_response_ok(d, reason, think, content, calls=None):
+    ch = d["choices"][0]["message"]
+    ok = d["object"] == "chat.completion" and ch["role"] == "assistant"
+    ok = ok and (ch.get("reasoning_content") or "") == think
+    ok = ok and (ch.get("content") or "") == content
+    ok = ok and d["choices"][0]["finish_reason"] == reason
+    if calls is None:
+        ok = ok and "tool_calls" not in ch
+    else:
+        ok = ok and ch.get("tool_calls") == calls
+    return ok
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--gwenedeg", default=os.path.join(REPO, "gwenedeg"))
+    ap.add_argument("--fixture", default=FIXTURE_OUT)
+    ap.add_argument("--fast", action="store_true", help="skip the CLI chat group")
+    a = ap.parse_args()
+    if not fixture_ready(a):
+        return 0
+    if not os.path.exists(a.gwenedeg):
+        print(f"SKIP ink_serve_check: {a.gwenedeg} missing (make first)")
+        return 0
+    s = Server(a.gwenedeg, a.fixture)
+    try:
+        groups(s, a)
+    finally:
+        rc = s.stop()
+    check(rc == 0, "shutdown", f"serve exited {rc}")
+    print(f"ink_serve_check: {n - failed} passed, {failed} failed")
+    return 1 if failed else 0
+
+
+def groups(s, a):
+    gw, fx = a.gwenedeg, a.fixture
+    # ---- basic
+    st, d = s.get("/v1/models")
+    check(st == 200 and d["data"][0]["id"], "basic/models", str(d)[:200])
+    st, d = s.get("/health")
+    check(st == 200 and d["status"] == "ok", "basic/health", str(d)[:200])
+
+    # ---- force: reasoning + content
+    body = {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "high", "max_tokens": 64,
+            "force_reply": {"role": "assistant", "reasoning_content": "Hmm.", "content": "Hi there"}}
+    ids1 = render_ids(gw, fx, {k: v for k, v in body.items() if k != "force_reply"})
+    st, d = s.chat(body)
+    ok = st == 200 and reply_response_ok(d, "stop", "Hmm.", "Hi there")
+    check(ok, "force/think-text", json.dumps(d)[:400])
+    check(d["usage"]["prompt_tokens"] == len(ids1), "force/prompt-ids", f"{d['usage']['prompt_tokens']} != {len(ids1)}")
+    reply1 = {"role": "assistant", "reasoning_content": "Hmm.", "content": "Hi there"}
+
+    # force: one tool call
+    tools = [{"type": "function", "function": {"name": "get_weather", "description": "Get the weather",
+                                               "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "unit": {"type": "string"}}}}}]
+    body = {"messages": [{"role": "user", "content": "weather?"}], "tools": tools,
+            "force_reply": {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": {"unit": "c", "city": "Paris"}}}]}}
+    ids2 = render_ids(gw, fx, {k: v for k, v in body.items() if k != "force_reply"})
+    st, d = s.chat(body)
+    msg = d["choices"][0]["message"]
+    ok = st == 200 and d["choices"][0]["finish_reason"] == "tool_calls" and msg.get("content") is None
+    # the arguments re-serialized as the template renders them: the top level sorted
+    ok = ok and msg.get("tool_calls") == [{"id": msg["tool_calls"][0]["id"], "type": "function",
+                                           "function": {"name": "get_weather", "arguments": "{\"city\":\"Paris\",\"unit\":\"c\"}"}}]
+    check(ok, "force/tool-call", json.dumps(d)[:500])
+    check(d["usage"]["prompt_tokens"] == len(ids2), "force/tools-prompt-ids", f"{d['usage']['prompt_tokens']} != {len(ids2)}")
+
+    # two calls keep their order and ids
+    body["force_reply"]["tool_calls"].append({"id": "call_2", "type": "function",
+                                              "function": {"name": "get_weather", "arguments": {"city": "Oslo"}}})
+    st, d = s.chat(body)
+    calls = d["choices"][0]["message"]["tool_calls"]
+    ok = st == 200 and len(calls) == 2 and calls[0]["function"]["arguments"] == "{\"city\":\"Paris\",\"unit\":\"c\"}" \
+        and calls[1]["function"]["arguments"] == "{\"city\":\"Oslo\"}"
+    check(ok, "force/two-calls", json.dumps(d)[:400])
+
+    # nested / unicode arguments
+    body["force_reply"]["tool_calls"] = [{"id": "c", "type": "function", "function": {
+        "name": "f", "arguments": {"k": "caf\xc3\xa9", "n": {"deep": [1, 2, {"x": None}]}}}}]
+    st, d = s.chat(body)
+    calls = d["choices"][0]["message"]["tool_calls"]
+    ok = st == 200 and len(calls) == 1 and json.loads(calls[0]["function"]["arguments"]) == {
+        "k": "caf\xc3\xa9", "n": {"deep": [1, 2, {"x": None}]}}
+    check(ok, "force/args-unicode", json.dumps(d)[:400])
+
+    # ---- multi-turn: the reply echoed back -> the cache covers it
+    fr1 = {"role": "assistant", "reasoning_content": "Hmm.", "content": "Hi there"}
+    cached_expect = len(ids1) + forced_len(gw, fx, fr1)  # (the reply as forced; the eos not fed: it is new next turn)
+    body = {"messages": [{"role": "user", "content": "hi"}, fr1, {"role": "user", "content": "more?"}],
+            "reasoning_effort": "high", "force_reply": {"role": "assistant", "content": "Sure."}}
+    ids3 = render_ids(gw, fx, {k: v for k, v in body.items() if k != "force_reply"})
+    st, d = s.chat(body)
+    ok = st == 200 and reply_response_ok(d, "stop", "", "Sure.")
+    cached = d["usage"]["prompt_tokens_details"]["cached_tokens"]
+    ok = ok and d["usage"]["prompt_tokens"] == len(ids3)
+    ok = ok and cached == cached_expect
+    check(ok, "multiturn/kv-reuse",
+          f"prompt {d['usage']['prompt_tokens']} vs {len(ids3)}; cached {cached} vs {cached_expect} "
+          f"({len(ids1)} + forced {forced_len(gw, fx, fr1)}); new {len(ids3) - cached} (eos + the user turn)")
+
+    # ---- streaming: reasoning then content, then the [DONE] sentinel
+    body = {"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "medium",
+            "force_reply": {"role": "assistant", "reasoning_content": "Think.", "content": "Answer"}}
+    st, chunks, done = s.sse(body)
+    sel = [c for c in chunks if c.get("choices")]
+    role_chunk = sel[0]["choices"][0]["delta"].get("role") == "assistant"
+    think = "".join(c["choices"][0]["delta"].get("reasoning_content") or "" for c in sel)
+    cont = "".join(c["choices"][0]["delta"].get("content") or "" for c in sel)
+    last = sel[-1]["choices"][0]["finish_reason"]
+    ok = st == 200 and done and role_chunk and think == "Think." and cont == "Answer" and last == "stop"
+    check(ok, "stream/think-text", f"{st} {done} {role_chunk} think={think!r} cont={cont!r} last={last}")
+
+    # streamed tool call: one whole delta
+    body["force_reply"] = {"role": "assistant", "tool_calls": [{"id": "c", "type": "function",
+                                                                "function": {"name": "gw", "arguments": {"city": "Rome"}}}]}
+    st, chunks, done = s.sse(body)
+    deltas = [c["choices"][0]["delta"] for c in chunks if c.get("choices")]
+    tc = [d for d in deltas if d.get("tool_calls")]
+    ok = st == 200 and done and len(tc) == 1 and tc[0]["tool_calls"][0]["function"]["name"] == "gw" \
+        and json.loads(tc[0]["tool_calls"][0]["function"]["arguments"]) == {"city": "Rome"}
+    last = [c for c in chunks if c.get("choices")][-1]["choices"][0]["finish_reason"]
+    ok = ok and last == "tool_calls"
+    check(ok, "stream/tool-call", json.dumps(chunks)[-400:])
+
+    # ---- stop strings cut the content
+    body = {"messages": [{"role": "user", "content": "hi"}], "stop": ["there"],
+            "force_reply": {"role": "assistant", "content": "Hi there friend"}}
+    st, d = s.chat(body)
+    ok = st == 200 and d["choices"][0]["message"]["content"] == "Hi " and d["choices"][0]["finish_reason"] == "stop"
+    check(ok, "stop/plain", json.dumps(d)[:300])
+    st, chunks, done = s.sse(body)
+    cont = "".join(c["choices"][0]["delta"].get("content") or "" for c in chunks if c.get("choices"))
+    ok = st == 200 and cont == "Hi " and done
+    check(ok, "stop/stream", cont)
+
+    # ---- a real greedy generation (temperature 0)
+    body = {"messages": [{"role": "user", "content": "hi"}], "temperature": 0, "max_completion_tokens": 6}
+    st, d = s.chat(body)
+    ok = st == 200 and d["choices"][0]["finish_reason"] == "length" and d["usage"]["completion_tokens"] == 6 \
+        and isinstance(d["choices"][0]["message"]["content"], str)
+    check(ok, "generate/greedy", json.dumps(d)[:300])
+
+    # ---- errors (the template's and the layer's)
+    st, d = s.chat({"messages": [{"role": "robot", "content": "x"}]})
+    ok = st == 400 and "Unknown message role" in d["error"]["message"]
+    check(ok, "errors/role", json.dumps(d)[:200])
+    st, d = s.chat({"messages": [{"role": "user", "content": "x"}], "reasoning_effort": 1.5})
+    ok = st == 400 and "reasoning_effort" in json.dumps(d)
+    check(ok, "errors/effort-range", json.dumps(d)[:200])
+    st, d = s.chat({"messages": [{"role": "user", "content": [{"type": "audio", "input_audio": {"data": "x", "format": "wav"}}]}]})
+    ok = st == 400 and "audio" in d["error"]["message"].lower()
+    check(ok, "errors/audio", json.dumps(d)[:200])
+    st, d = s.chat({"messages": [{"role": "user", "content": "x"}], "n": 2})
+    check(st == 400, "errors/n2", "")
+    st, d = s.chat({"messages": [{"role": "user", "content": "x"}], "stream": True, "logprobs": True})
+    check(st == 400, "errors/stream-logprobs", "")
+    st, d = s.chat({"messages": [{"role": "user", "content": "x"}], "tool_choice": {"type": "function", "function": {"name": "f"}}})
+    check(st == 400, "errors/tool_choice", "")
+
+    # ---- cli: render == the server's prompt ids; -m chat end to end
+    st, d = s.chat({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "high"})
+    server_prompt = d["usage"]["prompt_tokens"]
+    r = subprocess.run([gw, fx, "-m", "render", "-i", json.dumps([{"role": "user", "content": "hi"}])],
+                       capture_output=True, text=True)
+    ids = [int(x) for x in r.stdout.split()]
+    check(r.returncode == 0 and len(ids) == server_prompt, "cli/render-ids", f"{r.returncode} {len(ids)} vs {server_prompt}")
+    r = subprocess.run([gw, fx, "-m", "chat", "-i", "hi", "-n", "4", "--threads", "1"], capture_output=True, text=True, timeout=300)
+    check(r.returncode == 0 and len(r.stdout) > 0, "cli/chat", (r.stderr[-300:] if r.returncode else ""))
+
+
+main()

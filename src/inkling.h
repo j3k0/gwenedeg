@@ -24,23 +24,9 @@
 // ----------------------------------------------------------------------------------------------------- primitives
 
 INK_EXACT static float ink_dot(const float *a, const float *b, int n) { RQ_FP_EXACT
-    // a . b as f32_rows' definition: 16 partial sums (column mod 16, increasing) and the fixed tree; else one sum
-    if ((n & 15) == 0) {
-        float s[16];
-        for (int j = 0; j < 16; j++)
-            s[j] = 0;
-        for (int c = 0; c < n; c += 16)
-            for (int j = 0; j < 16; j++)
-                s[j] = s[j] + a[c + j] * b[c + j];
-        for (int h = 8; h >= 1; h /= 2)
-            for (int j = 0; j < h; j++)
-                s[j] = s[j] + s[j + h];
-        return s[0];
-    }
-    float s = 0;
-    for (int i = 0; i < n; i++)
-        s = s + a[i] * b[i];
-    return s;
+    // a . b as f32_rows' definition: 16 partial sums (column mod 16, increasing) and the fixed tree; else one sum.
+    // (src/ink_kern.h's rq_dot16: the same arithmetic in one zmm, the tree over its 16 lanes)
+    return rq_dot16(a, b, n);
 }
 
 INK_EXACT static void ink_rms_nw(float *o, const float *x, int n) { RQ_FP_EXACT
@@ -95,32 +81,9 @@ static void ink_softmax(float *p, int n) {
 // --------------------------------------------------------------------------------------------- a matrix's rows
 
 static void ink_dq_row(int type, const uint8_t *blk, int n, float *y) {
-    // one row of n values from its blocks (the file's layout): F32 / BF16 / Q8_0 here, the i-quants and K-quants
-    // through their dequantizers (ggml's expressions)
-    if (type == GGML_F32) {
-        memcpy(y, blk, (size_t)n * sizeof(float));
-        return;
-    }
-    if (type == GGML_BF16) {
-        for (int i = 0; i < n; i++)
-            y[i] = bf16_f32(((const uint16_t *)blk)[i]);
-        return;
-    }
-    if (type == GGML_Q8_0) {
-        for (int g = 0; g < n / 32; g++, blk += Q8_0_BLOCK) {
-            uint16_t h;
-            memcpy(&h, blk, 2);
-            float s = fp16_to_f32(h);
-            for (int i = 0; i < 32; i++)
-                y[g * 32 + i] = (int8_t)blk[2 + i] * s;
-        }
-        return;
-    }
-    if (iq_type(type)) {
-        iq_dequant_row(type, blk, n, y);
-        return;
-    }
-    kq_dequant_row(type, blk, n, y);
+    // one row of n values from its blocks (the file's layout): the vectorized dequantization of src/ink_kern.h for
+    // the formats it has a kernel for, else ggml's expression (F32 / BF16 / Q8_0 / the i-quants / the K-quants)
+    ink_dq_rows_fast(type, blk, 0, 1, n, y);
 }
 
 static inline int ink_fp_type(int type) { return type == GGML_F32 || type == GGML_BF16; }
@@ -145,39 +108,21 @@ static void ink_rows(float *out, const QuantizedTensor *w, const float *x, const
         matvec_rows(out, &a->q, a->corr, a->xf, a->c16, (QuantizedTensor *)w, k, i0, i1);
         return;
     }
-    size_t rb = ink_row_bytes(w->type, k);
-    for (int i = i0; i < i1; i++) {
-        ink_dq_row(w->type, w->b + (size_t)i * rb, k, a->f);
-        out[i] = ink_dot(a->f, x, k);
-    }
+    // (src/ink_kern.h's ink_gemv_exact: the block formats' kernels, else a row dequantized into a->f and ink_dot)
+    ink_gemv_exact(w->type, w->b, ink_row_bytes(w->type, k), k, x, 0, out, 0, 1, i0, i1, a->f);
 }
 
 static void ink_wrows(float *out, const InkW *w, const float *x, int k, int i0, int i1) {
-    // out[i] = row i of a copied F32 / BF16 weight . x (BF16 widened exactly)
+    // out[i] = row i of a copied F32 / BF16 weight . x (BF16 widened exactly, in the same dot order)
     if (w->bf16) {
         const uint16_t *h = w->p;
-        for (int i = i0; i < i1; i++) {
-            float s[16], s0 = 0;
-            if ((k & 15) == 0) {
-                for (int j = 0; j < 16; j++) s[j] = 0;
-                for (int c = 0; c < k; c += 16)
-                    for (int j = 0; j < 16; j++)
-                        s[j] = s[j] + bf16_f32(h[(size_t)i * k + c + j]) * x[c + j];
-                for (int hh = 8; hh >= 1; hh /= 2)
-                    for (int j = 0; j < hh; j++)
-                        s[j] = s[j] + s[j + hh];
-                out[i] = s[0];
-            } else {
-                for (int c = 0; c < k; c++)
-                    s0 = s0 + bf16_f32(h[(size_t)i * k + c]) * x[c];
-                out[i] = s0;
-            }
-        }
+        for (int i = i0; i < i1; i++)
+            out[i] = rq_dot16_bf16(h + (size_t)i * k, x, k);
         return;
     }
     const float *f = w->p;
     for (int i = i0; i < i1; i++)
-        out[i] = ink_dot(f + (size_t)i * k, x, k);
+        out[i] = rq_dot16(f + (size_t)i * k, x, k);
 }
 
 typedef struct InkMoeOp InkMoeOp;

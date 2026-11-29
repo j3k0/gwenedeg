@@ -209,6 +209,8 @@ enum { GV_U8, GV_I8, GV_U16, GV_I16, GV_U32, GV_I32, GV_F32, GV_BOOL, GV_STR, GV
 enum { GGML_F32 = 0, GGML_F16 = 1, GGML_Q8_0 = 8, GGML_I32 = 26, GGML_BF16 = 30 }; // tensor types (ggml numbering) used here
 #define Q8_0_BLOCK 34 // ggml block_q8_0: fp16 scale d, int8 qs[32]; value = qs[i] * d
 
+#include "ink_kern.h" // (INK.4: the exact fp32 dot and the dequantizing GEMV of the file's block formats)
+
 struct InkModel; // Inkling-2 (arch inkling2_loop): config, weights, schedule (inkling_model.h)
 struct InkScratch; // Inkling-2: the forward pass's scratch (inkling.h), kept in the context
 

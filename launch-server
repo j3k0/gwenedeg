@@ -62,6 +62,23 @@ elif [ "$CONFIG" = "nariq" ]; then
   NAME=qwen3.8-27b-nariq
   KV_CACHE_TYPE=q8-dot
   SPEC_ARGS="--draft models/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf"
+elif [ "$CONFIG" = "inkling" ]; then
+  # ISTA-DASLab Inkling-2-Mini GSQ-RCO IQ3_S (11.4 GB, arch inkling2_loop: the looped MoE, 48 layer applications; its
+  # own chat template / reply parser: src/chat_ink.c). No draft model, and no --kv-disk / --admit chunk: a saved
+  # sequence has no Inkling conv state yet (serve refuses them). Decode is still the reference-speed forward
+  # (INK.4's speed work is separate), so keep --parallel small; 48 applications per token need ~3.3 GiB RSS at -c 64.
+  MODEL=models/Inkling-2-Mini-GSQ-RCO-GGUF/Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf
+  NAME=inkling-2-mini
+  KV_CACHE_TYPE=f16
+  SPEC_ARGS=""
+  EXTRA_ARGS=""
+  CONTEXT=4096
+  PARALLEL=2
+  ADMIT=worst
+  KV_DISK=""
+  KV_DISK_MAX=""
+  KV_DISK_FREE=""
+  BIND_PORT=8419
 else
   echo "Usage: $0 <config>"
   echo "Config:"
@@ -71,6 +88,7 @@ else
   echo "- qwopus"
   echo "- ista-iq3s"
   echo "- nariq"
+  echo "- inkling"
   echo "Env: KV=<type> overrides the KV cache type (q8-dot, q4-dot, q4k4-dot, ...); PAR=<n> the parallel requests; ADMIT_MODE=worst|bound|chunk the admission"
   exit 2
 fi
@@ -86,14 +104,18 @@ if [ "$ADMIT" = worst ]; then SLOTS=$PARALLEL; else SLOTS=$((PARALLEL + 2)); fi
 
 # /gwenedeg serve $MODEL -c 98304 -k bf16-dot --draft $DRAFT_MODEL --slots 2 --parallel 2 --checkpoints 3 --spec-calibrate 32768 --timeout 0 --port $BIND_PORT --host $BIND_HOST --name qwen3.8-27b
 
-mkdir -p "$KV_DISK"
+KV_ARGS=""
+if [ -n "$KV_DISK" ]; then
+  mkdir -p "$KV_DISK"
+  KV_ARGS="--kv-disk $KV_DISK --kv-disk-max $KV_DISK_MAX --kv-disk-free $KV_DISK_FREE"
+fi
 ./gwenedeg serve "$MODEL" \
   --ctx "$CONTEXT" \
   --timeout 0 \
   $SPEC_ARGS $EXTRA_ARGS \
   -k "$KV_CACHE_TYPE" \
   --slots $SLOTS --parallel $PARALLEL --admit "$ADMIT" \
-  --kv-disk "$KV_DISK" --kv-disk-max "$KV_DISK_MAX" --kv-disk-free "$KV_DISK_FREE" \
+  $KV_ARGS \
   --port "$BIND_PORT" --host "$BIND_HOST" \
   --name "$NAME"
 

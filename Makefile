@@ -31,7 +31,7 @@ HDR = $(wildcard src/*.h)
 Q8  = models/Qwen3-0.6B-q8.bin
 B   = build
 
-.PHONY: all debug generic clean test test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq-gemm-test iq64-test moe-test moe-bench ink-moe-test v4h-bench flat-bench api-test tools-test ink-chat-test ink-load-test ink-parse-test ink-serve-check ink-api-test ink-shape-test bench-batch bench-verify long-ctx bench-long bench-mtp ink-bench spec-sweep teacher-force mem-probe bf16dp-test FORCE
+.PHONY: all debug generic clean test test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq3s-avx2-test iq-gemm-test iq64-test moe-test moe-bench ink-moe-test v4h-bench flat-bench api-test tools-test ink-chat-test ink-load-test ink-parse-test ink-serve-check ink-api-test ink-shape-test bench-batch bench-verify long-ctx bench-long bench-mtp ink-bench spec-sweep teacher-force mem-probe bf16dp-test FORCE
 
 all: gwenedeg
 
@@ -233,6 +233,14 @@ iq-neon-test: tests/kernels/iq_neon_test.c src/kernels_neon.h src/iquants.h src/
 # bit-identical (tests/kernels/iq_repack_test -b [k]: single-thread ns per weight, base vs repacked)
 iq-repack-test: tests/kernels/iq_repack_test.c src/kernels_avx512.h src/iquants.h src/iq_grids.h src/kquants.h
 	$(CC) $(CFLAGS) $< -o tests/kernels/iq_repack_test && tests/kernels/iq_repack_test
+
+# AVX2 + F16C IQ3_S / IQ3_S_R kernels (iquants.h, ink_kern.h) vs the generic definitions, built with -march=znver2
+# so AVX2 is exercised even on AVX-512 hosts (build/iq3s_avx2_test -b [k]: single-thread ns/weight benchmark)
+$(B)/iq3s_avx2_test: tests/kernels/iq3s_avx2_test.c src/iquants.h src/ink_kern.h src/iq_grids.h src/kquants.h
+	@mkdir -p $(@D)
+	$(CC) -Ofast -march=znver2 $(CPPFLAGS) $< $(LDLIBS) -o $@
+iq3s-avx2-test: $(B)/iq3s_avx2_test
+	$(B)/iq3s_avx2_test
 
 # the prefill GEMM of Q2_K and the i-quants (iquants.h: iqx_gemm_item) vs iq_rows and iq_dot, AVX-512 build, on random
 # blocks: bit-identical (tests/kernels/iq_gemm_test -b [TYPES [NB [D [K]]]]: the micro-benchmark, OMP_NUM_THREADS threads)

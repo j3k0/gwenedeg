@@ -1122,6 +1122,9 @@ static inline void kqf_rows(int type, float *out, size_t ldo, const int8_t *xq, 
     // kernel yet, PLAN-A256 stage A256.3)
 #ifdef GWENEDEG_KQF
     kqf512_rows(type, out, ldo, xq, ldx, xs, c16, nb, kp, k, rb0, rb1, pf);
+#elif defined(GWENEDEG_KQ2)
+    (void)c16; (void)pf;
+    kq2f_rows(type, out, ldo, xq, ldx, xs, nb, kp, k, rb0, rb1);
 #else
     (void)c16; (void)pf;
     size_t bstride = (size_t)(k / QK_K) * kq_sb_bytes(type), ldxs = ldx / 32;
@@ -1425,13 +1428,17 @@ NO_FP_CONTRACT static void gemm_item(const Gemm *g, int it, uint8_t *scr, const 
         kqf_rows(w->type, jb->out, jb->ldo, x->q, ldx, x->s, g->c16, nb, w->kp, k, i, i + 1, g->pf);
         return;
     }
-    if (w->kp) { // K-quants, generic: one 16-row block over all rows, KQ_NC rows per kq_dot call
+    if (w->kp) { // K-quants: one 16-row block over all rows (AVX2: kq2_rows up to KQ2_NCW; generic: KQ_NC rows per kq_dot)
+#ifdef GWENEDEG_KQ2
+        kq2_rows(w->type, jb->out, jb->ldo, x->q, ldx, x->s, g->xf, nb, w->kp, k, i, i + 1);
+#else
         const uint8_t *wb = w->kp + (size_t)i * (k / QK_K) * kq_sb_bytes(w->type);
         for (int b = 0; b < nb; b += KQ_NC) {
             int nc = nb - b < KQ_NC ? nb - b : KQ_NC;
             kq_dot(w->type, jb->out + (size_t)b * jb->ldo + i * KQ_ROWS, jb->ldo, wb, k, nc, x->q + (size_t)b * ldx, ldx,
                    x->s + (size_t)b * ldx / GS, ldx / GS, g->xf + (size_t)b * ng, ng);
         }
+#endif
         return;
     }
     // Q8_0, generic: MB_ROWS weight rows (in L1) over all activation rows
@@ -3516,6 +3523,13 @@ static void rows_mm(const RqCtx *c, QuantizedTensor *w, float *out, int ldo, Qua
         (w->act256 ? iqf_rows : iq_rows)(w->type, out, ldo, x->q, ldx, x->s, c16, nb, w->kp, k, i0 / 16, i1 / 16);
         return;
     }
+#ifdef GWENEDEG_KQ2
+    if (w->kp) {
+        if (w->act256) kq2f_rows(w->type, out, ldo, x->q, ldx, x->s, nb, w->kp, k, i0 / 16, i1 / 16);
+        else kq2_rows(w->type, out, ldo, x->q, ldx, x->s, xf, nb, w->kp, k, i0 / 16, i1 / 16);
+        return;
+    }
+#endif
 #ifdef GWENEDEG_SMB
     if (w->kp && w->act256) { // (--act256: kqf_dot's definition)
         kqf_rows(w->type, out, ldo, x->q, ldx, x->s, c16, nb, w->kp, k, i0 / 16, i1 / 16, c->smb_pf);

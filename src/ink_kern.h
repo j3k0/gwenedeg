@@ -109,6 +109,45 @@ static inline float rq_dot16_bf16(const uint16_t *a, const float *x, int n) {
         acc = _mm512_fmadd_ps(inkk_bf16x16(a + c), _mm512_loadu_ps(x + c), acc);
     return inkk_red(acc);
 }
+#elif defined(__AVX2__) && defined(__FMA__) && defined(__F16C__) && !defined(GWENEDEG_GENERIC)
+#include <immintrin.h>
+
+static inline float inkk_red2(__m256 lo, __m256 hi) {
+    // exact same 16-lane reduction tree as inkk_red / rq_dot16_gen: s[j] += s[j + 8], +4, +2, +1
+    __m256 s8 = _mm256_add_ps(lo, hi);
+    __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(s8), _mm256_extractf128_ps(s8, 1));
+    __m128 s2 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+    return _mm_cvtss_f32(_mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1)));
+}
+
+static inline __m256 inkk_bf16x8(const uint16_t *h) {
+    return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)h)), 16));
+}
+
+static inline float rq_dot16(const float *a, const float *x, int n) {
+    if (n & 15) return rq_dot16_gen(a, x, n);
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    for (int c = 0; c < n; c += 16) {
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + c), _mm256_loadu_ps(x + c), a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + c + 8), _mm256_loadu_ps(x + c + 8), a1);
+    }
+    return inkk_red2(a0, a1);
+}
+
+static inline float rq_dot16_bf16(const uint16_t *a, const float *x, int n) {
+    if (n & 15) {
+        float s = 0;
+        for (int i = 0; i < n; i++)
+            s = fmaf(bf16_f32(a[i]), x[i], s);
+        return s;
+    }
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+    for (int c = 0; c < n; c += 16) {
+        a0 = _mm256_fmadd_ps(inkk_bf16x8(a + c), _mm256_loadu_ps(x + c), a0);
+        a1 = _mm256_fmadd_ps(inkk_bf16x8(a + c + 8), _mm256_loadu_ps(x + c + 8), a1);
+    }
+    return inkk_red2(a0, a1);
+}
 #else
 static inline float rq_dot16(const float *a, const float *x, int n) { return rq_dot16_gen(a, x, n); }
 
@@ -539,7 +578,316 @@ INKK_ALL_BOTH(iq2_xs, INKK_GRP_IQ2_XS)
 INKK_ALL_BOTH(iq2_s, INKK_GRP_IQ2_S)
 INKK_ALL_BOTH(iq3_xxs, INKK_GRP_IQ3_XXS)
 INKK_ALL_BOTH(iq3_s, INKK_GRP_IQ3_S)
-#endif // __AVX512F__
+#elif defined(__AVX2__) && defined(__FMA__) && defined(__F16C__) && !defined(GWENEDEG_GENERIC)
+
+static inline __m256i inkk2_u8x8(const uint8_t *p) { return _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)p)); }
+static inline __m256i inkk2_s8x8(const uint8_t *p) { return _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)p)); }
+
+static inline __m256 inkk_sign8(__m256 v, unsigned sg8) {
+    const __m256i sh = _mm256_set_epi32(24, 25, 26, 27, 28, 29, 30, 31);
+    __m256i sm = _mm256_and_si256(_mm256_sllv_epi32(_mm256_set1_epi32((int)sg8), sh),
+                                  _mm256_set1_epi32((int)0x80000000u));
+    return _mm256_xor_ps(v, _mm256_castsi256_ps(sm));
+}
+
+static inline __m256 inkk2_g8(uint64_t g, float dv, unsigned sg8) {
+    __m128i v = _mm_cvtsi64_si128((long long)g);
+    return inkk_sign8(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(v)), _mm256_set1_ps(dv)), sg8);
+}
+
+static inline __m256 inkk2_g44(uint64_t a1, uint64_t a2, float dv, unsigned sg8) {
+    uint64_t g = (a1 & 0xffffffffu) | (a2 << 32);
+    return inkk2_g8(g, dv, sg8);
+}
+
+static inline __m256 inkk2_s8(uint64_t g, float dl, float delta) {
+    __m128i v = _mm_cvtsi64_si128((long long)g);
+    return _mm256_mul_ps(_mm256_add_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(v)), _mm256_set1_ps(delta)),
+                         _mm256_set1_ps(dl));
+}
+
+#define INKK2_GRP_Q8_0(row, c, v0, v1, v2, v3)                                                              \
+    do {                                                                                                    \
+        const uint8_t *b_ = (row) + (size_t)((c) >> 5) * Q8_0_BLOCK;                                        \
+        __m256 dv_ = _mm256_set1_ps(inkk_f16(kq_u16(b_)));                                                  \
+        (v0) = _mm256_mul_ps(_mm256_cvtepi32_ps(inkk2_s8x8(b_ + 2)), dv_);                                  \
+        (v1) = _mm256_mul_ps(_mm256_cvtepi32_ps(inkk2_s8x8(b_ + 10)), dv_);                                 \
+        (v2) = _mm256_mul_ps(_mm256_cvtepi32_ps(inkk2_s8x8(b_ + 18)), dv_);                                 \
+        (v3) = _mm256_mul_ps(_mm256_cvtepi32_ps(inkk2_s8x8(b_ + 26)), dv_);                                 \
+    } while (0)
+
+#define INKK2_NIB(p, v0, v1, v2, v3, dv)                                                                    \
+    do {                                                                                                    \
+        __m128i t_ = _mm_loadu_si128((const __m128i *)((p) + 2));                                           \
+        __m128i tab_ = _mm_loadu_si128((const __m128i *)kvalues_iq4nl);                                     \
+        __m128i lo_ = _mm_shuffle_epi8(tab_, _mm_and_si128(t_, _mm_set1_epi8(15)));                         \
+        __m128i hi_ = _mm_shuffle_epi8(tab_, _mm_and_si128(_mm_srli_epi16(t_, 4), _mm_set1_epi8(15)));      \
+        (v0) = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo_)), (dv));                          \
+        (v1) = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo_, 8))), (dv));       \
+        (v2) = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_)), (dv));                          \
+        (v3) = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi_, 8))), (dv));       \
+    } while (0)
+
+#define INKK2_GRP_IQ4_NL(row, c, v0, v1, v2, v3)                                                            \
+    do {                                                                                                    \
+        const uint8_t *b_ = (row) + (size_t)((c) >> 5) * 18;                                                \
+        __m256 dv_ = _mm256_set1_ps(inkk_f16(kq_u16(b_)));                                                  \
+        INKK2_NIB(b_, v0, v1, v2, v3, dv_);                                                                 \
+    } while (0)
+
+#define INKK2_GRP_IQ4_XS(row, c, v0, v1, v2, v3)                                                            \
+    do {                                                                                                    \
+        const uint8_t *sb_ = (row) + (size_t)((c) / QK_K) * 136;                                            \
+        int ib_ = ((c) >> 5) % 8;                                                                           \
+        int ls_ = ((sb_[4 + ib_ / 2] >> (4 * (ib_ % 2))) & 15) | ((kq_u16(sb_ + 2) >> (2 * ib_)) & 3) << 4; \
+        __m256 dv_ = _mm256_set1_ps(inkk_f16(kq_u16(sb_)) * (float)(ls_ - 32));                             \
+        INKK2_NIB(sb_ + 8 + 16 * ib_ - 2, v0, v1, v2, v3, dv_);                                             \
+    } while (0)
+
+#define INKK2_GRP_Q2_0(row, c, v0, v1, v2, v3)                                                              \
+    do {                                                                                                    \
+        const uint8_t *b_ = (row) + (size_t)((c) / 64) * 18;                                                \
+        __m256 dv_ = _mm256_set1_ps(inkk_f16(kq_u16(b_)));                                                  \
+        const uint8_t *qs_ = b_ + 2 + 8 * (((c) % 64) / 32);                                                \
+        const __m256i sh_ = _mm256_set_epi32(6, 4, 2, 0, 6, 4, 2, 0);                                       \
+        const __m256i three_ = _mm256_set1_epi32(3), one_ = _mm256_set1_epi32(1);                           \
+        __m256i b0_ = _mm256_set_epi32(qs_[1], qs_[1], qs_[1], qs_[1], qs_[0], qs_[0], qs_[0], qs_[0]);     \
+        __m256i b1_ = _mm256_set_epi32(qs_[3], qs_[3], qs_[3], qs_[3], qs_[2], qs_[2], qs_[2], qs_[2]);     \
+        __m256i b2_ = _mm256_set_epi32(qs_[5], qs_[5], qs_[5], qs_[5], qs_[4], qs_[4], qs_[4], qs_[4]);     \
+        __m256i b3_ = _mm256_set_epi32(qs_[7], qs_[7], qs_[7], qs_[7], qs_[6], qs_[6], qs_[6], qs_[6]);     \
+        (v0) = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_and_si256(_mm256_srlv_epi32(b0_, sh_), three_), one_)), dv_); \
+        (v1) = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_and_si256(_mm256_srlv_epi32(b1_, sh_), three_), one_)), dv_); \
+        (v2) = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_and_si256(_mm256_srlv_epi32(b2_, sh_), three_), one_)), dv_); \
+        (v3) = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_and_si256(_mm256_srlv_epi32(b3_, sh_), three_), one_)), dv_); \
+    } while (0)
+
+#define INKK2_K45(row, c, v0, v1, v2, v3, q5)                                                               \
+    do {                                                                                                    \
+        const uint8_t *sb_ = (row) + (size_t)((c) / QK_K) * ((q5) ? Q5_K_BLOCK : Q4_K_BLOCK);               \
+        int j_ = ((c) >> 5) % 8, sc_, m_;                                                                   \
+        q4k_scale_min(sb_ + 4, j_, &sc_, &m_);                                                              \
+        __m256 dv_ = _mm256_set1_ps(inkk_f16(kq_u16(sb_)) * (float)sc_);                                    \
+        __m256 mv_ = _mm256_set1_ps(inkk_f16(kq_u16(sb_ + 2)) * (float)m_);                                 \
+        const uint8_t *qs_ = sb_ + ((q5) ? 48 : 16) + 32 * (j_ / 2);                                        \
+        __m256i a0_ = inkk2_u8x8(qs_), a1_ = inkk2_u8x8(qs_ + 8), a2_ = inkk2_u8x8(qs_ + 16), a3_ = inkk2_u8x8(qs_ + 24); \
+        if (j_ & 1) {                                                                                       \
+            a0_ = _mm256_srli_epi32(a0_, 4); a1_ = _mm256_srli_epi32(a1_, 4);                               \
+            a2_ = _mm256_srli_epi32(a2_, 4); a3_ = _mm256_srli_epi32(a3_, 4);                               \
+        }                                                                                                   \
+        const __m256i m15_ = _mm256_set1_epi32(15);                                                         \
+        a0_ = _mm256_and_si256(a0_, m15_); a1_ = _mm256_and_si256(a1_, m15_);                               \
+        a2_ = _mm256_and_si256(a2_, m15_); a3_ = _mm256_and_si256(a3_, m15_);                               \
+        if (q5) {                                                                                           \
+            const __m256i m1_ = _mm256_set1_epi32(1);                                                       \
+            a0_ = _mm256_or_si256(a0_, _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(inkk2_u8x8(sb_ + 16), j_), m1_), 4)); \
+            a1_ = _mm256_or_si256(a1_, _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(inkk2_u8x8(sb_ + 24), j_), m1_), 4)); \
+            a2_ = _mm256_or_si256(a2_, _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(inkk2_u8x8(sb_ + 32), j_), m1_), 4)); \
+            a3_ = _mm256_or_si256(a3_, _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(inkk2_u8x8(sb_ + 40), j_), m1_), 4)); \
+        }                                                                                                   \
+        (v0) = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(a0_), dv_), mv_);                             \
+        (v1) = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(a1_), dv_), mv_);                             \
+        (v2) = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(a2_), dv_), mv_);                             \
+        (v3) = _mm256_sub_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(a3_), dv_), mv_);                             \
+    } while (0)
+
+#define INKK2_GRP_Q4_K(row, c, v0, v1, v2, v3) INKK2_K45(row, c, v0, v1, v2, v3, 0)
+#define INKK2_GRP_Q5_K(row, c, v0, v1, v2, v3) INKK2_K45(row, c, v0, v1, v2, v3, 1)
+
+#define INKK2_GRP_Q6_K(row, c, v0, v1, v2, v3)                                                              \
+    do {                                                                                                    \
+        const uint8_t *sb_ = (row) + (size_t)((c) / QK_K) * Q6_K_BLOCK;                                     \
+        int j_ = ((c) >> 5) % 8, n_ = j_ / 4, p_ = j_ % 4;                                                  \
+        const uint8_t *ql_ = sb_ + 64 * n_ + 32 * (p_ & 1);                                                 \
+        __m256i lo0_ = inkk2_u8x8(ql_), lo1_ = inkk2_u8x8(ql_ + 8), lo2_ = inkk2_u8x8(ql_ + 16), lo3_ = inkk2_u8x8(ql_ + 24); \
+        if (p_ >> 1) {                                                                                      \
+            lo0_ = _mm256_srli_epi32(lo0_, 4); lo1_ = _mm256_srli_epi32(lo1_, 4);                           \
+            lo2_ = _mm256_srli_epi32(lo2_, 4); lo3_ = _mm256_srli_epi32(lo3_, 4);                           \
+        }                                                                                                   \
+        const __m256i m15_ = _mm256_set1_epi32(15), m3_ = _mm256_set1_epi32(3), c32_ = _mm256_set1_epi32(32); \
+        lo0_ = _mm256_and_si256(lo0_, m15_); lo1_ = _mm256_and_si256(lo1_, m15_);                           \
+        lo2_ = _mm256_and_si256(lo2_, m15_); lo3_ = _mm256_and_si256(lo3_, m15_);                           \
+        const uint8_t *qh_ = sb_ + 128 + 32 * n_;                                                           \
+        __m256i q0_ = _mm256_or_si256(lo0_, _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(inkk2_u8x8(qh_), 2 * p_), m3_), 4)); \
+        __m256i q1_ = _mm256_or_si256(lo1_, _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(inkk2_u8x8(qh_ + 8), 2 * p_), m3_), 4)); \
+        __m256i q2_ = _mm256_or_si256(lo2_, _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(inkk2_u8x8(qh_ + 16), 2 * p_), m3_), 4)); \
+        __m256i q3_ = _mm256_or_si256(lo3_, _mm256_slli_epi32(_mm256_and_si256(_mm256_srli_epi32(inkk2_u8x8(qh_ + 24), 2 * p_), m3_), 4)); \
+        __m256 d_ = _mm256_set1_ps(inkk_f16(kq_u16(sb_ + 208)));                                            \
+        __m256 s0_ = _mm256_mul_ps(d_, _mm256_set1_ps((float)(int8_t)sb_[192 + 2 * j_]));                   \
+        __m256 s1_ = _mm256_mul_ps(d_, _mm256_set1_ps((float)(int8_t)sb_[192 + 2 * j_ + 1]));               \
+        (v0) = _mm256_mul_ps(s0_, _mm256_cvtepi32_ps(_mm256_sub_epi32(q0_, c32_)));                         \
+        (v1) = _mm256_mul_ps(s0_, _mm256_cvtepi32_ps(_mm256_sub_epi32(q1_, c32_)));                         \
+        (v2) = _mm256_mul_ps(s1_, _mm256_cvtepi32_ps(_mm256_sub_epi32(q2_, c32_)));                         \
+        (v3) = _mm256_mul_ps(s1_, _mm256_cvtepi32_ps(_mm256_sub_epi32(q3_, c32_)));                         \
+    } while (0)
+
+#define INKK2_GRP_IQ1_S(row, c, v0, v1, v2, v3)                                                             \
+    do {                                                                                                    \
+        const uint8_t *sb_ = (row) + (size_t)((c) / QK_K) * 50;                                             \
+        int ib_ = ((c) >> 5) % 8;                                                                           \
+        int qh_ = kq_u16(sb_ + 34 + 2 * ib_);                                                               \
+        float dl_ = inkk_f16(kq_u16(sb_)) * (2.0f * (float)((qh_ >> 12) & 7) + 1.0f);                       \
+        float dt_ = (qh_ & 0x8000) ? -0.125f : 0.125f;                                                      \
+        const uint8_t *g_ = sb_ + 2 + 4 * ib_;                                                              \
+        (v0) = inkk2_s8(iq1s_grid[g_[0] | (((qh_ >> 0) & 7) << 8)], dl_, dt_);                              \
+        (v1) = inkk2_s8(iq1s_grid[g_[1] | (((qh_ >> 3) & 7) << 8)], dl_, dt_);                              \
+        (v2) = inkk2_s8(iq1s_grid[g_[2] | (((qh_ >> 6) & 7) << 8)], dl_, dt_);                              \
+        (v3) = inkk2_s8(iq1s_grid[g_[3] | (((qh_ >> 9) & 7) << 8)], dl_, dt_);                              \
+    } while (0)
+
+#define INKK2_GRP_IQ2_XXS(row, c, v0, v1, v2, v3)                                                           \
+    do {                                                                                                    \
+        const uint8_t *sb_ = (row) + (size_t)((c) / QK_K) * 66;                                             \
+        int ib_ = ((c) >> 5) % 8;                                                                           \
+        uint32_t a0_ = iq_u32(sb_ + 2 + 8 * ib_), a1_ = iq_u32(sb_ + 6 + 8 * ib_);                          \
+        float db_ = inkk_f16(kq_u16(sb_)) * (0.5f + (float)(a1_ >> 28)) * 0.25f;                            \
+        (v0) = inkk2_g8(iq2xxs_grid[a0_ & 255], db_, iq_ksigns(a1_ & 127));                                 \
+        (v1) = inkk2_g8(iq2xxs_grid[(a0_ >> 8) & 255], db_, iq_ksigns((a1_ >> 7) & 127));                   \
+        (v2) = inkk2_g8(iq2xxs_grid[(a0_ >> 16) & 255], db_, iq_ksigns((a1_ >> 14) & 127));                 \
+        (v3) = inkk2_g8(iq2xxs_grid[(a0_ >> 24) & 255], db_, iq_ksigns((a1_ >> 21) & 127));                 \
+    } while (0)
+
+#define INKK2_GRP_IQ2_XS(row, c, v0, v1, v2, v3)                                                            \
+    do {                                                                                                    \
+        const uint8_t *sb_ = (row) + (size_t)((c) / QK_K) * 74;                                             \
+        int ib_ = ((c) >> 5) % 8;                                                                           \
+        float d_ = inkk_f16(kq_u16(sb_));                                                                   \
+        float dl0_ = d_ * (0.5f + (float)(sb_[66 + ib_] & 15)) * 0.25f;                                     \
+        float dl1_ = d_ * (0.5f + (float)((sb_[66 + ib_] >> 4) & 15)) * 0.25f;                              \
+        uint16_t q0_ = kq_u16(sb_ + 2 + 2 * (4 * ib_ + 0)), q1_ = kq_u16(sb_ + 2 + 2 * (4 * ib_ + 1));      \
+        uint16_t q2_ = kq_u16(sb_ + 2 + 2 * (4 * ib_ + 2)), q3_ = kq_u16(sb_ + 2 + 2 * (4 * ib_ + 3));      \
+        (v0) = inkk2_g8(iq2xs_grid[q0_ & 511], dl0_, iq_ksigns(q0_ >> 9));                                  \
+        (v1) = inkk2_g8(iq2xs_grid[q1_ & 511], dl0_, iq_ksigns(q1_ >> 9));                                  \
+        (v2) = inkk2_g8(iq2xs_grid[q2_ & 511], dl1_, iq_ksigns(q2_ >> 9));                                  \
+        (v3) = inkk2_g8(iq2xs_grid[q3_ & 511], dl1_, iq_ksigns(q3_ >> 9));                                  \
+    } while (0)
+
+#define INKK2_GRP_IQ2_S(row, c, v0, v1, v2, v3)                                                             \
+    do {                                                                                                    \
+        const uint8_t *sb_ = (row) + (size_t)((c) / QK_K) * 82;                                             \
+        int ib_ = ((c) >> 5) % 8;                                                                           \
+        float d_ = inkk_f16(kq_u16(sb_));                                                                   \
+        float dl0_ = d_ * (0.5f + (float)(sb_[74 + ib_] & 15)) * 0.25f;                                     \
+        float dl1_ = d_ * (0.5f + (float)((sb_[74 + ib_] >> 4) & 15)) * 0.25f;                              \
+        int hb_ = sb_[66 + ib_], b0_ = 2 + 4 * ib_;                                                         \
+        (v0) = inkk2_g8(iq2s_grid[sb_[b0_ + 0] | ((hb_ << 8) & 0x300)], dl0_, sb_[34 + 4 * ib_ + 0]);       \
+        (v1) = inkk2_g8(iq2s_grid[sb_[b0_ + 1] | ((hb_ << 6) & 0x300)], dl0_, sb_[34 + 4 * ib_ + 1]);       \
+        (v2) = inkk2_g8(iq2s_grid[sb_[b0_ + 2] | ((hb_ << 4) & 0x300)], dl1_, sb_[34 + 4 * ib_ + 2]);       \
+        (v3) = inkk2_g8(iq2s_grid[sb_[b0_ + 3] | ((hb_ << 2) & 0x300)], dl1_, sb_[34 + 4 * ib_ + 3]);       \
+    } while (0)
+
+#define INKK2_GRP_IQ3_XXS(row, c, v0, v1, v2, v3)                                                           \
+    do {                                                                                                    \
+        const uint8_t *sb_ = (row) + (size_t)((c) / QK_K) * 98;                                             \
+        int ib_ = ((c) >> 5) % 8;                                                                           \
+        uint32_t a_ = iq_u32(sb_ + 66 + 4 * ib_);                                                           \
+        float db_ = inkk_f16(kq_u16(sb_)) * (0.5f + (float)(a_ >> 28)) * 0.5f;                              \
+        const uint8_t *g_ = sb_ + 2 + 8 * ib_;                                                              \
+        (v0) = inkk2_g44(iq3xxs_grid[g_[0]], iq3xxs_grid[g_[1]], db_, iq_ksigns(a_ & 127));                 \
+        (v1) = inkk2_g44(iq3xxs_grid[g_[2]], iq3xxs_grid[g_[3]], db_, iq_ksigns((a_ >> 7) & 127));          \
+        (v2) = inkk2_g44(iq3xxs_grid[g_[4]], iq3xxs_grid[g_[5]], db_, iq_ksigns((a_ >> 14) & 127));         \
+        (v3) = inkk2_g44(iq3xxs_grid[g_[6]], iq3xxs_grid[g_[7]], db_, iq_ksigns((a_ >> 21) & 127));         \
+    } while (0)
+
+#define INKK2_GRP_IQ3_S(row, c, v0, v1, v2, v3)                                                             \
+    do {                                                                                                    \
+        const uint8_t *sb_ = (row) + (size_t)((c) / QK_K) * 110;                                            \
+        int ib_ = ((c) >> 5) % 8;                                                                           \
+        __m256 dbv_ = _mm256_set1_ps(inkk_f16(kq_u16(sb_)) *                                                \
+                                     (1.0f + 2.0f * (float)((sb_[106 + ib_ / 2] >> (4 * (ib_ % 2))) & 15))); \
+        const __m256i sh_ = _mm256_set_epi32(7, 6, 5, 4, 3, 2, 1, 0);                                       \
+        __m256i ix_ = _mm256_cvtepu8_epi32(_mm_loadl_epi64((const __m128i *)(sb_ + 2 + 8 * ib_)));          \
+        ix_ = _mm256_or_si256(ix_, _mm256_slli_epi32(                                                       \
+                  _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32(sb_[66 + ib_]), sh_),                \
+                                   _mm256_set1_epi32(1)), 8));                                              \
+        __m256i gv_ = _mm256_i32gather_epi32((const int *)iq3s_grid, ix_, 4);                               \
+        unsigned sg_ = iq_u32(sb_ + 74 + 4 * ib_);                                                          \
+        __m128i lo_ = _mm256_castsi256_si128(gv_), hi_ = _mm256_extracti128_si256(gv_, 1);                  \
+        (v0) = inkk_sign8(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(lo_)), dbv_), sg_ & 0xff);  \
+        (v1) = inkk_sign8(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(lo_, 8))), dbv_), (sg_ >> 8) & 0xff); \
+        (v2) = inkk_sign8(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(hi_)), dbv_), (sg_ >> 16) & 0xff); \
+        (v3) = inkk_sign8(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(_mm_srli_si128(hi_, 8))), dbv_), sg_ >> 24); \
+    } while (0)
+
+#define INKK2_ALL(NAME, GRP)                                                                                \
+    static void inkk_gemv_##NAME##_1(const uint8_t *wb, size_t rb, int k, const float *x, int ldx,          \
+                                     float *out, int ldo, int i0, int i1) {                                 \
+        (void)ldx; (void)ldo;                                                                               \
+        for (int i = i0; i < i1; i++) {                                                                     \
+            const uint8_t *row = wb + (size_t)i * rb;                                                       \
+            __builtin_prefetch(row + rb, 0, 3);                                                             \
+            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();                                      \
+            for (int c = 0; c < k; c += 32) {                                                               \
+                __m256 v0, v1, v2, v3;                                                                      \
+                GRP(row, c, v0, v1, v2, v3);                                                                \
+                a0 = _mm256_fmadd_ps(v0, _mm256_loadu_ps(x + c), a0);                                       \
+                a1 = _mm256_fmadd_ps(v1, _mm256_loadu_ps(x + c + 8), a1);                                   \
+                a0 = _mm256_fmadd_ps(v2, _mm256_loadu_ps(x + c + 16), a0);                                  \
+                a1 = _mm256_fmadd_ps(v3, _mm256_loadu_ps(x + c + 24), a1);                                  \
+            }                                                                                               \
+            out[i] = inkk_red2(a0, a1);                                                                     \
+        }                                                                                                   \
+    }                                                                                                       \
+    static void inkk_gemv_##NAME##_4(const uint8_t *wb, size_t rb, int k, const float *x, int ldx,          \
+                                     float *out, int ldo, int i0, int i1) {                                 \
+        for (int i = i0; i < i1; i++) {                                                                     \
+            const uint8_t *row = wb + (size_t)i * rb;                                                       \
+            __m256 a0 = _mm256_setzero_ps(), b0 = a0, a1 = a0, b1 = a0, a2 = a0, b2 = a0, a3 = a0, b3 = a0; \
+            for (int c = 0; c < k; c += 32) {                                                               \
+                __m256 v0, v1, v2, v3;                                                                      \
+                GRP(row, c, v0, v1, v2, v3);                                                                \
+                const float *x0 = x + c, *x1 = x0 + ldx, *x2 = x1 + ldx, *x3 = x2 + ldx;                    \
+                a0 = _mm256_fmadd_ps(v0, _mm256_loadu_ps(x0), a0);                                          \
+                a1 = _mm256_fmadd_ps(v0, _mm256_loadu_ps(x1), a1);                                          \
+                a2 = _mm256_fmadd_ps(v0, _mm256_loadu_ps(x2), a2);                                          \
+                a3 = _mm256_fmadd_ps(v0, _mm256_loadu_ps(x3), a3);                                          \
+                b0 = _mm256_fmadd_ps(v1, _mm256_loadu_ps(x0 + 8), b0);                                      \
+                b1 = _mm256_fmadd_ps(v1, _mm256_loadu_ps(x1 + 8), b1);                                      \
+                b2 = _mm256_fmadd_ps(v1, _mm256_loadu_ps(x2 + 8), b2);                                      \
+                b3 = _mm256_fmadd_ps(v1, _mm256_loadu_ps(x3 + 8), b3);                                      \
+                a0 = _mm256_fmadd_ps(v2, _mm256_loadu_ps(x0 + 16), a0);                                     \
+                a1 = _mm256_fmadd_ps(v2, _mm256_loadu_ps(x1 + 16), a1);                                     \
+                a2 = _mm256_fmadd_ps(v2, _mm256_loadu_ps(x2 + 16), a2);                                     \
+                a3 = _mm256_fmadd_ps(v2, _mm256_loadu_ps(x3 + 16), a3);                                     \
+                b0 = _mm256_fmadd_ps(v3, _mm256_loadu_ps(x0 + 24), b0);                                     \
+                b1 = _mm256_fmadd_ps(v3, _mm256_loadu_ps(x1 + 24), b1);                                     \
+                b2 = _mm256_fmadd_ps(v3, _mm256_loadu_ps(x2 + 24), b2);                                     \
+                b3 = _mm256_fmadd_ps(v3, _mm256_loadu_ps(x3 + 24), b3);                                     \
+            }                                                                                               \
+            out[i] = inkk_red2(a0, b0);                                                                     \
+            out[(size_t)ldo + i] = inkk_red2(a1, b1);                                                       \
+            out[(size_t)2 * ldo + i] = inkk_red2(a2, b2);                                                   \
+            out[(size_t)3 * ldo + i] = inkk_red2(a3, b3);                                                   \
+        }                                                                                                   \
+    }                                                                                                       \
+    static void inkk_dq_##NAME(const uint8_t *wb, size_t rb, int k, int i0, int i1, float *y) {             \
+        for (int i = i0; i < i1; i++) {                                                                     \
+            const uint8_t *row = wb + (size_t)i * rb;                                                       \
+            float *o = y + (size_t)(i - i0) * k;                                                            \
+            for (int c = 0; c < k; c += 32) {                                                               \
+                __m256 v0, v1, v2, v3;                                                                      \
+                GRP(row, c, v0, v1, v2, v3);                                                                \
+                _mm256_storeu_ps(o + c, v0);                                                                \
+                _mm256_storeu_ps(o + c + 8, v1);                                                            \
+                _mm256_storeu_ps(o + c + 16, v2);                                                           \
+                _mm256_storeu_ps(o + c + 24, v3);                                                           \
+            }                                                                                               \
+        }                                                                                                   \
+    }
+
+INKK2_ALL(q8_0, INKK2_GRP_Q8_0)
+INKK2_ALL(iq4_nl, INKK2_GRP_IQ4_NL)
+INKK2_ALL(iq4_xs, INKK2_GRP_IQ4_XS)
+INKK2_ALL(q2_0, INKK2_GRP_Q2_0)
+INKK2_ALL(q4_k, INKK2_GRP_Q4_K)
+INKK2_ALL(q5_k, INKK2_GRP_Q5_K)
+INKK2_ALL(q6_k, INKK2_GRP_Q6_K)
+INKK2_ALL(iq1_s, INKK2_GRP_IQ1_S)
+INKK2_ALL(iq2_xxs, INKK2_GRP_IQ2_XXS)
+INKK2_ALL(iq2_xs, INKK2_GRP_IQ2_XS)
+INKK2_ALL(iq2_s, INKK2_GRP_IQ2_S)
+INKK2_ALL(iq3_xxs, INKK2_GRP_IQ3_XXS)
+INKK2_ALL(iq3_s, INKK2_GRP_IQ3_S)
+#endif // __AVX512F__ / __AVX2__
 
 typedef void (*InkGemvFn)(const uint8_t *, size_t, int, const float *, int, float *, int, int, int);
 typedef void (*InkWidenFn)(const uint8_t *, size_t, int, int, int, float *);
@@ -598,6 +946,23 @@ static int inkk_fns(int type, void **g1, void **g4, void **w) {
     case GGML_IQ2_XS: if (!(m & 512)) return 0; *g1 = (void *)inkk_gemvP_iq2_xs_1; *g4 = (void *)inkk_gemv_iq2_xs_4; *w = (void *)inkk_dq_iq2_xs; return 1;
     case GGML_IQ2_S: if (!(m & 1024)) return 0; *g1 = (void *)inkk_gemvP_iq2_s_1; *g4 = (void *)inkk_gemv_iq2_s_4; *w = (void *)inkk_dq_iq2_s; return 1;
     case GGML_IQ3_XXS: if (!(m & 2048)) return 0; *g1 = (void *)inkk_gemvP_iq3_xxs_1; *g4 = (void *)inkk_gemv_iq3_xxs_4; *w = (void *)inkk_dq_iq3_xxs; return 1;
+    case GGML_IQ3_S: if (!(m & 4096)) return 0; *g1 = (void *)inkk_gemv_iq3_s_1; *g4 = (void *)inkk_gemv_iq3_s_4; *w = (void *)inkk_dq_iq3_s; return 1;
+    default: return 0;
+    }
+#elif defined(__AVX2__) && defined(__FMA__) && defined(__F16C__) && !defined(GWENEDEG_GENERIC)
+    switch (type) {
+    case GGML_Q8_0: if (!(m & 1)) return 0; *g1 = (void *)inkk_gemv_q8_0_1; *g4 = (void *)inkk_gemv_q8_0_4; *w = (void *)inkk_dq_q8_0; return 1;
+    case GGML_IQ4_NL: if (!(m & 2)) return 0; *g1 = (void *)inkk_gemv_iq4_nl_1; *g4 = (void *)inkk_gemv_iq4_nl_4; *w = (void *)inkk_dq_iq4_nl; return 1;
+    case GGML_IQ4_XS: if (!(m & 4)) return 0; *g1 = (void *)inkk_gemv_iq4_xs_1; *g4 = (void *)inkk_gemv_iq4_xs_4; *w = (void *)inkk_dq_iq4_xs; return 1;
+    case GGML_Q2_0: if (!(m & 8)) return 0; *g1 = (void *)inkk_gemv_q2_0_1; *g4 = (void *)inkk_gemv_q2_0_4; *w = (void *)inkk_dq_q2_0; return 1;
+    case GGML_Q4_K: if (!(m & 16)) return 0; *g1 = (void *)inkk_gemv_q4_k_1; *g4 = (void *)inkk_gemv_q4_k_4; *w = (void *)inkk_dq_q4_k; return 1;
+    case GGML_Q5_K: if (!(m & 32)) return 0; *g1 = (void *)inkk_gemv_q5_k_1; *g4 = (void *)inkk_gemv_q5_k_4; *w = (void *)inkk_dq_q5_k; return 1;
+    case GGML_Q6_K: if (!(m & 64)) return 0; *g1 = (void *)inkk_gemv_q6_k_1; *g4 = (void *)inkk_gemv_q6_k_4; *w = (void *)inkk_dq_q6_k; return 1;
+    case GGML_IQ1_S: if (!(m & 128)) return 0; *g1 = (void *)inkk_gemv_iq1_s_1; *g4 = (void *)inkk_gemv_iq1_s_4; *w = (void *)inkk_dq_iq1_s; return 1;
+    case GGML_IQ2_XXS: if (!(m & 256)) return 0; *g1 = (void *)inkk_gemv_iq2_xxs_1; *g4 = (void *)inkk_gemv_iq2_xxs_4; *w = (void *)inkk_dq_iq2_xxs; return 1;
+    case GGML_IQ2_XS: if (!(m & 512)) return 0; *g1 = (void *)inkk_gemv_iq2_xs_1; *g4 = (void *)inkk_gemv_iq2_xs_4; *w = (void *)inkk_dq_iq2_xs; return 1;
+    case GGML_IQ2_S: if (!(m & 1024)) return 0; *g1 = (void *)inkk_gemv_iq2_s_1; *g4 = (void *)inkk_gemv_iq2_s_4; *w = (void *)inkk_dq_iq2_s; return 1;
+    case GGML_IQ3_XXS: if (!(m & 2048)) return 0; *g1 = (void *)inkk_gemv_iq3_xxs_1; *g4 = (void *)inkk_gemv_iq3_xxs_4; *w = (void *)inkk_dq_iq3_xxs; return 1;
     case GGML_IQ3_S: if (!(m & 4096)) return 0; *g1 = (void *)inkk_gemv_iq3_s_1; *g4 = (void *)inkk_gemv_iq3_s_4; *w = (void *)inkk_dq_iq3_s; return 1;
     default: return 0;
     }

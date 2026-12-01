@@ -9,6 +9,9 @@ table, labelled with its release). Measurements and setups behind a figure are l
 
 ## Unreleased (after v0.2)
 
+- **`gwenedeg serve` reads its API key from `GWENEDEG_API_KEY`** when `--api-key` is not given, so the key need not
+  be on the command line, where `ps` shows it to every local account (systemd: `EnvironmentFile=`). Set but empty, the
+  server refuses to start instead of running without auth. `--api-key` still works and wins. No output changes.
 - **Prefill attention against a long cache is 5-7% faster** (`cb7f5cf`, ATT_ROWS 6 -> 10: more query rows share each
   attention item's K/V expansion). Output bit-identical (compare_bins 792/792). Measured on Qwen3.8-27B ISTA IQ3_S,
   14 threads, a 2,560-token chunk: -4.8% at 64k, -6.6% at 98k; no change on short prompts. Not re-measured for the README

@@ -1083,7 +1083,8 @@ static void usage(void) {
             "Options:\n"
             "  --host <addr>       address to bind, default 127.0.0.1 (no TLS, no auth unless --api-key)\n"
             "  --port <int>        port, default 8080 (0: any free port)\n"
-            "  --api-key <key>     require 'Authorization: Bearer <key>' (not on /health)\n"
+            "  --api-key <key>     require 'Authorization: Bearer <key>' (not on /health); default: the environment\n"
+            "                      variable GWENEDEG_API_KEY if set (not visible in ps; systemd: EnvironmentFile=)\n"
             "  --name <id>         model id in /v1/models and responses, default: the file name\n"
             "  -c, --ctx <int>     context (positions) per sequence, default 8192\n"
             "  -k <type>           KV cache type f16|bf16|f32|bf16-dot|f16-dot|q8|q4|q4k4 (+ -dot), default f16 (-dot: bf16\n"
@@ -1253,6 +1254,11 @@ int serve_main(int argc, char **argv) {
         copy_min < 0 || kv_disk_max < 0 || kv_disk_free < 0 || ckpts < 1 || ckpts > RQ_CHECKPOINTS_MAX || queue < 1 || conns < 1 || maxbody < 1024 || temp < 0 || temp > 2 || topp <= 0 || topp > 1 || topk < 0 || maxtok < 0 || batch < 1)
         usage();
     if (batch > RQ_BATCH_MAX) batch = RQ_BATCH_MAX;
+    if (!key && (key = getenv("GWENEDEG_API_KEY")) && !*key) {
+        // (set but empty: a broken EnvironmentFile= would otherwise leave the server open)
+        fprintf(stderr, "gwenedeg serve: GWENEDEG_API_KEY is empty\n");
+        return 1;
+    }
     int draft_mtp = draft_path && !strcmp(draft_path, "mtp"); // (a draft file named mtp: --draft ./mtp)
 
     // signals first: every thread created from here on has SIGINT / SIGTERM blocked

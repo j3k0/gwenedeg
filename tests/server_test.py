@@ -2305,6 +2305,7 @@ def main():
                     "one as they are written, the rest deleted at once; spec/mtp_lockstep checks those): a 27B target's dump is "
                     "~0.8 GB (S9c.G1)")
     a = ap.parse_args()
+    os.environ.pop("GWENEDEG_API_KEY", None)  # (the servers here take no key, but auth/*'s)
     if not a.gwenedeg:
         ap.error("the following arguments are required: --gwenedeg")
     a.q35_spec = False
@@ -2430,12 +2431,58 @@ def main_groups(a, t):
         a.dump_pruner.finish()
     if dump:
         spec_mtp_after(a, t, logtext, dump)
+    if not a.tools and not a.spec:
+        run_auth(a, t, env, base)
     if a.verbose:
         print(logtext[-3000:])
     os.unlink(log.name)
     ex.shutdown()
     print(f"server tests: {t.n - t.failed} passed, {t.failed} failed")
     return 1 if t.failed else 0
+
+
+def run_auth(a, t, env, base):
+    """the API key from GWENEDEG_API_KEY (not --api-key: not in ps): requests without it / with another key get 401,
+    /health does not need it, the key is in neither the command line nor the log; --api-key wins over the variable;
+    the variable set but empty refuses to start (a broken systemd EnvironmentFile= would leave the server open)"""
+    rep, key = t.report, "s3cret-key-from-env"
+    for extra, xenv, good, bad in (([], {"GWENEDEG_API_KEY": key}, key, "wrong"),
+                                   (["--api-key", "from-flag"], {"GWENEDEG_API_KEY": key}, "from-flag", key)):
+        log = tempfile.NamedTemporaryFile(prefix="gwenedeg-serve-auth-", suffix=".log", delete=False)
+        p = subprocess.Popen([a.gwenedeg, "serve", a.model] + base + extra, stderr=log, stdout=subprocess.DEVNULL, env=dict(env, **xenv))
+        live(1)
+        port = None
+        for _ in range(600):
+            m = re.search(r"listening on http://127\.0\.0\.1:(\d+)", open(log.name).read())
+            if m:
+                port = int(m.group(1))
+                break
+            if p.poll() is not None:
+                break
+            time.sleep(0.05)
+        got, cmdline = [], ""
+        if port:
+            cmdline = open(f"/proc/{p.pid}/cmdline", "rb").read().decode() if os.path.exists(f"/proc/{p.pid}/cmdline") else ""
+            for h in ({}, {"Authorization": f"Bearer {bad}"}, {"Authorization": f"Bearer {good}"}):
+                st, d, _ = req(port, "GET", "/v1/models", headers=h)
+                got.append((st, d.get("error", {}).get("code") if isinstance(d, dict) and st != 200 else None))
+            got.append((req(port, "GET", "/health")[0], None))
+        p.send_signal(signal.SIGTERM)
+        try:
+            p.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        live(-1)
+        logtext = open(log.name).read()
+        os.unlink(log.name)
+        want = [(401, "invalid_api_key"), (401, "invalid_api_key"), (200, None), (200, None)]
+        ok = got == want and key not in logtext
+        if not extra:
+            ok &= key not in cmdline
+        rep(ok, "auth/flag_over_env" if extra else "auth/env_key", f"no key, {bad!r}, {good!r}, /health: {got}")
+    q = subprocess.run([a.gwenedeg, "serve", a.model] + base, capture_output=True, env=dict(env, GWENEDEG_API_KEY=""), timeout=60)
+    rep(q.returncode == 1 and b"GWENEDEG_API_KEY is empty" in q.stderr and b"listening" not in q.stderr, "auth/env_empty",
+        f"exit status {q.returncode}: {q.stderr.decode(errors='replace').strip()[-120:]!r}")
 
 
 def run_all(a, t, port, ref, slow, logname):

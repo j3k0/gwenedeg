@@ -75,6 +75,7 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
 # K-quant / i-quant files) is tested by q35/act256_auto, the --act256 definition by the act256 runs of the q35 group.
 # GWENEDEG_ACT256=auto runs the whole suite under the auto rule (its goldens would then differ)
 export GWENEDEG_ACT256="${GWENEDEG_ACT256-0}"
+unset GWENEDEG_API_KEY  # (gwenedeg serve's key when --api-key is not given: the servers of the tests take none)
 ARGS=()
 LONG=0
 for x in "$@"; do

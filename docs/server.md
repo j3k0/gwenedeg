@@ -20,7 +20,7 @@ curl -s localhost:8080/v1/chat/completions -d '{"messages": [{"role": "user", "c
 | flag | default | |
 |---|---|---|
 | `--host`, `--port` | 127.0.0.1, 8080 | `--port 0`: any free port (printed: `listening on http://...`) |
-| `--api-key KEY` | none | require `Authorization: Bearer KEY` (not on `/health`) |
+| `--api-key KEY` | `GWENEDEG_API_KEY`, else none | require `Authorization: Bearer KEY` (not on `/health`). Without the flag, the key is read from the environment variable `GWENEDEG_API_KEY`, which `ps` does not show to other accounts as it shows the command line (systemd: `EnvironmentFile=` with `GWENEDEG_API_KEY=...`); set but empty refuses to start. `--api-key` wins over the variable |
 | `--name ID` | the file name | the model id in `/v1/models` and responses; a request's `model` must be this id, a prefix of it ending where the id has a `-` (`qwen3.8-27b-iq3s`: also `qwen3.8-27b`, `qwen3.8`; not `qwen3`), or absent (else 404 `model_not_found`, or 400 if not a string) |
 | `-c`, `--ctx N` | 8192 | positions per sequence (the context limit of a request) |
 | `--parallel N` | 16 | requests running at once (their rows batched in each forward pass); more wait in the queue |

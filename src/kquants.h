@@ -605,7 +605,9 @@ KQ_EXACT static void q3p_dot(float *out, size_t ldo, const uint8_t *wb, int k, i
         memcpy(out + c * ldo, val[c], sizeof(val[c]));
 }
 
-#if defined(__AVX2__) && defined(__F16C__) && !defined(GWENEDEG_KQX) && !defined(GWENEDEG_GENERIC)
+// (GWENEDEG_VNNI, not GWENEDEG_KQX: kernels_avx512.h includes this file before it defines GWENEDEG_KQX, and its
+// --repack K-quant layout is not the one kq2_rows reads)
+#if defined(__AVX2__) && defined(__F16C__) && !defined(GWENEDEG_VNNI) && !defined(GWENEDEG_KQX) && !defined(GWENEDEG_GENERIC)
 #define GWENEDEG_KQ2 1
 #include <immintrin.h>
 // AVX2 + F16C kernels for Q3_K, Q4_K, Q5_K and Q6_K (standard kq_dot and --act256 kqf_dot): 16-row blocks as two

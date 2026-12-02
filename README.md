@@ -91,8 +91,8 @@ curl -s localhost:8080/v1/chat/completions \
 ```
 
 `./gwenedeg` without arguments prints every option; [docs/usage.md](docs/usage.md) explains them. The server has no TLS
-and binds to 127.0.0.1 without authentication by default (`--api-key KEY` or the `GWENEDEG_API_KEY` environment variable requires a bearer token): keep it on localhost
-or a trusted network.
+and binds to 127.0.0.1 without authentication by default (`--api-key KEY` or the `GWENEDEG_API_KEY` environment
+variable requires a bearer token): keep it on localhost or a trusted network.
 
 ## Models
 

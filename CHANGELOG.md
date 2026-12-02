@@ -7,22 +7,53 @@ and the README can be updated without re-measuring anything.
 Numbers live in [README.md](README.md#headline-numbers) (current, one set) and [BENCHMARKS.md](BENCHMARKS.md) (every
 table, labelled with its release). Measurements and setups behind a figure are linked from each.
 
-## Unreleased (after v0.2)
+## v0.3 — 2026-12-02
 
-- **`gwenedeg serve` reads its API key from `GWENEDEG_API_KEY`** when `--api-key` is not given, so the key need not
-  be on the command line, where `ps` shows it to every local account (systemd: `EnvironmentFile=`). Set but empty, the
-  server refuses to start instead of running without auth. `--api-key` still works and wins. No output changes.
-- **Prefill attention against a long cache is 5-7% faster** (`cb7f5cf`, ATT_ROWS 6 -> 10: more query rows share each
-  attention item's K/V expansion). Output bit-identical (compare_bins 792/792). Measured on Qwen3.8-27B ISTA IQ3_S,
-  14 threads, a 2,560-token chunk: -4.8% at 64k, -6.6% at 98k; no change on short prompts. Not re-measured for the README
-  rows (0.8-2.5k prompts: unaffected; the cold 31.8k prompt: the chunks average ~16k of context, so the gain is smaller
-  and was not measured). Details: PLAN-KVQ.md / branch `kvq` docs/notes/kvq.md. The q4-i8 int8-attention experiment
-  did not beat `q4-dot` (0.83-0.95x per prefill item) and is not on main.
-- **The test suite no longer fills `/var/tmp`.** A killed run (a timeout, the OOM killer, `kill -9`) used to leave its
-  scratch directory behind — ~10 GB of logits per `check.py`, plus a `server_test.py` directory per run — and Debian's
-  `/var/tmp` cleanup only looks at files older than 30 days; three killed runs filled devbox3's root disk on 2026-11-29.
-  The scratch directories are made by `tests/tmpdir.py` now: removed on a normal exit and on SIGTERM, and each run
-  first sweeps the directories whose owning process is gone (`kill -9` included). Tests only; no output changes.
+Bit-identical AVX2 + F16C kernels for x86-64 CPUs without AVX-512, Inkling-2-Mini (`inkling2_loop`) support,
+`GWENEDEG_API_KEY` server auth, and faster long-context prefill attention. Outputs on AVX-512 builds are bit-identical
+to v0.2.
+
+**Added**
+
+- **AVX2 + F16C (+ FMA) kernels (`3a24e26`, `01fbea4`):** Compiled automatically on x86-64 CPUs without AVX-512 VNNI
+  (zero codegen change on AVX-512 builds and `-DGWENEDEG_GENERIC`). Covers all 13 i-quant formats (`Q2_K`, `IQ1_S`,
+  `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`, `--repack` `IQ3_XXS_R` / `IQ3_S_R`, `IQ4_NL`,
+  `Q2_0`) for both standard and `--act256` activations, all 4 K-quants (`Q3_K` .. `Q6_K`) across decode, MTP verify,
+  and prefill, plus all 13 Inkling MoE formats (`src/ink_kern.h`). Verified bit-identical to the generic definitions
+  by `make iq3s-avx2-test` (32 checks, including `xq = -128`).
+- **Inkling-2-Mini (`inkling2_loop`, `5541225`):** Looped MoE forward pass, `IQ4_NL` / `Q2_0` 64-value block kernels
+  (generic, AVX-512, AVX2), Inkling-2 tokenizer, chat template, reply parser, and `gwenedeg serve` chat / tool-call
+  support.
+- **`gwenedeg serve` reads its API key from `GWENEDEG_API_KEY`** (`2fb0804`) when `--api-key` is not given, so the key
+  need not appear on the command line where `ps` shows it to local accounts (systemd: `EnvironmentFile=`). Set but
+  empty, the server refuses to start instead of running without auth. `--api-key` still works and wins. No output
+  changes.
+
+**Changed**
+
+- **Prefill attention against a long cache is 5-7% faster** (`cb7f5cf`, `ATT_ROWS` 6 -> 10: more query rows share each
+  attention item's K/V expansion). Output bit-identical (`compare_bins` 792/792). Measured on Qwen3.8-27B ISTA `IQ3_S`,
+  14 threads, a 2,560-token chunk: -4.8% at 64k, -6.6% at 98k; no change on short prompts.
+
+**Fixed**
+
+- **The test suite no longer fills `/var/tmp`** (`15b3a32`). A killed run (timeout, OOM, `kill -9`) used to leave its
+  scratch directory behind (~10 GB per `check.py`). `tests/tmpdir.py` now cleans up on normal exit and `SIGTERM`, and
+  sweeps directories whose owning process is gone. Tests only; no output changes.
+
+**Numbers (AVX2, Qwen3.8-27B `IQ3_S` on 32-core AMD EPYC 7502P Zen 2, no AVX-512, 68.96 GiB/s DRAM):**
+
+| mode / prompt (`gcc-12 -Ofast -march=znver2`, 32 threads) | v0.2 (generic C) | **v0.3 (AVX2)** | speedup |
+|---|---:|---:|---:|
+| plain, 23-tok prompt (`-n 48`) | 0.7 / 0.175 tok/s | **29.6 / 4.0 tok/s** | **42× / 23×** |
+| plain + `--repack`, 23-tok prompt (`-n 48`) | 0.7 / 0.175 tok/s | **34.4 / 5.1 tok/s** | **49× / 29×** |
+| `--repack -D mtp -G 3`, 23-tok prompt (`-n 48`) | 0.7 / 0.418 tok/s | **33.4 / 10.5 tok/s** | **47× / 25×** |
+| `--repack --act256 -D mtp -G 6 --tau 0.5`, 23-tok (`-n 64`) | — | **33.0 / 11.3–11.4 tok/s** | — |
+| `--repack --act256 -D mtp -G 6 --tau 0.5`, 719-tok (`-n 32`) | — | **33.8 / 10.6 tok/s** | — |
+
+Full setup, `Q8_0` comparison, and Zen 2 roofline analysis:
+[BENCHMARKS.md](BENCHMARKS.md#qwen38-27b-iq3_s-on-avx2-without-avx-512-2026-12-01). AVX-512 headline numbers are
+unchanged from v0.2.
 
 ## v0.2 — 2026-11-25
 

@@ -33,9 +33,11 @@ The [Apple M1 Pro section](#apple-m1-pro-macos-neon) is a different machine and 
 ## Versions
 
 Numbers carry the release they were measured on. **v0.1** (tag `v0.1`) is one activation scale per 32 values;
-**v0.2** (tag `v0.2`, 2026-11-25 on) makes one per 256 the default for K-quant and i-quant files. The two differ in
-prefill speed and, slightly, in quality ([CHANGELOG.md](CHANGELOG.md), v0.2); decode is unchanged, and Q8_0 / F32 /
-NariQ files are unaffected. Every table below is v0.1 unless
+**v0.2** (tag `v0.2`, 2026-11-25 on) makes one per 256 the default for K-quant and i-quant files; **v0.3** (tag `v0.3`,
+2026-12-02) adds bit-identical AVX2 + F16C kernels (for x86-64 CPUs without AVX-512), Inkling-2-Mini (`inkling2_loop`)
+support, `GWENEDEG_API_KEY`, and `ATT_ROWS 10` (AVX-512 outputs bit-identical to v0.2). The two activation formats
+differ in prefill speed and, slightly, in quality ([CHANGELOG.md](CHANGELOG.md), v0.2); decode is unchanged, and Q8_0 /
+F32 / NariQ files are unaffected. Every table below is v0.1 unless
 marked otherwise. Measured v0.2 prefill, same sessions on both (measurements and setups: docs/v4h.md sections 12-14):
 
 | file | v0.1 | v0.2 | |

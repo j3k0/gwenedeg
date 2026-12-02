@@ -122,9 +122,11 @@ chat templates and what is not supported (MoE, images, RoPE scaling, other GGUF 
 - Linux (gcc) is the main platform. macOS on Apple Silicon (Apple clang) builds and runs with the NEON kernels (tested on macOS only; the
   tests that compare generated text with goldens recorded on x86 need an arm64 baseline: [docs/usage.md](docs/usage.md#limitations)). The
   Windows code paths inherited from qwen3.c (OpenMP threads: build with `-fopenmp`) are kept but untested, and the server is POSIX only.
-- Fast paths: x86-64 with AVX-512 VNNI (selected at compile time with `-march=native`) and AArch64 with the dot-product
-  extension. Other CPUs, including x86 without AVX-512 VNNI, use the generic C kernels: the same results, but for the
-  K-quant files ~10x slower prefill and ~3-4x slower decode. CPU only; one model per process (and its draft).
+- Fast paths: x86-64 with AVX-512 VNNI or AVX2 + F16C (selected at compile time with `-march=native`; on a 32-core
+  Zen 2 without AVX-512, Qwen3.8-27B `IQ3_S` with `--repack --act256 -D mtp` reaches 33-34 tok/s prefill and 10.6-11.4
+  tok/s decode, [BENCHMARKS.md](BENCHMARKS.md#qwen38-27b-iq3_s-on-avx2-without-avx-512-2026-12-01)) and AArch64 with the
+  dot-product extension. Other CPUs use the generic C kernels: the same bit-exact results, but slower. CPU only; one
+  model per process (and its draft).
 - Dense models only: no MoE, no images, no RoPE scaling, no Jinja interpreter (the chat templates of Qwen3, Qwen3.5 and
   Qwen3.8 are built in). `gwenedeg serve`: no TLS, `n` = 1, tool calls only with the Qwen3.5 / 3.8 templates, a fixed pool of
   KV slots.

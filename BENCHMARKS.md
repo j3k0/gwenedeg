@@ -9,6 +9,10 @@ measurements are only in [History](#history-earlier-measurements) and are labell
 generic paths, nothing measured was changed.) The binary was called `runq` until 2026-11-22 (after qwen3.c's
 `runq.c`, where it started); older raw data and logs use that name, and the commands below use `gwenedeg`.
 
+The [Qwen3.8-27B on AVX2 section](#qwen38-27b-iq3_s-on-avx2-without-avx-512-2026-12-01) is on a different machine
+(32-core AMD EPYC 7502P Zen 2, AVX2/FMA/F16C, no AVX-512) and measures the AVX2 kernels (commit `3a24e26`) against
+the generic C baseline (`5541225`).
+
 The [Qwen3.8-27B: Gwenedeg vs llama.cpp vs ik_llama.cpp section](#qwen38-27b-iq3_s-gwenedeg-vs-llamacpp-vs-ik_llamacpp-server-workloads-2026-11-22)
 is a different model, comparison and session (2026-11-22) and is not comparable with the tables above either. The
 [Qwen3.8-27B vs ik_llama.cpp section](#qwen38-27b-iq3_s-vs-ik_llamacpp-server-workloads-2026-11-21) is the same model
@@ -157,6 +161,42 @@ VNNI weights (~630 MB, ~55 ms to pack). mynah-slm reports a 0.14-0.15 s model lo
   23.6), 1 run Q4_K_M; ~65-90 s per run, so not repeated more.
 - mynah-slm decode is flat from 4 threads; its Q4_K_M (0.40 GB) is no faster than Q8_0 here, so it
   is compute-bound (~13 GB/s), not bandwidth-bound.
+
+## Qwen3.8-27B (IQ3_S) on AVX2 without AVX-512 (2026-12-01)
+
+Host: **AMD EPYC 7502P (Zen 2)**, 32 physical cores / 64 SMT threads, one NUMA node, AVX2 + FMA + F16C, **no AVX-512**,
+377 GiB RAM. Read-only memory bandwidth (`stream_read.c`, 16 GiB array, 32 physical threads): **68.96 GiB/s**.
+Built with `make CC=gcc-12 CFLAGS="-Ofast -march=znver2" gwenedeg`; all runs used `OMP_NUM_THREADS=32 numactl
+--physcpubind=0-31 --membind=0 -c 4096 -t 0 -r 0 --page-cache keep`.
+
+Model: ISTA-DASLab `Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf` (11.29 GiB / 12.1 GB; mixed-precision GSQ-RCO: 31% `IQ3_S`,
+21% `IQ4_XS`, 20% `IQ3_XXS`, 10% `Q4_K`, 13% `IQ2_*`, 5% `Q2_K`/`Q6_K`/`IQ1_M`, with `blk.64` MTP drafter).
+With `--repack`, `IQ3_S` and `IQ3_XXS` are stored losslessly as 4-bit codes (+1.37 GiB, 12.23 GiB weights).
+For reference, Unsloth's `Qwen3.8-27B-Q8_0.gguf` (27.05 GiB, whole-file bandwidth ceiling ~2.55 tok/s) measured
+6.8 tok/s prefill / 2.5 tok/s decode on the same host (generic `dot_q8` auto-vectorizes under `-march=znver2`).
+
+**Before (`5541225`, generic C) vs after (`3a24e26`, AVX2 kernels), 32 threads:**
+
+| mode / prompt | prefill before | prefill **after** | decode before | decode **after** | decode speedup |
+|---|---:|---:|---:|---:|---:|
+| plain, 23-tok prompt (`-n 48`) | 0.7 tok/s | **29.6 tok/s** | 0.175 tok/s | **4.0 tok/s** | **23×** |
+| plain + `--repack`, 23-tok prompt (`-n 48`) | 0.7 tok/s | **34.4 tok/s** | 0.175 tok/s | **5.1 tok/s** | **29×** |
+| `-D mtp -G 3`, 23-tok prompt (`-n 48`) | 0.7 tok/s | **29.8 tok/s** | 0.418 tok/s | **8.0 tok/s** | **19×** |
+| `--repack -D mtp -G 3`, 23-tok prompt (`-n 48`) | 0.7 tok/s | **33.4 tok/s** | 0.418 tok/s | **10.5 tok/s** | **25×** |
+| `--repack --act256 -D mtp -G 6 --tau 0.5`, 23-tok (`-n 64`) | — | **33.0 tok/s** | — | **11.3–11.4 tok/s** | — |
+| `--repack --act256 -D mtp -G 6 --tau 0.5`, 719-tok (`-n 32`) | — | **33.8 tok/s** | — | **10.6 tok/s** | — |
+
+All outputs and MTP acceptance counts (`66.0%` at `-G 3`, `71.4%` / `80.0%` at `-G 6 --tau 0.5`) are bit-identical to
+the generic build (`make iq3s-avx2-test` checks all 13 i-quants, 4 K-quants, and 13 Inkling MoE formats bit-for-bit).
+
+**Roofline notes on Zen 2:**
+- **Plain decode (`--repack`, 5.1 tok/s):** ~84% of the 6.1 tok/s whole-file DRAM bandwidth ceiling (and 2× faster than
+  `Q8_0`'s 2.5 tok/s on the same host).
+- **MTP verification (`--repack --act256 -D mtp -G 6 --tau 0.5`, 10.6–11.4 tok/s):** ~223 ms/verify pass against a
+  177 ms DRAM read floor (12.23 GiB at 68.96 GiB/s), over **4× faster than `Q8_0`**.
+- **Prefill (719 tok at 33.8 tok/s, 21.25 s):** Zen 2 has a single 256-bit `vpmaddubsw`/`vpmaddwd` pipe per core
+  (Port 0, 1/cycle). Across 32 cores at ~2.8 GHz all-core clock, 719 × 27.3B MACs has a Port-0 GEMM floor of ~18.4 s
+  plus ~2.4 s for DeltaNet recurrence, attention, and norms (~20.8 s total; measured 21.25 s, ~95% of ceiling).
 
 ## Qwen3.8-27B (IQ3_S): Gwenedeg vs llama.cpp vs ik_llama.cpp, server workloads (2026-11-22)
 

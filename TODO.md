@@ -292,11 +292,11 @@ plus the last reply (met: 46 of 52 tool turns exact, none beyond).
   in `src/kernels_avx512.h`) is 2.3x the GEMM at 1 row and 1.4x at 4. Port it with the same folds, then enable
   the decode-rows worker (`bd_max`). Done when `kq-neon-test` and the api digests are bit-identical and 8
   sequences give >= 3x the single-sequence rate.
-- [ ] **x86 without AVX-512 VNNI** (AVX2, AVX-VNNI) runs the generic C kernels: Q4_K_M prefill is ~10x slower and
-  decode ~3-4x. AVX2 kernels would have to keep the integer sums exact and the folds in the order of
-  `src/kquants.h` and `dot_q8`, so they stay bit-identical to the generic build. Note: `-march=x86-64-v3` builds
-  already fail the greedy goldens, because the non-kernel float code is vectorized at another width (they pass the
-  logits, batched and thread tests).
+- [x] **x86 without AVX-512 VNNI** (AVX2 + F16C, `3a24e26` + `01fbea4`): bit-identical AVX2 kernels for all 13 i-quants
+  (`GWENEDEG_IQ2`, including `--repack` and `--act256`), all 4 K-quants (`GWENEDEG_KQ2`), and all 13 Inkling MoE
+  formats (`src/ink_kern.h`), checked by `make iq3s-avx2-test`. On a 32-core Zen 2 (EPYC 7502P, no AVX-512),
+  Qwen3.8-27B `IQ3_S` (`--repack --act256 -D mtp`) reaches 33-34 tok/s prefill and 10.6-11.4 tok/s decode
+  ([BENCHMARKS.md](BENCHMARKS.md#qwen38-27b-iq3_s-on-avx2-without-avx-512-2026-12-01)).
 - [ ] **Windows.** The code paths inherited from qwen3.c (`src/win.c`, the OpenMP region instead of the pool) are
   untested (no Windows toolchain was available), and `gwenedeg serve` is a stub there. A MinGW or MSVC build, plus the
   tests that need no server.

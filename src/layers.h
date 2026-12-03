@@ -706,3 +706,4 @@ static void attn_bd(RqCtx *c, TransformerWeights *w, const AttnSpec *ts, int al,
 // (decode, the small batch and a prefill chunk call it with n = 1 / the chunk's rows), which is the bit-exactness
 // rule this file is written for.
 #include "inkling.h"
+#include "q4e.h"

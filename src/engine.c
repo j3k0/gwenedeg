@@ -3588,7 +3588,7 @@ Engine *engine_start(RqModel *m, const EngineOpts *o, char *err, size_t errlen) 
     // checkpoints of the verify rows (Qwen3.5: spec_kmax + 1 states of each model)
     e->dm = o->draft;
     e->mtp = e->dm && o->draft_mtp > 0; // (the MTP view: KV only, one attention layer; no state)
-    e->dim = info.dim;
+    e->dim = info.hdim;
     e->dprior = rq_spec_prior(e->dm);
     if (e->dm) {
         RqModelInfo di;

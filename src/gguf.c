@@ -10,6 +10,9 @@
  * range when its header is read; errors (gguf_fail) name the file and end the load (LoadErr).
  */
 #include "internal.h"
+#ifndef _WIN32
+#include <sys/mman.h>
+#endif
 
 static const uint8_t gv_size[GV_N] = { 1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8 }; // scalar value bytes
 
@@ -126,6 +129,9 @@ void gguf_parse(Gguf *g) {
         if (!gguf_type_bytes(t->type, n, t->ne[0], &t->size))
             t->size = UINT64_MAX; // unknown type or shape: unusable (checked if used, gguf_weight)
     }
+    g->n_shards = 1;
+    g->shard_map[0] = g->map;
+    g->shard_size[0] = g->size;
     // the data section starts at the next multiple of the alignment
     g->data_off = pos + (g->alignment - pos % g->alignment) % g->alignment;
     if (g->data_off > g->size) gguf_fail(g, "truncated (no tensor data)%s", NULL);
@@ -137,12 +143,75 @@ void gguf_parse(Gguf *g) {
             gguf_fail(g, "truncated or corrupt (data of tensor '%s' misaligned or past the end of the file)", what);
         }
         t->off += g->data_off;
+        t->data = g->map + t->off;
         for (uint64_t j = 0; j < i; j++)
             if (g->t[j].name_len == t->name_len && !memcmp(g->t[j].name, t->name, t->name_len)) {
                 snprintf(what, sizeof(what), "%.*s", (int)(t->name_len < 64 ? t->name_len : 64), t->name);
                 gguf_fail(g, "corrupt tensor table (duplicate tensor '%s')", what);
             }
     }
+}
+
+void gguf_parse_shards(Gguf *g) {
+    // Multi-shard GGUF files (*-00001-of-NNNNN.gguf): shard 0 holds the metadata, shards 1..N-1 hold
+    // additional tensors. Map every remaining shard and append its tensors to g->t[] with t->data pointing
+    // into its shard's mapping.
+    int64_t sc = 0, sno = 0;
+    if (!gguf_get_int(g, "split.count", &sc) || sc <= 1) return;
+    if (gguf_get_int(g, "split.no", &sno) && sno != 0)
+        gguf_fail(g, "pass the first shard (split.no = 0, *-00001-of-*)%s", NULL);
+    if (sc > GGUF_MAX_SHARDS)
+        gguf_fail(g, "too many GGUF shards (max 64)%s", NULL);
+#ifdef _WIN32
+    gguf_fail(g, "multi-shard GGUF is not supported on Windows%s", NULL);
+#else
+    // locate "-00001-of-" in g->path
+    char tag[32];
+    snprintf(tag, sizeof(tag), "-00001-of-%05lld.gguf", (long long)sc);
+    const char *p = strstr(g->path, tag);
+    if (!p) gguf_fail(g, "split GGUF path must end with %s", tag);
+    size_t pref = (size_t)(p - g->path);
+
+    for (int64_t s = 1; s < sc; s++) {
+        char spath[4096];
+        if (pref + 32 >= sizeof(spath)) gguf_fail(g, "shard path too long%s", NULL);
+        snprintf(spath, sizeof(spath), "%.*s-%05lld-of-%05lld.gguf", (int)pref, g->path, (long long)(s + 1), (long long)sc);
+        FILE *f = fopen(spath, "rb");
+        if (!f) gguf_fail(g, "could not open shard %s", spath);
+        fseek(f, 0, SEEK_END);
+        long fsz = ftell(f);
+        if (fsz < 24) { fclose(f); gguf_fail(g, "shard %s is too small", spath); }
+        void *smap = mmap(NULL, (size_t)fsz, PROT_READ, MAP_PRIVATE, fileno(f), 0);
+        fclose(f);
+        if (smap == MAP_FAILED) gguf_fail(g, "mmap failed on shard %s", spath);
+        g->shard_map[g->n_shards] = (const uint8_t *)smap;
+        g->shard_size[g->n_shards] = (uint64_t)fsz;
+        g->n_shards++;
+
+        // parse shard header using a temporary Gguf view
+        Gguf sg;
+        memset(&sg, 0, sizeof(sg));
+        sg.map = (const uint8_t *)smap;
+        sg.size = (uint64_t)fsz;
+        sg.path = spath;
+        sg.err = g->err;
+        gguf_parse(&sg);
+        if (sg.n_t > 0) {
+            if (g->n_t + sg.n_t > 65536) {
+                free(sg.kv);
+                free(sg.t);
+                gguf_fail(g, "too many tensors across shards%s", NULL);
+            }
+            GgufTensor *nt = realloc(g->t, (size_t)(g->n_t + sg.n_t + 1) * sizeof(GgufTensor));
+            if (!nt) { free(sg.kv); free(sg.t); load_fail(g->err, "malloc failed!"); }
+            g->t = nt;
+            memcpy(g->t + g->n_t, sg.t, (size_t)sg.n_t * sizeof(GgufTensor));
+            g->n_t += sg.n_t;
+        }
+        free(sg.kv);
+        free(sg.t);
+    }
+#endif
 }
 
 static const GgufKV *gguf_find(const Gguf *g, const char *key) {
@@ -235,7 +304,7 @@ const uint8_t *gguf_weight(const Gguf *g, const char *name, uint32_t type, uint6
         gguf_fail(g, msg, name);
     }
     if (t->size == UINT64_MAX) gguf_fail(g, "tensor %s: rows are not a whole number of blocks", name);
-    return g->map + t->off;
+    return t->data;
 }
 
 static void gguf_config_ink(const Gguf *g, Config *c, float *rope_theta, int *rope_dim, Hybrid *hy) {
@@ -303,6 +372,94 @@ static void gguf_config_ink(const Gguf *g, Config *c, float *rope_theta, int *ro
     *rope_dim = 0;
 }
 
+static void gguf_config_q4e(const Gguf *g, Config *c, float *rope_theta, int *rope_dim, Hybrid *hy) {
+    // Qwen3.8-Flash-Next (qwen4exp: hybrid Gated DeltaNet + QSA sparse attention + MoE + HC + PLE)
+    char key[96];
+    const char *names[] = { "block_count", "embedding_length", "attention.head_count",
+                            "attention.head_count_kv", "context_length", "attention.key_length", "attention.value_length" };
+    int64_t v[7];
+    for (int i = 0; i < 7; i++) {
+        snprintf(key, sizeof(key), "qwen4exp.%s", names[i]);
+        if (!gguf_get_int(g, key, &v[i])) {
+            if (i < 5) gguf_fail(g, "metadata %s missing", key);
+            v[i] = i == 5 ? v[1] / (v[2] ? v[2] : 1) : v[5];
+        }
+        if (v[i] < 1 || v[i] > (1 << 20)) gguf_fail(g, "metadata %s out of range", key);
+    }
+    if (v[5] != v[6]) gguf_fail(g, "qwen4exp: attention key_length != value_length is not supported%s", NULL);
+    if (v[2] % v[3]) gguf_fail(g, "qwen4exp: head_count is not a multiple of head_count_kv%s", NULL);
+
+    float theta = 0, eps = 0;
+    if (!gguf_get_float(g, "qwen4exp.rope.freq_base", &theta) || !(theta >= 1e3f && theta <= 1e9f))
+        gguf_fail(g, "qwen4exp.rope.freq_base missing or out of range%s", NULL);
+    if (!gguf_get_float(g, "qwen4exp.attention.layer_norm_rms_epsilon", &eps) || eps != 1e-6f)
+        gguf_fail(g, "qwen4exp.attention.layer_norm_rms_epsilon must be 1e-6%s", NULL);
+    int64_t rd = v[5];
+    if (gguf_get_int(g, "qwen4exp.rope.dimension_count", &rd) && (rd < 2 || rd > v[5] || rd % 2))
+        gguf_fail(g, "qwen4exp.rope.dimension_count must be even and <= head_dim%s", NULL);
+
+    int64_t ffn = 0;
+    if (!gguf_get_int(g, "qwen4exp.expert_feed_forward_length", &ffn) || ffn < 1 || ffn > (1 << 20))
+        gguf_fail(g, "qwen4exp.expert_feed_forward_length missing or out of range%s", NULL);
+
+    memset(hy, 0, sizeof(*hy));
+    int64_t nx = 0;
+    if (gguf_get_int(g, "qwen4exp.nextn_predict_layers", &nx) && (nx < 0 || nx >= v[0]))
+        gguf_fail(g, "qwen4exp.nextn_predict_layers out of range%s", NULL);
+    hy->nextn = (int)nx;
+    v[0] -= nx;
+
+    const char *sk[] = { "ssm.conv_kernel", "ssm.state_size", "ssm.group_count", "ssm.time_step_rank", "ssm.inner_size" };
+    int64_t sv[5];
+    for (int i = 0; i < 5; i++) {
+        snprintf(key, sizeof(key), "qwen4exp.%s", sk[i]);
+        if (!gguf_get_int(g, key, &sv[i]) || sv[i] < 1 || sv[i] > (1 << 16))
+            gguf_fail(g, "metadata %s missing or out of range", key);
+    }
+    int64_t interval = 4;
+    gguf_get_int(g, "qwen4exp.full_attention_interval", &interval);
+    if (interval < 1) interval = 4;
+
+    hy->on = 1;
+    hy->conv = (int)sv[0];
+    hy->dk = (int)sv[1];
+    hy->nk = (int)sv[2];
+    hy->nv = (int)sv[3];
+    hy->interval = (int)interval;
+    if (sv[4] % sv[3]) gguf_fail(g, "qwen4exp.ssm.inner_size not a multiple of time_step_rank%s", NULL);
+    hy->dv = (int)(sv[4] / sv[3]);
+    if (hy->nv % hy->nk) gguf_fail(g, "qwen4exp.ssm.time_step_rank not a multiple of group_count%s", NULL);
+    hy->conv_dim = 2 * hy->nk * hy->dk + hy->nv * hy->dv;
+    hy->vdim = hy->nv * hy->dv;
+
+    const GgufKV *rl = gguf_get_array(g, "qwen4exp.attention.recurrent_layers", GV_BOOL);
+    for (int l = 0; l < v[0]; l++) {
+        int rec = rl && (uint64_t)l < rl->n ? (g->map[rl->off + l] != 0) : ((l + 1) % hy->interval != 0);
+        hy->n_lin += rec;
+    }
+    if (hy->n_lin == v[0]) gguf_fail(g, "qwen4exp: no full attention layer%s", NULL);
+
+    const GgufTensor *emb = gguf_tensor(g, "token_embd.weight");
+    if (!emb || emb->n_dims != 2 || emb->ne[0] != (uint64_t)v[1] || emb->ne[1] > (1 << 24))
+        gguf_fail(g, "tensor token_embd.weight missing or not [embedding_length, vocab]%s", NULL);
+
+    memset(c, 0, sizeof(*c));
+    c->magic_number = GGUF_MAGIC;
+    c->version = (int)g->version;
+    c->n_layers = (int)v[0];
+    c->dim = (int)v[1];
+    c->hidden_dim = (int)ffn;
+    c->n_heads = (int)v[2];
+    c->n_kv_heads = (int)v[3];
+    c->seq_len = (int)v[4];
+    c->head_dim = (int)v[5];
+    c->vocab_size = (int)emb->ne[1];
+    c->shared_classifier = gguf_tensor(g, "output.weight") == NULL;
+    c->group_size = 32;
+    *rope_theta = theta;
+    *rope_dim = (int)rd;
+}
+
 void gguf_config(const Gguf *g, Config *c, float *rope_theta, int *rope_dim, Hybrid *hy) {
     // the hyperparameters from the metadata (llama.cpp's qwen3 / qwen35 keys), checked against what this
     // engine implements: Qwen3 (any RoPE theta: 1e6, the 2507 models 5e6; no RoPE scaling) with RMSNorm
@@ -319,6 +476,10 @@ void gguf_config(const Gguf *g, Config *c, float *rope_theta, int *rope_dim, Hyb
     const char *arch = gguf_get_str(g, "general.architecture", &n);
     if (arch && n == 13 && !memcmp(arch, "inkling2_loop", 13)) { // (Inkling-2: its own config path)
         gguf_config_ink(g, c, rope_theta, rope_dim, hy);
+        return;
+    }
+    if (arch && n == 8 && !memcmp(arch, "qwen4exp", 8)) { // (Qwen3.8-Flash-Next: its own config path)
+        gguf_config_q4e(g, c, rope_theta, rope_dim, hy);
         return;
     }
     int q35 = arch && n == 6 && !memcmp(arch, "qwen35", 6);
@@ -440,7 +601,7 @@ int gguf_chat_variant(const Gguf *g) {
     const char *t = gguf_get_str(g, "tokenizer.chat_template", &tn);
     if (arch && n == 13 && !memcmp(arch, "inkling2_loop", 13)) // (its own template: src/chat_ink.c, not ChatML)
         return RQ_CHAT_INKLING;
-    if (arch && n == 6 && !memcmp(arch, "qwen35", 6)) // (by architecture and one keyword)
+    if ((arch && n == 6 && !memcmp(arch, "qwen35", 6)) || (arch && n == 8 && !memcmp(arch, "qwen4exp", 8)))
         return t && has_text(t, tn, "<|im_start|>") && has_text(t, tn, "reasoning_effort") ? RQ_CHAT_QWEN38 : RQ_CHAT_QWEN35;
     n = tn;
     if (!t || !has_text(t, n, "<|im_start|>") || has_text(t, n, "enable_thinking")) return RQ_CHAT_HYBRID;

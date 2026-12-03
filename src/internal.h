@@ -206,18 +206,25 @@ RQ_NORETURN void load_fail(LoadErr *e, const char *fmt, ...);
 // from the metadata, Q8_0 / Q3_K / Q4_K / Q5_K / Q6_K / F32 tensors from the mapped file (layout: gguf.c)
 #define GGUF_MAGIC 0x46554747u // "GGUF"
 enum { GV_U8, GV_I8, GV_U16, GV_I16, GV_U32, GV_I32, GV_F32, GV_BOOL, GV_STR, GV_ARR, GV_U64, GV_I64, GV_F64, GV_N };
-enum { GGML_F32 = 0, GGML_F16 = 1, GGML_Q8_0 = 8, GGML_I32 = 26, GGML_BF16 = 30 }; // tensor types (ggml numbering) used here
+enum { GGML_F32 = 0, GGML_F16 = 1, GGML_Q5_0 = 6, GGML_Q5_1 = 7, GGML_Q8_0 = 8, GGML_I32 = 26, GGML_BF16 = 30 }; // tensor types (ggml numbering) used here
 #define Q8_0_BLOCK 34 // ggml block_q8_0: fp16 scale d, int8 qs[32]; value = qs[i] * d
 
 #include "ink_kern.h" // (INK.4: the exact fp32 dot and the dequantizing GEMV of the file's block formats)
 
 struct InkModel; // Inkling-2 (arch inkling2_loop): config, weights, schedule (inkling_model.h)
 struct InkScratch; // Inkling-2: the forward pass's scratch (inkling.h), kept in the context
+struct Q4eModel; // Qwen3.8-Flash-Next (arch qwen4exp): config, weights (q4e_model.h)
+struct Q4eScratch; // Qwen3.8-Flash-Next: the forward pass's scratch (q4e.h), kept in the context
+
+#define GGUF_MAX_SHARDS 64
 
 typedef struct { const char *key; uint64_t key_len, off, n; uint32_t type, arr_type; } GgufKV; // off: value / first element
-typedef struct { const char *name; uint64_t name_len, ne[4], off, size; uint32_t type, n_dims; } GgufTensor; // off: in file
+typedef struct { const char *name; uint64_t name_len, ne[4], off, size; uint32_t type, n_dims; const uint8_t *data; } GgufTensor; // data: in shard map
 typedef struct {
-    const uint8_t *map; uint64_t size; const char *path; // the whole file, mapped read-only
+    const uint8_t *map; uint64_t size; const char *path; // shard 0 (or whole file), mapped read-only
+    const uint8_t *shard_map[GGUF_MAX_SHARDS];
+    uint64_t shard_size[GGUF_MAX_SHARDS];
+    int n_shards;
     uint32_t version;
     uint64_t alignment, data_off;
     GgufKV *kv; uint64_t n_kv;
@@ -310,6 +317,7 @@ struct RqModel {
     int act256;                 // RqModelOpts.act256 as taken (forward.c quantize_act; an MTP view: its target's)
     // derived shape parameters of the forward passes (checked at load)
     int kv_dim, all_heads_dim, kv_mul;
+    int hdim;                   // hidden state width for MTP (config.dim for Qwen3/3.5, hc * dim for qwen4exp)
     int xs;                     // row stride of the batched xb / xq rows: max(dim, all_heads_dim)
     int ff_rows;                // hidden rows per decode ffn work item (w1 + w3 + swiglu + quantize)
     int att_rows;               // query rows per prefill attention work item
@@ -319,6 +327,7 @@ struct RqModel {
     int rope_dim;               // rotated dims per head (Qwen3: head_dim; Qwen3.5: 64 of 256, the rest passes through)
     Hybrid hy;                  // Qwen3.5's hybrid layers (hy.on), else all 0
     struct InkModel *ink;       // Inkling-2 (arch inkling2_loop): its config and weights (inkling_model.h), else NULL
+    struct Q4eModel *q4e;       // Qwen3.8-Flash-Next (arch qwen4exp): its config and weights (q4e_model.h), else NULL
     MtpBlock mtp;               // an MTP block (mtp.layer >= 0; with weights only), not used by the model's forward passes
                                 // (an MTP view's: rq_mtp_load)
     int n_attn;                 // attention layers: those with weights (Qwen3: n_layers)
@@ -382,6 +391,7 @@ static inline size_t att_scores_floats(size_t vr, size_t att_nb) {
 RQ_NORETURN void gguf_fail(const Gguf *g, const char *fmt, const char *arg);
 uint64_t gguf_str(const Gguf *g, uint64_t *pos, const char **s, const char *what);
 void gguf_parse(Gguf *g);
+void gguf_parse_shards(Gguf *g);
 int gguf_get_int(const Gguf *g, const char *key, int64_t *v);
 int gguf_get_bool(const Gguf *g, const char *key, int *v);
 int gguf_get_float(const Gguf *g, const char *key, float *v);
@@ -490,6 +500,12 @@ struct RqSeq {
     // cannot be rewound: a rewind has to clear them (rq_seq_truncate: no; a reset / a fresh sequence: zeroed)
     float *ink_conv;
     size_t ink_conv_n;
+    // Qwen3.8-Flash-Next (qwen4exp): PLE dilated conv history and QSA indexer key cache (raw + pooled)
+    float *q4e_ple_conv;
+    size_t q4e_ple_conv_n;
+    float *q4e_idx_raw;  // [n_attn][kpool][idx_head_dim]: raw indexer keys of the current incomplete block
+    float *q4e_idx_pool; // [n_attn][cap / kpool][idx_head_dim]: pooled + normed + rotated indexer keys
+    size_t q4e_idx_raw_n, q4e_idx_pool_n;
 };
 
 // bytes of a cache offset of e elements (a whole number of tiles: layers, blocks of ATT_P positions, kv_tile) in the

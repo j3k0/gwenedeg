@@ -159,6 +159,7 @@ typedef struct {
     unsigned long long fingerprint; // of the model file (its size, first MiB, last 64 KiB): the owner of saved sequences
     int act256;            // one activation scale per 256 (RqModelOpts.act256 as taken: the file's choice or forced)
     int inkling;           // an inkling2_loop model (the looped MoE; loader only until its forward pass lands)
+    int hdim;              // MTP hidden state width (dim for Qwen3/3.5, hc * dim for qwen4exp)
 } RqModelInfo;
 void rq_model_info(const RqModel *m, RqModelInfo *info);
 

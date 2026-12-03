@@ -268,7 +268,7 @@ static int mtp_init(Mtp *x, RqCtx *dc, RqSeq *ms, int hrows, int rrows, RqSpecSt
     memset(x, 0, sizeof(*x));
     x->c = dc;
     x->s = ms;
-    x->dim = ms->m->config.dim;
+    x->dim = ms->m->hdim;
     x->hcap = hrows;
     x->rcap = rrows;
     x->st = st;
@@ -290,7 +290,7 @@ static int mtp_init(Mtp *x, RqCtx *dc, RqSeq *ms, int hrows, int rrows, RqSpecSt
 int rq_mtp_hin(const RqSeq *view, const float *H, int h0, int hn, int n, float *hin) {
     // rows q = len .. len + n - 1: h_{q-1} from H, else the kept one (hprev at hpos), else zeros (row 0: exact)
     if (!view || !view->m->mtp_of || n < 0) return RQ_ERR_ARG;
-    int dim = view->m->config.dim, approx = 0;
+    int dim = view->m->hdim, approx = 0;
     size_t D = (size_t)dim * sizeof(float);
     if (!H) hn = 0;
     for (int i = 0; i < n; i++) {
@@ -316,14 +316,14 @@ int rq_mtp_keep(RqSeq *view, int pos, const float *h) {
         view->hpos = -1;
         return RQ_OK;
     }
-    if (view->hprev != h) memcpy(view->hprev, h, (size_t)view->m->config.dim * sizeof(float));
+    if (view->hprev != h) memcpy(view->hprev, h, (size_t)view->m->hdim * sizeof(float));
     view->hpos = pos;
     return RQ_OK;
 }
 
 int rq_mtp_kept(const RqSeq *view, float *h) {
     if (!view || !view->m->mtp_of || view->hpos < 0) return -1;
-    if (h) memcpy(h, view->hprev, (size_t)view->m->config.dim * sizeof(float));
+    if (h) memcpy(h, view->hprev, (size_t)view->m->hdim * sizeof(float));
     return view->hpos;
 }
 

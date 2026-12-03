@@ -5,6 +5,7 @@
  * (every allocation is reachable from the model) and returns NULL with the message. */
 #include "internal.h"
 #include "inkling_model.h" // Inkling-2 (arch inkling2_loop): the ink_* loader below
+#include "q4e_model.h"     // Qwen3.8-Flash-Next (arch qwen4exp): the q4e_* loader below
 
 int GS = 0;
 int rq_actq_sim = 0; // (forward.c quantize(): a diagnostic activation format, GWENEDEG_ACTQ_SIM; docs/v4h.md)
@@ -463,7 +464,7 @@ static void ink_mat(RqModel *m, QuantizedTensor *dst, int l, const char *role, i
     if (!fp && ((t->type == GGML_Q8_0 && k % 32) ||
                 (t->type != GGML_Q8_0 && (d % KQ_ROWS || k % lq_unit((int)t->type) || GS != 32))))
         gguf_fail(g, "tensor %s: quantized shape not supported (rows % 16, columns at the type's block unit)", name);
-    dst->b = g->map + t->off;
+    dst->b = t->data;
     dst->type = (int)t->type;
     if (!fp && t->type != GGML_Q8_0) m->kq = 1;
 }
@@ -689,6 +690,357 @@ static void ink_free(RqModel *m) {
     m->ink = NULL;
 }
 
+// ------------------------------------------------------------------------ Qwen3.8-Flash-Next (qwen4exp)
+
+static int64_t q4e_req_int(const Gguf *g, const char *name, int64_t lo, int64_t hi) {
+    char key[96];
+    snprintf(key, sizeof(key), "qwen4exp.%s", name);
+    int64_t v = 0;
+    if (!gguf_get_int(g, key, &v) || v < lo || v > hi)
+        gguf_fail(g, "metadata %s missing or out of range", key);
+    return v;
+}
+
+static void q4e_config(RqModel *m) {
+    const Gguf *g = &m->gguf;
+    uint64_t an = 0;
+    const char *arch = gguf_get_str(g, "general.architecture", &an);
+    if (!arch || an != 8 || memcmp(arch, "qwen4exp", 8)) return;
+
+    Q4eModel *q = m->q4e = calloc(1, sizeof(*q));
+    if (!q) load_fail(g->err, "malloc failed!");
+    const int L = m->config.n_layers;
+
+    q->hc = (int)q4e_req_int(g, "hyper_connection.count", 2, Q4E_MAX_HC);
+    q->hc_lr = (int)q4e_req_int(g, "hyper_connection.low_rank", 1, 65536);
+    q->n_experts = (int)q4e_req_int(g, "expert_count", 1, 1024);
+    q->n_used = (int)q4e_req_int(g, "expert_used_count", 1, q->n_experts);
+    q->exp_ffn = (int)q4e_req_int(g, "expert_feed_forward_length", 1, 1 << 20);
+    int64_t sh_ffn = q->exp_ffn;
+    gguf_get_int(g, "qwen4exp.expert_shared_feed_forward_length", &sh_ffn);
+    q->shexp_ffn = (int)sh_ffn;
+
+    q->idx_n_head = (int)q4e_req_int(g, "attention.indexer.head_count", 1, 128);
+    q->idx_head_dim = (int)q4e_req_int(g, "attention.indexer.key_length", 16, 1024);
+    q->idx_top_k = (int)q4e_req_int(g, "attention.indexer.top_k", 1, 1 << 20);
+
+    q->layer = calloc((size_t)L, sizeof(Q4eLayer));
+    if (!q->layer) load_fail(g->err, "malloc failed!");
+
+    const GgufKV *rl = gguf_get_array(g, "qwen4exp.attention.recurrent_layers", GV_BOOL);
+    const GgufKV *cr = gguf_get_array(g, "qwen4exp.attention.compress_ratios", GV_I32);
+    for (int l = 0; l < L; l++) {
+        q->layer[l].is_recr = rl && (uint64_t)l < rl->n ? (g->map[rl->off + l] != 0) : ((l + 1) % m->hy.interval != 0);
+        int32_t r = 0;
+        if (cr && (uint64_t)l < cr->n) memcpy(&r, g->map + cr->off + (size_t)l * 4, 4);
+        q->layer[l].compress_ratio = r;
+        if (r > 0) {
+            if (q->idx_kpool && q->idx_kpool != r)
+                gguf_fail(g, "qwen4exp: QSA layers must share one compress_ratio%s", NULL);
+            q->idx_kpool = r;
+        }
+    }
+    if (q->idx_kpool == 1 || (q->idx_kpool > 0 && q->idx_top_k % q->idx_kpool != 0))
+        gguf_fail(g, "qwen4exp: invalid QSA compress_ratio vs top_k%s", NULL);
+
+    // PLE n-gram hash embeddings (optional)
+    const GgufKV *pl = gguf_get_array(g, "qwen4exp.ple.layers", GV_I32);
+    if (pl && pl->n > 0) {
+        q->ple_on = 1;
+        for (uint64_t i = 0; i < pl->n; i++) {
+            int32_t il = 0;
+            memcpy(&il, g->map + pl->off + i * 4, 4);
+            if (il < 0 || il >= L) gguf_fail(g, "qwen4exp.ple.layers out of range%s", NULL);
+            q->layer[il].is_ple = 1;
+        }
+        q->ple_ngram = (int)q4e_req_int(g, "ple.ngram_size", 2, Q4E_MAX_PLE_NGRAM);
+        q->ple_heads_per_ngram = (int)q4e_req_int(g, "ple.heads_per_ngram", 1, Q4E_MAX_PLE_HEADS);
+        q->ple_conv_k = (int)q4e_req_int(g, "ple.conv_kernel", 1, 16);
+        q->ple_eos = (int)q4e_req_int(g, "ple.eos_token_id", 0, (1 << 24));
+        int64_t img = 0;
+        gguf_get_int(g, "qwen4exp.ple.image_token_id", &img);
+        q->ple_img = img ? (int)img : q->ple_eos;
+        q->ple_head_dim = (int)q4e_req_int(g, "embedding_length_per_layer_input", 16, 4096);
+        q->ple_n_heads = (q->ple_ngram - 1) * q->ple_heads_per_ngram;
+        if (q->ple_n_heads > Q4E_MAX_PLE_HEADS) gguf_fail(g, "qwen4exp: too many PLE heads%s", NULL);
+        q->ple_dim = q->ple_n_heads * q->ple_head_dim;
+
+        const GgufKV *km = gguf_get_array(g, "qwen4exp.ple.layer_multipliers", GV_U64);
+        const GgufKV *ko = gguf_get_array(g, "qwen4exp.ple.head_offsets", GV_U64);
+        const GgufKV *kv = gguf_get_array(g, "qwen4exp.ple.head_vocab_sizes", GV_U64);
+        if (!km || km->n < (uint64_t)q->ple_ngram || !ko || ko->n < (uint64_t)q->ple_n_heads ||
+            !kv || kv->n < (uint64_t)q->ple_n_heads)
+            gguf_fail(g, "qwen4exp: missing or short PLE hash metadata arrays%s", NULL);
+        for (int i = 0; i < q->ple_ngram; i++)
+            memcpy(&q->ple_mult[i], g->map + km->off + (size_t)i * 8, 8);
+        for (int h = 0; h < q->ple_n_heads; h++) {
+            uint64_t off_h = 0, voc_h = 0;
+            memcpy(&off_h, g->map + ko->off + (size_t)h * 8, 8);
+            memcpy(&voc_h, g->map + kv->off + (size_t)h * 8, 8);
+            if (voc_h == 0 || off_h + voc_h > INT32_MAX)
+                gguf_fail(g, "qwen4exp: PLE head range out of int32 bounds%s", NULL);
+            q->ple_off[h] = (uint32_t)off_h;
+            q->ple_vocab[h] = (uint32_t)voc_h;
+            if ((int64_t)(off_h + voc_h) > q->ple_rows) q->ple_rows = (int64_t)(off_h + voc_h);
+        }
+    }
+    q->ple_scale = 1.0f;
+}
+
+static int q4e_mat_opt(RqModel *m, QuantizedTensor *dst, const char *name, int d, int k, int e, int required) {
+    const Gguf *g = &m->gguf;
+    const GgufTensor *t = gguf_tensor(g, name);
+    if (!t) {
+        if (!required) { memset(dst, 0, sizeof(*dst)); return 0; }
+        gguf_fail(g, "tensor %s not found", name);
+    }
+    int nd = e ? 3 : 2;
+    if (t->n_dims != (uint32_t)nd || t->ne[0] != (uint64_t)k || t->ne[1] != (uint64_t)d || (e && t->ne[2] != (uint64_t)e)) {
+        char msg[200];
+        snprintf(msg, sizeof(msg), "tensor %%s has shape [%llu, %llu, %llu], need [%d, %d, %d]",
+                 (unsigned long long)t->ne[0], (unsigned long long)t->ne[1],
+                 (unsigned long long)(t->n_dims > 2 ? t->ne[2] : 0), k, d, e);
+        gguf_fail(g, msg, name);
+    }
+    int fp = fp_type((int)t->type);
+    if (!fp && t->type != GGML_Q8_0 && t->type != GGML_Q5_0 && t->type != GGML_Q5_1 &&
+        (t->type < GGML_Q2_K || t->type > GGML_Q6_K) && !iq_type((int)t->type)) {
+        char msg[200];
+        snprintf(msg, sizeof(msg), "tensor %%s has unsupported ggml type %u for qwen4exp", t->type);
+        gguf_fail(g, msg, name);
+    }
+    if (t->size == UINT64_MAX) gguf_fail(g, "tensor %s: rows are not a whole number of blocks", name);
+    dst->b = t->data;
+    dst->type = (int)t->type;
+    return 1;
+}
+
+static void q4e_f32(RqModel *m, const float **dst, const char *name, size_t n, int copy, size_t *off) {
+    const Gguf *g = &m->gguf;
+    const GgufTensor *t = gguf_tensor(g, name);
+    if (!t) gguf_fail(g, "tensor %s not found", name);
+    uint64_t elems = 1;
+    for (uint32_t i = 0; i < t->n_dims; i++) elems *= t->ne[i];
+    if (elems != (uint64_t)n) gguf_fail(g, "tensor %s: unexpected element count", name);
+    if (t->type != GGML_F32 && t->type != GGML_F16 && t->type != GGML_BF16)
+        gguf_fail(g, "tensor %s: expected F32/F16/BF16", name);
+    *off = (*off + 63) & ~(size_t)63;
+    if (copy) {
+        float *p = (float *)(m->q4e->buf + *off);
+        if (t->type == GGML_F32) {
+            memcpy(p, t->data, n * sizeof(float));
+        } else if (t->type == GGML_F16) {
+            const uint16_t *h = (const uint16_t *)t->data;
+            for (size_t i = 0; i < n; i++) p[i] = fp16_to_f32(h[i]);
+        } else {
+            const uint16_t *h = (const uint16_t *)t->data;
+            for (size_t i = 0; i < n; i++) p[i] = bf16_f32(h[i]);
+        }
+        *dst = p;
+    }
+    *off += n * sizeof(float);
+}
+
+static void q4e_hc_load(RqModel *m, Q4eHc *hc, const char *pfx, int has_inject, int copy, size_t *off) {
+    Q4eModel *q = m->q4e;
+    int hc_dim = q->hc * m->config.dim, hc_lr = q->hc_lr;
+    char nm[128];
+    snprintf(nm, sizeof(nm), "%s_norm.weight", pfx);
+    q4e_f32(m, &hc->norm, nm, (size_t)hc_dim, copy, off);
+    snprintf(nm, sizeof(nm), "%s_up.weight", pfx);
+    q4e_mat_opt(m, &hc->up, nm, hc_dim, hc_lr, 0, 1);
+    hc->has_inject = has_inject;
+    if (has_inject) {
+        snprintf(nm, sizeof(nm), "%s_down_inject.weight", pfx);
+        if (!q4e_mat_opt(m, &hc->down_inject, nm, hc_lr + q->hc, hc_dim, 0, 0)) {
+            snprintf(nm, sizeof(nm), "%s_down.weight", pfx);
+            q4e_mat_opt(m, &hc->down, nm, hc_lr, hc_dim, 0, 1);
+            snprintf(nm, sizeof(nm), "%s_inject.weight", pfx);
+            q4e_mat_opt(m, &hc->inject, nm, q->hc, hc_dim, 0, 1);
+        }
+    } else {
+        snprintf(nm, sizeof(nm), "%s_down.weight", pfx);
+        q4e_mat_opt(m, &hc->down, nm, hc_lr, hc_dim, 0, 1);
+    }
+}
+
+static void q4e_load_layer(RqModel *m, Q4eLayer *L, int l, int copy, size_t *off) {
+    Q4eModel *q = m->q4e;
+    const Config *p = &m->config;
+    const Hybrid *hy = &m->hy;
+    int D = p->dim, H = p->n_heads, KV = p->n_kv_heads, hd = p->head_dim;
+    int hc_dim = q->hc * D;
+    char nm[128], pfx[64];
+
+    snprintf(pfx, sizeof(pfx), "blk.%d.hc_attn", l);
+    q4e_hc_load(m, &L->hc_attn, pfx, 1, copy, off);
+    snprintf(pfx, sizeof(pfx), "blk.%d.hc_ffn", l);
+    q4e_hc_load(m, &L->hc_ffn, pfx, 1, copy, off);
+
+    if (L->is_recr) {
+        snprintf(nm, sizeof(nm), "blk.%d.attn_qkv_gate.weight", l);
+        if (!q4e_mat_opt(m, &L->wqkv_z, nm, hy->conv_dim + hy->vdim, D, 0, 0)) {
+            snprintf(nm, sizeof(nm), "blk.%d.attn_qkv.weight", l);
+            q4e_mat_opt(m, &L->wqkv, nm, hy->conv_dim, D, 0, 1);
+            snprintf(nm, sizeof(nm), "blk.%d.attn_gate.weight", l);
+            q4e_mat_opt(m, &L->wz, nm, hy->vdim, D, 0, 1);
+        }
+        snprintf(nm, sizeof(nm), "blk.%d.ssm_ba.weight", l);
+        if (!q4e_mat_opt(m, &L->wba, nm, 2 * hy->nv, D, 0, 0)) {
+            snprintf(nm, sizeof(nm), "blk.%d.ssm_alpha.weight", l);
+            q4e_mat_opt(m, &L->wa, nm, hy->nv, D, 0, 1);
+            snprintf(nm, sizeof(nm), "blk.%d.ssm_beta.weight", l);
+            q4e_mat_opt(m, &L->wb, nm, hy->nv, D, 0, 1);
+        }
+        snprintf(nm, sizeof(nm), "blk.%d.ssm_out.weight", l);
+        q4e_mat_opt(m, &L->wso, nm, D, hy->vdim, 0, 1);
+        snprintf(nm, sizeof(nm), "blk.%d.ssm_conv1d.weight", l);
+        q4e_f32(m, &L->ssm_conv, nm, (size_t)hy->conv * hy->conv_dim, copy, off);
+        snprintf(nm, sizeof(nm), "blk.%d.ssm_a", l);
+        q4e_f32(m, &L->ssm_a, nm, (size_t)hy->nv, copy, off);
+        snprintf(nm, sizeof(nm), "blk.%d.ssm_dt.bias", l);
+        q4e_f32(m, &L->ssm_dt, nm, (size_t)hy->nv, copy, off);
+        snprintf(nm, sizeof(nm), "blk.%d.ssm_norm.weight", l);
+        q4e_f32(m, &L->ssm_norm, nm, (size_t)hy->dv, copy, off);
+    } else {
+        snprintf(nm, sizeof(nm), "blk.%d.attn_q.weight", l);
+        q4e_mat_opt(m, &L->wq, nm, 2 * H * hd, D, 0, 1);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_k.weight", l);
+        q4e_mat_opt(m, &L->wk, nm, KV * hd, D, 0, 1);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_v.weight", l);
+        q4e_mat_opt(m, &L->wv, nm, KV * hd, D, 0, 1);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_output.weight", l);
+        q4e_mat_opt(m, &L->wo, nm, D, H * hd, 0, 1);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_q_norm.weight", l);
+        q4e_f32(m, &L->q_norm, nm, (size_t)hd, copy, off);
+        snprintf(nm, sizeof(nm), "blk.%d.attn_k_norm.weight", l);
+        q4e_f32(m, &L->k_norm, nm, (size_t)hd, copy, off);
+        if (L->compress_ratio > 0) {
+            snprintf(nm, sizeof(nm), "blk.%d.indexer.q_proj.weight", l);
+            q4e_mat_opt(m, &L->idx_q, nm, q->idx_n_head * q->idx_head_dim, D, 0, 1);
+            snprintf(nm, sizeof(nm), "blk.%d.indexer.k_proj.weight", l);
+            q4e_mat_opt(m, &L->idx_k, nm, q->idx_head_dim, D, 0, 1);
+            snprintf(nm, sizeof(nm), "blk.%d.indexer.q_norm.weight", l);
+            q4e_f32(m, &L->idx_q_norm, nm, (size_t)q->idx_head_dim, copy, off);
+            snprintf(nm, sizeof(nm), "blk.%d.indexer.k_norm.weight", l);
+            q4e_f32(m, &L->idx_k_norm, nm, (size_t)q->idx_head_dim, copy, off);
+        }
+    }
+
+    if (L->is_ple) {
+        snprintf(nm, sizeof(nm), "blk.%d.ple_key.weight", l);
+        q4e_mat_opt(m, &L->ple_key, nm, hc_dim, q->ple_dim, 0, 1);
+        snprintf(nm, sizeof(nm), "blk.%d.ple_value.weight", l);
+        q4e_mat_opt(m, &L->ple_value, nm, D, q->ple_dim, 0, 1);
+        snprintf(nm, sizeof(nm), "blk.%d.ple_norm_key.weight", l);
+        q4e_f32(m, &L->ple_norm_key, nm, (size_t)hc_dim, copy, off);
+        snprintf(nm, sizeof(nm), "blk.%d.ple_norm_query.weight", l);
+        q4e_f32(m, &L->ple_norm_query, nm, (size_t)hc_dim, copy, off);
+        snprintf(nm, sizeof(nm), "blk.%d.ple_norm_conv.weight", l);
+        q4e_f32(m, &L->ple_norm_conv, nm, (size_t)hc_dim, copy, off);
+        snprintf(nm, sizeof(nm), "blk.%d.ple_conv1d.weight", l);
+        q4e_f32(m, &L->ple_conv1d, nm, (size_t)q->ple_conv_k * hc_dim, copy, off);
+    }
+
+    // MoE FFN
+    snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_inp.weight", l);
+    {
+        const float *rp = NULL;
+        q4e_f32(m, &rp, nm, (size_t)q->n_experts * D, copy, off);
+        if (copy) { L->router.p = rp; L->router.bf16 = 0; }
+    }
+    snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_up_exps.weight", l);
+    if (q4e_mat_opt(m, &L->gate_up_exps, nm, 2 * q->exp_ffn, D, q->n_experts, 0)) {
+        L->exps_fused = 1;
+    } else {
+        L->exps_fused = 0;
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_exps.weight", l);
+        q4e_mat_opt(m, &L->gate_exps, nm, q->exp_ffn, D, q->n_experts, 1);
+        snprintf(nm, sizeof(nm), "blk.%d.ffn_up_exps.weight", l);
+        q4e_mat_opt(m, &L->up_exps, nm, q->exp_ffn, D, q->n_experts, 1);
+    }
+    snprintf(nm, sizeof(nm), "blk.%d.ffn_down_exps.weight", l);
+    q4e_mat_opt(m, &L->down_exps, nm, D, q->exp_ffn, q->n_experts, 1);
+
+    snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_inp_shexp.weight", l);
+    q4e_f32(m, &L->sh_gate_inp, nm, (size_t)D, copy, off);
+    snprintf(nm, sizeof(nm), "blk.%d.ffn_gate_shexp.weight", l);
+    q4e_mat_opt(m, &L->sh_gate, nm, q->shexp_ffn, D, 0, 1);
+    snprintf(nm, sizeof(nm), "blk.%d.ffn_up_shexp.weight", l);
+    q4e_mat_opt(m, &L->sh_up, nm, q->shexp_ffn, D, 0, 1);
+    snprintf(nm, sizeof(nm), "blk.%d.ffn_down_shexp.weight", l);
+    q4e_mat_opt(m, &L->sh_down, nm, D, q->shexp_ffn, 0, 1);
+}
+
+static void q4e_weights(RqModel *m, int copy) {
+    Q4eModel *q = m->q4e;
+    const Config *p = &m->config;
+    const Hybrid *hy = &m->hy;
+    const Gguf *g = &m->gguf;
+    int D = p->dim, V = p->vocab_size;
+    int hc_dim = q->hc * D;
+    size_t off = 0;
+
+    q4e_mat_opt(m, &q->embd, "token_embd.weight", V, D, 0, 1);
+    if (!q4e_mat_opt(m, &q->head, "output.weight", V, D, 0, 0))
+        q->head = q->embd;
+    q4e_hc_load(m, &q->hc_head, "output_hc", 0, copy, &off);
+
+    if (q->ple_on) {
+        const GgufTensor *pt = gguf_tensor(g, "per_layer_token_embd.weight");
+        if (!pt || pt->n_dims != 2 || pt->ne[0] != (uint64_t)q->ple_head_dim || (int64_t)pt->ne[1] < q->ple_rows)
+            gguf_fail(g, "tensor per_layer_token_embd.weight missing or wrong shape%s", NULL);
+        q->ple_rows = (int64_t)pt->ne[1];
+        q->ple_embd.b = pt->data;
+        q->ple_embd.type = (int)pt->type;
+        const GgufTensor *ps = gguf_tensor(g, "per_layer_token_embd.scale");
+        if (ps && ps->type == GGML_F32 && copy)
+            memcpy(&q->ple_scale, ps->data, 4);
+    }
+
+    for (int l = 0; l < p->n_layers; l++)
+        q4e_load_layer(m, &q->layer[l], l, copy, &off);
+
+    // Optional MTP block (blk.<n_layers> when nextn_predict_layers == 1)
+    if (hy->nextn == 1) {
+        int ml = p->n_layers;
+        char nm[128], pfx[64];
+        snprintf(nm, sizeof(nm), "blk.%d.nextn.eh_proj.weight", ml);
+        if (gguf_tensor(g, nm)) {
+            q->mtp_layer.is_recr = 0;
+            q->mtp_layer.is_ple = 0;
+            q->mtp_layer.compress_ratio = q->idx_kpool;
+            q4e_load_layer(m, &q->mtp_layer, ml, copy, &off);
+            q4e_mat_opt(m, &q->mtp_eh_proj, nm, D, 2 * D, 0, 1);
+            snprintf(nm, sizeof(nm), "blk.%d.nextn.enorm.weight", ml);
+            q4e_f32(m, &q->mtp_enorm, nm, (size_t)D, copy, &off);
+            snprintf(nm, sizeof(nm), "blk.%d.nextn.hnorm.weight", ml);
+            q4e_f32(m, &q->mtp_hnorm, nm, (size_t)hc_dim, copy, &off);
+            snprintf(pfx, sizeof(pfx), "blk.%d.nextn.hc_head", ml);
+            q4e_hc_load(m, &q->mtp_hc_head, pfx, 0, copy, &off);
+            q->has_mtp = 1;
+            m->mtp.layer = ml;
+        }
+    }
+
+    if (!copy) {
+        q->buf_bytes = off;
+        size_t tot = 0;
+        for (int s = 0; s < g->n_shards; s++) tot += (size_t)g->shard_size[s];
+        q->read_mapped = tot;
+    }
+}
+
+static void q4e_free(RqModel *m) {
+    if (!m->q4e) return;
+    if (!m->borrowed) {
+        free(m->q4e->buf);
+        free(m->q4e->layer);
+    }
+    free(m->q4e);
+    m->q4e = NULL;
+}
+
 static void gguf_map_mtp(RqModel *m) {
     // the MTP block (MtpBlock): qwen35 with nextn_predict_layers 1, blk.<n_layers> after the main layers. Validated
     // from the tensor directory (every tensor present with its shape and a type the kernels take; norms F32); not
@@ -732,7 +1084,7 @@ static void model_layers(RqModel *m, LoadErr *e) {
     if (!m->kv_layer || !m->lin_layer) load_fail(e, "malloc failed!");
     m->n_attn = 0;
     for (int l = 0, nl = 0; l < L; l++) {
-        int att = !m->hy.on || (l + 1) % m->hy.interval == 0;
+        int att = m->q4e ? !m->q4e->layer[l].is_recr : (!m->hy.on || (l + 1) % m->hy.interval == 0);
         m->kv_layer[l] = att ? m->n_attn++ : -1;
         m->lin_layer[l] = att ? -1 : nl++;
     }
@@ -950,7 +1302,7 @@ static int repack_types(RqModel *m) {
     // RqModelOpts.repack: the matmul weights' types -> their --repack layouts (iq_repack_type: IQ3_XXS / IQ3_S on the
     // AVX-512 builds), before the memory estimate and prepare_weights; how many. (A tied classifier's embedding rows still
     // come from the file's blocks: iq_dequant_row reads them as the base type)
-    if (m->ink) return 0; // (Inkling's weights stay in the mapping until its forward's prepare step)
+    if (m->ink || m->q4e) return 0; // (Inkling / qwen4exp weights stay in the mapping)
     if (m->repack <= 0 || !m->is_gguf) return 0;
     PrepMat mt[PREP_MAX];
     int nm = prep_mats(m, mt), n = 0;
@@ -984,7 +1336,7 @@ static int act256_auto(const RqModel *m) {
 
 static void act256_flags(RqModel *m) {
     // RqModelOpts.act256: every matmul weight's kernels take the activations' scale per 256 (QuantizedTensor.act256)
-    if (m->ink) return;
+    if (m->ink || m->q4e) return;
     PrepMat mt[PREP_MAX];
     int nm = prep_mats(m, mt);
     for (int i = 0; i < nm; i++)
@@ -1175,7 +1527,7 @@ static int prepare_weights(RqModel *m, int fd, int drop, LoadErr *e, char *warni
     // Was: faults on both sides + one MADV_DONTNEED of the mapped source per tensor, ~90 ms; now
     // ~25 ms (12 threads). drop: the page cache of each matrix is dropped once it is converted (drop_cached).
     // Returns 1 if the weights were converted (0: a .bin on the generic kernels, which run from the mapping)
-    if (m->ink) return 0; // (the mapping is the weight store until the Inkling forward's prepare step)
+    if (m->ink || m->q4e) return 0; // (the mapping is the weight store for Inkling / qwen4exp)
     TransformerWeights *w = &m->weights;
     PrepMat mt[PREP_MAX];
     int nm = prep_mats(m, mt);
@@ -1305,6 +1657,19 @@ static size_t ctx_mem(const RqModel *m, int nb, int max_ctx, int nt) {
 static void model_mem(RqModel *m, int kv_type, int ck) {
     // the estimates (rq_model_mem) from the shapes and the tensor directory (no tensor data read)
     RqModelMem *o = &m->mem;
+    if (m->q4e) {
+        const Q4eModel *q = m->q4e;
+        size_t V = m->config.vocab_size, cap = 1;
+        while (cap < 2 * V) cap <<= 1;
+        size_t meta = m->gguf.data_off;
+        o->weights = q->read_mapped + q->buf_bytes;
+        o->read = q->read_mapped + q->buf_bytes;
+        o->runtime = V * (sizeof(char *) + 3 * sizeof(int)) + cap * 8 + 2 * meta +
+                     ctx_mem(m, RQ_BATCH_MAX, m->config.seq_len, rq_threads()) + ((size_t)64 << 20);
+        seq_mem(m, m->config.seq_len, kv_type, ck, &o->seq);
+        o->total = o->weights + o->runtime + o->seq.total;
+        return;
+    }
     if (m->ink) {
         // Inkling: the mapped matrices (all experts), the copied F32 / narrowed BF16 rows, the tokenizer
         // and one sequence's 48 KV slots and conv states. read: a decoded token's bytes with all experts
@@ -1537,6 +1902,11 @@ static int64_t file_size_of(FILE *f) {
 }
 
 static void unmap_file(RqModel *m) {
+#ifndef _WIN32
+    for (int s = 1; s < m->gguf.n_shards; s++)
+        if (m->gguf.shard_map[s]) munmap((void *)m->gguf.shard_map[s], (size_t)m->gguf.shard_size[s]);
+#endif
+    m->gguf.n_shards = 0;
     if (m->data) munmap(m->data, m->file_size);
     m->data = NULL;
     m->gguf.map = NULL;
@@ -1564,8 +1934,10 @@ static void load_tokenizer_only(RqModel *m, const char *path, Loader *ld) {
         m->gguf.path = path;
         m->gguf.err = e;
         gguf_parse(&m->gguf);
+        gguf_parse_shards(&m->gguf);
         gguf_config(&m->gguf, &m->config, &m->rope_theta, &m->rope_dim, &m->hy);
         ink_config(m); // (also marks tokenizer-only models as Inkling for RqModelInfo)
+        q4e_config(m);
         m->chat = gguf_chat_variant(&m->gguf);
         m->samp_set = gguf_sampling(&m->gguf, &m->samp_temp, &m->samp_topp, &m->samp_topk);
         build_tokenizer_gguf(&m->tok, &m->gguf, m->config.vocab_size);
@@ -1616,8 +1988,10 @@ static void load_model(RqModel *m, const char *path, const RqModelOpts *o, Loade
         m->gguf.path = path;
         m->gguf.err = e;
         gguf_parse(&m->gguf);
+        gguf_parse_shards(&m->gguf);
         gguf_config(&m->gguf, c, &m->rope_theta, &m->rope_dim, &m->hy);
         ink_config(m); // (no-op for qwen3 / qwen35; Inkling's metadata before the loop schedule)
+        q4e_config(m);
         m->chat = gguf_chat_variant(&m->gguf);
         m->samp_set = gguf_sampling(&m->gguf, &m->samp_temp, &m->samp_topp, &m->samp_topk);
         // (an MTP block: not in c->n_layers, gguf_config; validated by gguf_map_weights, gguf_map_mtp)
@@ -1633,6 +2007,7 @@ static void load_model(RqModel *m, const char *path, const RqModelOpts *o, Loade
         m->rope_dim = c->head_dim;
     }
     model_layers(m, e);
+    m->hdim = m->q4e ? m->q4e->hc * m->config.dim : m->config.dim;
     if (gs_models > 0 && GS != c->group_size)
         load_fail(e, "%s: group size %d, but a model with group size %d is loaded (one group size per process)", path,
                   c->group_size, GS);
@@ -1663,6 +2038,7 @@ static void load_model(RqModel *m, const char *path, const RqModelOpts *o, Loade
                   c->n_kv_heads, c->head_dim, c->dim, c->hidden_dim, GS, m->hy.on ? ", linear attention" : "");
     if (m->is_gguf) {
         if (m->ink) ink_weights(m, 0);
+        else if (m->q4e) q4e_weights(m, 0);
         else gguf_map_weights(m);
     } else
         bin_map_weights(m, path, e);
@@ -1682,7 +2058,11 @@ static void load_model(RqModel *m, const char *path, const RqModelOpts *o, Loade
     }
     if (m->is_gguf) {
         if (m->ink) ink_weights(m, 1);
-        else {
+        else if (m->q4e) {
+            m->q4e->buf = calloc(m->q4e->buf_bytes ? m->q4e->buf_bytes : 1, 1);
+            if (!m->q4e->buf) load_fail(e, "malloc failed!");
+            q4e_weights(m, 1);
+        } else {
             gguf_copy_norms(m);
             trl_load_sides(m);
         }
@@ -1800,6 +2180,7 @@ void rq_model_free(RqModel *m) {
         free(m->cls_bands);
     }
     ink_free(m);
+    q4e_free(m);
     free(m->gguf.kv);
     free(m->gguf.t);
     free(m->app);
@@ -1851,6 +2232,37 @@ static void mtp_build(RqModel *v, const RqMtpOpts *o, MtpLoader *ld) {
     v->n_apps = 1;
     if (!(v->app = malloc(sizeof(LayerApp)))) load_fail(e, "malloc failed!");
     v->app[0] = (LayerApp) { 0, 0, 0, 0, -1 };
+    if (t->q4e) {
+        Q4eModel *vq = v->q4e = calloc(1, sizeof(Q4eModel));
+        if (!vq) load_fail(e, "malloc failed!");
+        *vq = *t->q4e;
+        vq->is_mtp_view = 1;
+        vq->ple_on = 0;
+        vq->layer = &vq->mtp_layer;
+        vq->hc_head = t->q4e->mtp_hc_head;
+        vq->buf = NULL;
+        vq->buf_bytes = 0;
+        vq->read_mapped = 0;
+        v->hdim = t->hdim;
+        if (!forward_model_init(v)) load_fail(e, "%s: qwen4exp MTP block of an unsupported shape", path);
+        v->cls_n[0] = V;
+        v->cls_lo[0] = v->cls_lo[1] = v->cls_n[1] = 0;
+        if (o->vocab < 0) load_fail(e, "bad MTP vocabulary %d", o->vocab);
+        if (o->vocab > 0) {
+            if (!t->has_tok) load_fail(e, "%s: an MTP vocabulary subset needs the tokenizer", path);
+            int first = V;
+            for (int i = 0; i < t->tok.n_added; i++)
+                first = t->tok.added[i] < first ? t->tok.added[i] : first;
+            int hi = o->vocab < V ? (o->vocab + 15) / 16 * 16 : V, lo1 = first / 16 * 16;
+            if (hi < lo1) {
+                v->cls_n[0] = hi;
+                v->cls_lo[1] = lo1;
+                v->cls_n[1] = V - lo1;
+            }
+        }
+        model_mem(v, KV_F16, 0);
+        return;
+    }
     QuantizedTensor **dst[] = { &w->wq, &w->wk, &w->wv, &w->wo, &w->w1, &w->w2, &w->w3, &w->eh_proj };
     const QuantizedTensor *src[] = { &x->wq, &x->wk, &x->wv, &x->wo, &x->w1, &x->w2, &x->w3, &x->eh_proj };
     for (size_t i = 0; i < sizeof(dst) / sizeof(dst[0]); i++) {
@@ -2018,6 +2430,7 @@ void rq_model_info(const RqModel *m, RqModelInfo *info) {
     info->fingerprint = m->fp;
     info->act256 = m->act256;
     info->inkling = m->ink != NULL;
+    info->hdim = m->hdim ? m->hdim : c->dim;
 }
 
 // ---------------------------------------------------------------------------- test hook

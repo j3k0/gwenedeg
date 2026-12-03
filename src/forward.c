@@ -34,6 +34,10 @@ static inline int trl_cls_phases(const RqModel *m, int nsel);
 struct InkScratch;
 static void ink_scratch_free(struct InkScratch *S);
 static int ink_phase_capacity(RqCtx *c); // (the most phases one of its jobs takes)
+static void q4e_scratch_free(struct Q4eScratch *S);
+static int q4e_phases(const RqModel *m, int has_logits);
+static size_t q4e_extra_floats(const RqModel *m);
+static size_t q4e_ple_conv_floats(const RqModel *m);
 
 // rows b0..b0+n-1 of a batched pass: seq's positions pos0..; the segment's logits mode, its hidden rows' output and its
 // MTP view's h input rows (RqSegment.hidden / h_in, NULL: none / zeros)
@@ -123,6 +127,9 @@ struct RqCtx {
     struct InkScratch *ink;
     void *ink_rows;
     int ink_rows_n, ink_err;
+    // Qwen3.8-Flash-Next (qwen4exp): the pass's scratch (q4e.h) and error
+    struct Q4eScratch *q4e;
+    int q4e_err;
     char err[256];      // the last error's details
 #ifdef GWENEDEG_PROFILE
     double pf_time[PF_N], pf_t;
@@ -196,11 +203,19 @@ RqSeq *rq_seq_new(const RqModel *m, int capacity, int kv_type, int *err) {
     for (int i = 0; i < RQ_SEQ_CK_MAX; i++)
         s->ck[i].pos = -1;
     s->hpos = -1;
-    if (m->mtp_of && !(s->hprev = malloc((size_t)p->dim * sizeof(float)))) { e = RQ_ERR_NOMEM; goto fail; }
+    if (m->mtp_of && !(s->hprev = malloc((size_t)m->hdim * sizeof(float)))) { e = RQ_ERR_NOMEM; goto fail; }
     if (m->hy.on) {
-        s->ssm_bytes = (size_t)m->n_ssm * m->ssm_layer * sizeof(float);
+        size_t q4e_ex = q4e_extra_floats(m);
+        s->ssm_bytes = ((size_t)m->n_ssm * m->ssm_layer + q4e_ex) * sizeof(float);
         s->ssm = alloc_big(s->ssm_bytes);
         if (!s->ssm) { e = RQ_ERR_NOMEM; goto fail; }
+        if (q4e_ex) {
+            size_t pf = q4e_ple_conv_floats(m);
+            s->q4e_ple_conv = s->ssm + (size_t)m->n_ssm * m->ssm_layer;
+            s->q4e_ple_conv_n = pf;
+            s->q4e_idx_raw = s->q4e_ple_conv + pf;
+            s->q4e_idx_raw_n = q4e_ex - pf;
+        }
     }
     if (!s->key_cache || !s->value_cache || !s->tokens) { e = RQ_ERR_NOMEM; goto fail; }
     if (err) *err = RQ_OK;
@@ -221,6 +236,8 @@ void rq_seq_free(RqSeq *s) {
     free(s->tokens);
     free(s->hprev);
     free(s->ink_conv);
+    if (!s->m || !s->m->hy.on) { free(s->q4e_ple_conv); free(s->q4e_idx_raw); }
+    free(s->q4e_idx_pool);
     free(s);
 }
 
@@ -317,6 +334,8 @@ static void ck_forget_pending(RqSeq *s) {
 void rq_seq_reset(RqSeq *s) {
     if (s->ink_conv) // (Inkling's conv histories: a fresh sequence starts with none)
         memset(s->ink_conv, 0, s->ink_conv_n * sizeof(float));
+    if (s->q4e_idx_pool)
+        memset(s->q4e_idx_pool, 0, s->q4e_idx_pool_n * sizeof(float));
     s->len = 0;
     s->hvalid = 0;
     s->hpos = -1;
@@ -614,7 +633,7 @@ int rq_seq_copy(RqSeq *dst, const RqSeq *src, int n) {
     // (an MTP view's rows, as a truncation of src: internal.h)
     dst->hvalid = src->hvalid < n ? src->hvalid : n;
     dst->hpos = src->hpos <= n - 1 ? src->hpos : -1;
-    if (dst->hpos >= 0 && dst->hprev && src->hprev) memcpy(dst->hprev, src->hprev, (size_t)src->m->config.dim * sizeof(float));
+    if (dst->hpos >= 0 && dst->hprev && src->hprev) memcpy(dst->hprev, src->hprev, (size_t)src->m->hdim * sizeof(float));
     return RQ_OK;
 }
 
@@ -807,7 +826,9 @@ RqCtx *rq_ctx_new(const RqModel *mc, int nb_max, int max_ctx, int *err) {
     if (m->hy.on && ncnt < 1 + 2 * m->hy.nv) ncnt = 1 + 2 * m->hy.nv; // (the linear layers of batch_decode_worker)
     int dcnt = 2 * m->n_apps * p->n_kv_heads + dn_counters(m); // (decode_worker)
     // (Inkling-2: ~47 phases per application plus the classifier's blocks: ink_phases; the counters are not used)
-    int nph = m->ink ? ink_phase_capacity(c) : 10 * m->n_apps + 8 + (m->trl ? 12 * m->n_apps + 8 + trl_cls_phases(m, c->nb_max > 1 ? c->nb_max : 1) : 0);
+    int nph = m->ink ? ink_phase_capacity(c)
+            : m->q4e ? q4e_phases(m, 1)
+            : 10 * m->n_apps + 8 + (m->trl ? 12 * m->n_apps + 8 + trl_cls_phases(m, c->nb_max > 1 ? c->nb_max : 1) : 0);
     if (rq_sync_init(&c->sync, nph, dcnt > m->n_apps * ncnt + 64 ? dcnt : m->n_apps * ncnt + 64) != 0) goto fail;
     if (err) *err = RQ_OK;
     return c;
@@ -829,6 +850,7 @@ void rq_ctx_free(RqCtx *c) {
         free(bufs[i]);
     if (c->ink) ink_scratch_free(c->ink); // (inkling.h)
     free(c->ink_rows);
+    if (c->q4e) q4e_scratch_free(c->q4e); // (q4e.h)
     rq_sync_free(&c->sync);
     free(c);
 }
@@ -3040,6 +3062,32 @@ static int ink_step(RqCtx *c, RqSeq *s, const int *tokens, int n, float *logits,
     return c->ink_err ? c->ink_err : RQ_OK;
 }
 
+typedef struct { RqCtx *c; RqSeq *s; const int *tokens; int n, last; float *logits, *hidden; const float *h_in; } Q4eJob;
+
+static void q4e_worker(void *arg, int tid, int nt) {
+    Q4eJob *job = arg;
+    int e = q4e_pass(job->c, job->s, job->tokens, job->n, job->logits, job->hidden, job->h_in, job->last, tid, nt);
+    if (e != RQ_OK) job->c->q4e_err = e;
+}
+
+static int q4e_step(RqCtx *c, RqSeq *s, const int *tokens, int n, float *logits, float *hidden, const float *h_in, int last) {
+    c->q4e_err = 0;
+    if (!q4e_scratch_ensure(c, n))
+        return ctx_fail(c, RQ_ERR_NOMEM, "qwen4exp: no memory for scratch");
+    int e = q4e_seq_ensure(s);
+    if (e != RQ_OK)
+        return ctx_fail(c, e, "qwen4exp: no memory for sequence state");
+    if (c->m->hy.on) ck_plan(s, s->len, n);
+    if (rq_begin(&c->sync, q4e_phases(c->m, logits != NULL), 0, rq_nthreads(),
+                 n == 1 ? rq_spin_dec : rq_spin_pf) != 0) {
+        if (c->m->hy.on) ck_unplan(s);
+        return ctx_fail(c, RQ_ERR_NOMEM, "malloc failed!");
+    }
+    Q4eJob job = { c, s, tokens, n, last, logits, hidden, h_in };
+    rq_parallel(q4e_worker, &job);
+    return c->q4e_err ? c->q4e_err : RQ_OK;
+}
+
 static void decode_worker(void *arg, int tid, int nt) {
     (void)nt;
     DecodeJob *job = arg;
@@ -3171,6 +3219,17 @@ static int decode_step(RqCtx *c, RqSeq *s, int token, float *logits, float *hidd
     //   (same results)
     const Config *p = &c->m->config;
     int pos = s->len;
+    if (c->m->q4e) {
+        int e = q4e_step(c, s, &token, 1, logits ? c->logits : NULL, hidden, h_in, 0);
+        if (e == RQ_OK) {
+            s->tokens[pos] = token;
+            seq_grow(s, pos + 1);
+            if (c->m->hy.on) ck_done(s);
+        } else if (c->m->hy.on) {
+            ck_unplan(s);
+        }
+        return e;
+    }
     if (c->m->ink) { // Inkling-2: one pass (the embedding, the schedule, the final norm and the classifier: inkling.h)
         int e = ink_step(c, s, &token, 1, logits ? c->logits : NULL, hidden, 0);
         if (e == RQ_OK) {
@@ -3877,6 +3936,22 @@ int rq_forward_batch(RqCtx *c, const RqSegment *sg, int nseg, float *out, float 
     if (nsel > 0 && !out && !gemv) return ctx_fail(c, RQ_ERR_ARG, "logits of %d rows need an output buffer", nsel);
     if (gemv) out = c->logits;
 
+    if (m->q4e) {
+        if (nseg > 1) return ctx_fail(c, RQ_ERR_ARG, "qwen4exp: one sequence per batched pass");
+        RqSeq *s = sg[0].seq;
+        float *lg = sg[0].logits == RQ_LOGITS_ALL ? out
+                  : sg[0].logits == RQ_LOGITS_LAST ? (out ? out : c->logits) : NULL;
+        int e = q4e_step(c, s, sg[0].tokens, sg[0].n, lg, sg[0].hidden, sg[0].h_in, sg[0].logits == RQ_LOGITS_LAST);
+        if (e == RQ_OK) {
+            memcpy(s->tokens + s->len, sg[0].tokens, (size_t)sg[0].n * sizeof(int));
+            seq_grow(s, s->len + sg[0].n);
+            if (m->hy.on) ck_done(s);
+            if (logits) *logits = nsel ? (nsel == 1 && !any_all && !out ? c->logits : out) : NULL;
+        } else if (m->hy.on) {
+            ck_unplan(s);
+        }
+        return e;
+    }
     if (m->ink) { // Inkling-2: one sequence per pass (its rows run in order through ink_pass: the same bits as decode)
         if (nseg > 1) return ctx_fail(c, RQ_ERR_ARG, "inkling2_loop: one sequence per batched pass");
         RqSeq *s = sg[0].seq;

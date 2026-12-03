@@ -71,6 +71,14 @@ typedef struct Q4eScratch {
     float *thr_tmp;   // [nthr, tmp_stride]
     size_t tmp_stride;
     float *thr_kv;    // [nthr, 2 * ATT_P * hd]
+
+    // Loop adapter scratch (allocated only when q->loop && q->loop->T > 1)
+    float *lp_anchor; // [nb, hc_dim]
+    float *lp_mprev;  // [nb, hc_dim]
+    float *lp_cat;    // [nb, 2 * hc_dim]
+    float *lp_mid;    // [nb, max(entry_rank, mixer_rank)]
+    float *lp_lora_h; // [nb, max_lora_rank]
+    float *lp_lora_h2;// [nb, max_lora_rank]
 } Q4eScratch;
 
 static void q4e_scratch_free(Q4eScratch *S) {
@@ -86,6 +94,8 @@ static void q4e_scratch_free(Q4eScratch *S) {
     free(S->exp_cnt); free(S->exp_off); free(S->act_exp); free(S->grp_tok); free(S->bs_to_grp);
     free(S->moe_xin); free(S->moe_yout);
     free(S->thr_tmp); free(S->thr_kv);
+    free(S->lp_anchor); free(S->lp_mprev); free(S->lp_cat); free(S->lp_mid);
+    free(S->lp_lora_h); free(S->lp_lora_h2);
     free(S);
 }
 
@@ -174,6 +184,21 @@ static Q4eScratch *q4e_scratch_ensure(RqCtx *c, int nb) {
     S->thr_tmp   = malloc((size_t)nthr * S->tmp_stride * sizeof(float));
     S->thr_kv    = malloc((size_t)nthr * 2 * ATT_P * p->head_dim * sizeof(float));
 
+    if (q->loop && q->loop->T > 1) {
+        int mid_r = q->loop->entry_rank > q->loop->mixer_rank ? q->loop->entry_rank : q->loop->mixer_rank;
+        int lr_r = q->loop->max_lora_rank > 0 ? q->loop->max_lora_rank : 16;
+        S->lp_anchor = malloc((size_t)nb * S->hc_dim * sizeof(float));
+        S->lp_mprev  = malloc((size_t)nb * S->hc_dim * sizeof(float));
+        S->lp_cat    = malloc((size_t)nb * 2 * S->hc_dim * sizeof(float));
+        S->lp_mid    = malloc((size_t)nb * mid_r * sizeof(float));
+        S->lp_lora_h = malloc((size_t)nb * lr_r * sizeof(float));
+        S->lp_lora_h2= malloc((size_t)nb * lr_r * sizeof(float));
+        if (!S->lp_anchor || !S->lp_mprev || !S->lp_cat || !S->lp_mid || !S->lp_lora_h || !S->lp_lora_h2) {
+            q4e_scratch_free(S);
+            return NULL;
+        }
+    }
+
     if (!S->res_hc || !S->xn || !S->hc_lo || !S->hc_gate || !S->hc_inj || !S->cur || !S->blk_out ||
         !S->ple_emb || !S->ple_key || !S->ple_val || !S->ple_gated || !S->ple_norm ||
         !S->qkv || !S->z || !S->alpha || !S->beta || !S->dn_out ||
@@ -199,16 +224,18 @@ static size_t q4e_extra_floats(const RqModel *m) {
     if (!m->q4e || m->q4e->is_mtp_view) return 0;
     const Q4eModel *q = m->q4e;
     size_t pf = q4e_ple_conv_floats(m);
-    size_t rf = (q->idx_kpool > 0 && m->n_attn > 0) ? (size_t)m->n_attn * q->idx_kpool * q->idx_head_dim : 0;
+    int nk = m->n_kvs > 0 ? m->n_kvs : m->n_attn;
+    size_t rf = (q->idx_kpool > 0 && nk > 0) ? (size_t)nk * q->idx_kpool * q->idx_head_dim : 0;
     return pf + rf;
 }
 
 static int q4e_seq_ensure(RqSeq *s) {
     const RqModel *m = s->m;
     const Q4eModel *q = m->q4e;
-    if (q->idx_kpool > 0 && m->n_attn > 0) {
+    int nk = m->n_kvs > 0 ? m->n_kvs : m->n_attn;
+    if (q->idx_kpool > 0 && nk > 0) {
         if (!m->hy.on) {
-            size_t rneed = (size_t)m->n_attn * q->idx_kpool * q->idx_head_dim;
+            size_t rneed = (size_t)nk * q->idx_kpool * q->idx_head_dim;
             if (!s->q4e_idx_raw || s->q4e_idx_raw_n < rneed) {
                 free(s->q4e_idx_raw);
                 s->q4e_idx_raw = calloc(rneed ? rneed : 1, sizeof(float));
@@ -216,7 +243,7 @@ static int q4e_seq_ensure(RqSeq *s) {
                 if (!s->q4e_idx_raw) return RQ_ERR_NOMEM;
             }
         }
-        size_t pneed = (size_t)m->n_attn * (size_t)(s->cap / q->idx_kpool + 1) * q->idx_head_dim;
+        size_t pneed = (size_t)nk * (size_t)(s->cap / q->idx_kpool + 1) * q->idx_head_dim;
         if (!s->q4e_idx_pool || s->q4e_idx_pool_n < pneed) {
             free(s->q4e_idx_pool);
             s->q4e_idx_pool = calloc(pneed ? pneed : 1, sizeof(float));
@@ -229,9 +256,19 @@ static int q4e_seq_ensure(RqSeq *s) {
 
 static int q4e_phases(const RqModel *m, int has_logits) {
     const Q4eModel *q = m->q4e;
+    const Q4eLoop *lp = (q->loop && q->loop->T > 1) ? q->loop : NULL;
     int n = q->is_mtp_view ? 2 : 1; // embedding / MTP input
-    for (int l = 0; l < m->config.n_layers; l++) {
+    int n_apps = m->app ? m->n_apps : m->config.n_layers;
+    for (int a = 0; a < n_apps; a++) {
+        int l = m->app ? m->app[a].phys : a;
+        int pass = m->app ? m->app[a].pass : 0;
         const Q4eLayer *L = &q->layer[l];
+        if (lp) {
+            if (l == lp->core_start && pass == 0) n += 1; // save anchor
+            if (l == lp->core_start && pass >= 1) n += 3; // workspace entry
+            if (pass >= 1) n += 3 + 9; // cross-pass mixer + up to 9 LoRA proj_a phases
+            else if (l >= lp->core_end && l < lp->core_end + lp->coda_n) n += 9; // coda LoRAs
+        }
         if (L->is_ple) n += 4;
         n += 4; // hc_attn mix
         n += L->is_recr ? 6 : 5; // token mixer
@@ -543,6 +580,34 @@ static void q4e_kv_block(const RqSeq *s, int hd, int nkv, uint64_t loff, int g, 
     *out_v = vf;
 }
 
+static inline float q4e_f32_dot(const float *a, const float *b, int n) {
+    int n16 = n & ~15;
+    float s = n16 ? rq_dot16(a, b, n16) : 0.0f;
+    for (int i = n16; i < n; i++) s += a[i] * b[i];
+    return s;
+}
+
+static inline void q4e_lora_proj_a(const Q4eLora *lr, const float *x, int x_stride,
+                                   float *h, int nb, int lo, int hi) {
+    const int r = lr->rank, in_dim = lr->in_dim;
+    (void)nb;
+    for (int it = lo; it < hi; it++) {
+        int b = it / r, j = it % r;
+        h[(size_t)b * r + j] = q4e_f32_dot(lr->a + (size_t)j * in_dim, x + (size_t)b * x_stride, in_dim);
+    }
+}
+
+static inline void q4e_lora_add_b(const Q4eLora *lr, const float *h, float *out, int out_stride,
+                                  int nb, int i0, int i1) {
+    const int r = lr->rank;
+    for (int b = 0; b < nb; b++) {
+        const float *hb = h + (size_t)b * r;
+        float *ob = out + (size_t)b * out_stride;
+        for (int i = i0; i < i1; i++)
+            ob[i] += q4e_f32_dot(lr->b + (size_t)i * r, hb, r);
+    }
+}
+
 static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits, float *hidden,
                     const float *h_in, int last, int tid, int nt) {
     (void)nt;
@@ -643,9 +708,111 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
         fprintf(stderr, "[q4e_dbg] emb rms=%.4f ple rms=%.4f nan=%d\n", sqrtf(s0/D), sqrtf(s1/q->ple_dim), nan0);
     }
 
-    // ------------------------------------------------------------------ 1. Layers 0 .. n_layers - 1
-    for (int l = 0; l < p->n_layers; l++) {
+    // ------------------------------------------------------------------ 1. Layers (with optional loop passes)
+    const Q4eLoop *lp = (q->loop && q->loop->T > 1) ? q->loop : NULL;
+    const int n_apps = m->app ? m->n_apps : p->n_layers;
+    for (int a_idx = 0; a_idx < n_apps; a_idx++) {
+        const int l = m->app ? m->app[a_idx].phys : a_idx;
+        const int pass = m->app ? m->app[a_idx].pass : 0;
+        const int ai_slot = m->app ? m->app[a_idx].kv : m->kv_layer[l];
+        const int li_slot = m->app ? m->app[a_idx].lin : m->lin_layer[l];
         const Q4eLayer *L = &q->layer[l];
+        const Q4eLayerLora *lora = NULL;
+
+        if (lp) {
+            const int cs = lp->core_start, ce = lp->core_end, core_len = ce - cs;
+            if (l == cs && pass == 0) {
+                PH_BEGIN(nb, 1)
+                for (int b = lo; b < hi; b++)
+                    memcpy(Sc->lp_anchor + (size_t)b * hc_dim, Sc->res_hc + (size_t)b * hc_dim,
+                           (size_t)hc_dim * sizeof(float));
+                PH_END_NOEPI
+            } else if (l == cs && pass >= 1) {
+                const Q4eWorkEntry *we = &lp->entry[pass - 1];
+                // Save m_prev = res_hc, compute ns = norm_s(m_prev), na = norm_a(anchor),
+                // and initial res_hc = anchor + gs_eff * (ns * rms_per_stream(anchor) - anchor)
+                PH_BEGIN(nb * hc, 1)
+                for (int it = lo; it < hi; it++) {
+                    int b = it / hc, st = it % hc;
+                    const float *rh = Sc->res_hc + (size_t)b * hc_dim + (size_t)st * D;
+                    float *mp = Sc->lp_mprev + (size_t)b * hc_dim + (size_t)st * D;
+                    memcpy(mp, rh, (size_t)D * sizeof(float));
+                    const float *af = Sc->lp_anchor + (size_t)b * hc_dim + (size_t)st * D;
+                    float *ns = Sc->lp_cat + (size_t)b * 2 * hc_dim + (size_t)st * D;
+                    float *na = Sc->lp_cat + (size_t)b * 2 * hc_dim + hc_dim + (size_t)st * D;
+                    ink_rms_w(ns, mp, we->norm_s + (size_t)st * D, D);
+                    ink_rms_w(na, af, we->norm_a + (size_t)st * D, D);
+                    float ss = 0.0f;
+                    for (int i = 0; i < D; i++) ss += af[i] * af[i];
+                    float rms_a = sqrtf(ss / (float)D + 1e-6f);
+                    const float *gs = we->gs_eff + (size_t)st * D;
+                    float *out = Sc->res_hc + (size_t)b * hc_dim + (size_t)st * D;
+                    for (int i = 0; i < D; i++)
+                        out[i] = af[i] + gs[i] * (ns[i] * rms_a - af[i]);
+                }
+                PH_END_NOEPI
+
+                PH_BEGIN(nb * we->rank, 1)
+                for (int it = lo; it < hi; it++) {
+                    int b = it / we->rank, r = it % we->rank;
+                    Sc->lp_mid[(size_t)b * we->rank + r] =
+                        q4e_f32_dot(we->entry_a + (size_t)r * 2 * hc_dim,
+                                    Sc->lp_cat + (size_t)b * 2 * hc_dim, 2 * hc_dim);
+                }
+                PH_END_NOEPI
+
+                PH_BEGIN((hc_dim + 15) / 16, 1)
+                int i0 = lo * 16, i1 = hi * 16; if (i1 > hc_dim) i1 = hc_dim;
+                for (int b = 0; b < nb; b++) {
+                    const float *mid = Sc->lp_mid + (size_t)b * we->rank;
+                    float *out = Sc->res_hc + (size_t)b * hc_dim;
+                    for (int i = i0; i < i1; i++) {
+                        float delta = q4e_f32_dot(we->entry_b + (size_t)i * we->rank, mid, we->rank);
+                        out[i] += we->gm_eff[i] * delta;
+                    }
+                }
+                PH_END_NOEPI
+            }
+
+            if (pass >= 1) {
+                const int step_i = l - cs;
+                const Q4eCrossMixer *mx = &lp->mixer[(pass - 1) * core_len + step_i];
+                PH_BEGIN(nb * hc, 1)
+                for (int it = lo; it < hi; it++) {
+                    int b = it / hc, st = it % hc;
+                    ink_rms_w(Sc->lp_cat + (size_t)b * hc_dim + (size_t)st * D,
+                              Sc->lp_mprev + (size_t)b * hc_dim + (size_t)st * D,
+                              mx->norm + (size_t)st * D, D);
+                }
+                PH_END_NOEPI
+
+                PH_BEGIN(nb * mx->rank, 1)
+                for (int it = lo; it < hi; it++) {
+                    int b = it / mx->rank, r = it % mx->rank;
+                    Sc->lp_mid[(size_t)b * mx->rank + r] =
+                        q4e_f32_dot(mx->mix_a + (size_t)r * hc_dim,
+                                    Sc->lp_cat + (size_t)b * hc_dim, hc_dim);
+                }
+                PH_END_NOEPI
+
+                PH_BEGIN((hc_dim + 15) / 16, 1)
+                int i0 = lo * 16, i1 = hi * 16; if (i1 > hc_dim) i1 = hc_dim;
+                for (int b = 0; b < nb; b++) {
+                    const float *mid = Sc->lp_mid + (size_t)b * mx->rank;
+                    float *out = Sc->res_hc + (size_t)b * hc_dim;
+                    for (int i = i0; i < i1; i++) {
+                        float delta = q4e_f32_dot(mx->mix_b + (size_t)i * mx->rank, mid, mx->rank);
+                        float xf = out[i];
+                        out[i] = xf + mx->dk_eff[i] * xf + mx->g_eff[i] * delta;
+                    }
+                }
+                PH_END_NOEPI
+
+                lora = &lp->core_lora[(pass - 1) * core_len + step_i];
+            } else if (l >= ce && l < ce + lp->coda_n) {
+                lora = &lp->coda_lora[l - ce];
+            }
+        }
 
         // ---- 1a. PLE injection (if is_ple)
         if (L->is_ple) {
@@ -758,17 +925,29 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
 
         // ---- 1c. Token Mixer
         if (L->is_recr) {
-            const int li = m->lin_layer[l];
+            const int li = li_slot;
             float *st_base = s->ssm + (size_t)li * m->ssm_layer;
             const int cd = hy->conv_dim, vd = hy->vdim, dk = hy->dk, dv = hy->dv, nk = hy->nk, nv = hy->nv;
             const int K = hy->conv;
 
+            if (lora && lora->in_proj_qkv.a) {
+                PH_BEGIN(nb * lora->in_proj_qkv.rank, 1)
+                q4e_lora_proj_a(&lora->in_proj_qkv, Sc->cur, D, Sc->lp_lora_h, nb, lo, hi);
+                PH_END_NOEPI
+            }
             PH_BEGIN((cd + 15) / 16, 1)
             int i0 = lo * 16, i1 = hi * 16; if (i1 > cd) i1 = cd;
             const QuantizedTensor *wq = L->wqkv_z.b ? &L->wqkv_z : &L->wqkv;
             q4e_mat(wq, D, Sc->cur, D, Sc->qkv, cd, nb, i0, i1, tmp);
+            if (lora && lora->in_proj_qkv.a)
+                q4e_lora_add_b(&lora->in_proj_qkv, Sc->lp_lora_h, Sc->qkv, cd, nb, i0, i1);
             PH_END_NOEPI
 
+            if (lora && lora->in_proj_z.a) {
+                PH_BEGIN(nb * lora->in_proj_z.rank, 1)
+                q4e_lora_proj_a(&lora->in_proj_z, Sc->cur, D, Sc->lp_lora_h, nb, lo, hi);
+                PH_END_NOEPI
+            }
             PH_BEGIN((vd + 15) / 16, 1)
             int i0 = lo * 16, i1 = hi * 16; if (i1 > vd) i1 = vd;
             if (L->wqkv_z.b) {
@@ -776,8 +955,20 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
             } else {
                 q4e_mat(&L->wz, D, Sc->cur, D, Sc->z, vd, nb, i0, i1, tmp);
             }
+            if (lora && lora->in_proj_z.a)
+                q4e_lora_add_b(&lora->in_proj_z, Sc->lp_lora_h, Sc->z, vd, nb, i0, i1);
             PH_END_NOEPI
 
+            if (lora && lora->in_proj_a.a) {
+                PH_BEGIN(nb * lora->in_proj_a.rank, 1)
+                q4e_lora_proj_a(&lora->in_proj_a, Sc->cur, D, Sc->lp_lora_h, nb, lo, hi);
+                PH_END_NOEPI
+            }
+            if (lora && lora->in_proj_b.a) {
+                PH_BEGIN(nb * lora->in_proj_b.rank, 1)
+                q4e_lora_proj_a(&lora->in_proj_b, Sc->cur, D, Sc->lp_lora_h2, nb, lo, hi);
+                PH_END_NOEPI
+            }
             PH_BEGIN(nv, 1)
             if (L->wba.b) {
                 q4e_mat(&L->wba, D, Sc->cur, D, Sc->beta, nv, nb, lo, hi, tmp);
@@ -786,6 +977,10 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                 q4e_mat(&L->wa, D, Sc->cur, D, Sc->alpha, nv, nb, lo, hi, tmp);
                 q4e_mat(&L->wb, D, Sc->cur, D, Sc->beta, nv, nb, lo, hi, tmp);
             }
+            if (lora && lora->in_proj_a.a)
+                q4e_lora_add_b(&lora->in_proj_a, Sc->lp_lora_h, Sc->alpha, nv, nb, lo, hi);
+            if (lora && lora->in_proj_b.a)
+                q4e_lora_add_b(&lora->in_proj_b, Sc->lp_lora_h2, Sc->beta, nv, nb, lo, hi);
             PH_END_NOEPI
 
             // Causal depthwise conv1d + SiLU (state per channel: K-1 floats at st_base + ch*(K-1))
@@ -869,26 +1064,54 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
             }
             PH_END_NOEPI
 
+            if (lora && lora->out_proj.a) {
+                PH_BEGIN(nb * lora->out_proj.rank, 1)
+                q4e_lora_proj_a(&lora->out_proj, Sc->dn_out, vd, Sc->lp_lora_h, nb, lo, hi);
+                PH_END_NOEPI
+            }
             PH_BEGIN((D + 15) / 16, 1)
             int i0 = lo * 16, i1 = hi * 16; if (i1 > D) i1 = D;
             q4e_mat(&L->wso, vd, Sc->dn_out, vd, Sc->blk_out, D, nb, i0, i1, tmp);
+            if (lora && lora->out_proj.a)
+                q4e_lora_add_b(&lora->out_proj, Sc->lp_lora_h, Sc->blk_out, D, nb, i0, i1);
             PH_END_NOEPI
         } else {
             // Full GQA Attention + QSA sparse attention indexer
-            const int ai = m->kv_layer[l];
+            const int ai = ai_slot;
             const size_t loff = (size_t)ai * s->kv_len * m->kv_dim;
             void *kl = (char *)s->key_cache + seq_kvb(s, loff, 0);
             void *vl = (char *)s->value_cache + seq_kvb(s, loff, 1);
 
+            if (lora && lora->q_proj.a) {
+                PH_BEGIN(nb * lora->q_proj.rank, 1)
+                q4e_lora_proj_a(&lora->q_proj, Sc->cur, D, Sc->lp_lora_h, nb, lo, hi);
+                PH_END_NOEPI
+            }
             PH_BEGIN((Sc->q_dim + 15) / 16, 1)
             int i0 = lo * 16, i1 = hi * 16; if (i1 > Sc->q_dim) i1 = Sc->q_dim;
             q4e_mat(&L->wq, D, Sc->cur, D, Sc->q_full, Sc->q_dim, nb, i0, i1, tmp);
+            if (lora && lora->q_proj.a)
+                q4e_lora_add_b(&lora->q_proj, Sc->lp_lora_h, Sc->q_full, Sc->q_dim, nb, i0, i1);
             PH_END_NOEPI
 
+            if (lora && lora->k_proj.a) {
+                PH_BEGIN(nb * lora->k_proj.rank, 1)
+                q4e_lora_proj_a(&lora->k_proj, Sc->cur, D, Sc->lp_lora_h, nb, lo, hi);
+                PH_END_NOEPI
+            }
+            if (lora && lora->v_proj.a) {
+                PH_BEGIN(nb * lora->v_proj.rank, 1)
+                q4e_lora_proj_a(&lora->v_proj, Sc->cur, D, Sc->lp_lora_h2, nb, lo, hi);
+                PH_END_NOEPI
+            }
             PH_BEGIN((Sc->kv_dim + 15) / 16, 1)
             int i0 = lo * 16, i1 = hi * 16; if (i1 > Sc->kv_dim) i1 = Sc->kv_dim;
             q4e_mat(&L->wk, D, Sc->cur, D, Sc->k_cur, Sc->kv_dim, nb, i0, i1, tmp);
             q4e_mat(&L->wv, D, Sc->cur, D, Sc->v_cur, Sc->kv_dim, nb, i0, i1, tmp);
+            if (lora && lora->k_proj.a)
+                q4e_lora_add_b(&lora->k_proj, Sc->lp_lora_h, Sc->k_cur, Sc->kv_dim, nb, i0, i1);
+            if (lora && lora->v_proj.a)
+                q4e_lora_add_b(&lora->v_proj, Sc->lp_lora_h2, Sc->v_cur, Sc->kv_dim, nb, i0, i1);
             PH_END_NOEPI
 
             // QK-norm + RoPE + KV store + QSA indexer key update & selection
@@ -1048,9 +1271,16 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
             }
             PH_END_NOEPI
 
+            if (lora && lora->o_proj.a) {
+                PH_BEGIN(nb * lora->o_proj.rank, 1)
+                q4e_lora_proj_a(&lora->o_proj, Sc->att_out, H * hd, Sc->lp_lora_h, nb, lo, hi);
+                PH_END_NOEPI
+            }
             PH_BEGIN((D + 15) / 16, 1)
             int i0 = lo * 16, i1 = hi * 16; if (i1 > D) i1 = D;
             q4e_mat(&L->wo, H * hd, Sc->att_out, H * hd, Sc->blk_out, D, nb, i0, i1, tmp);
+            if (lora && lora->o_proj.a)
+                q4e_lora_add_b(&lora->o_proj, Sc->lp_lora_h, Sc->blk_out, D, nb, i0, i1);
             PH_END_NOEPI
         }
 
@@ -1113,6 +1343,11 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
             const int E = q->n_experts, K_u = q->n_used, I = q->exp_ffn, Is = q->shexp_ffn;
 
             // Router logits + shared gate
+            if (lora && lora->router.a) {
+                PH_BEGIN(nb * lora->router.rank, 1)
+                q4e_lora_proj_a(&lora->router, Sc->cur, D, Sc->lp_lora_h, nb, lo, hi);
+                PH_END_NOEPI
+            }
             PH_BEGIN((E + 15) / 16, 1)
             int i0 = lo * 16, i1 = hi * 16; if (i1 > E) i1 = E;
             const float *rp = (const float *)L->router.p;
@@ -1124,6 +1359,8 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                 if (lo == 0)
                     Sc->sh_gw[b] = q4e_sigmoid(rq_dot16(L->sh_gate_inp, xb, D));
             }
+            if (lora && lora->router.a)
+                q4e_lora_add_b(&lora->router, Sc->lp_lora_h, Sc->router_lg, E, nb, i0, i1);
             PH_END_NOEPI
 
             // Softmax + top-K_u + renorm (and build expert grouping when nb > 1 in epilogue)
@@ -1185,6 +1422,17 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
             }
             PH_END
 
+            if (lora && lora->sh_gate.a) {
+                PH_BEGIN(nb * lora->sh_gate.rank, 1)
+                q4e_lora_proj_a(&lora->sh_gate, Sc->cur, D, Sc->lp_lora_h, nb, lo, hi);
+                PH_END_NOEPI
+            }
+            if (lora && lora->sh_up.a) {
+                PH_BEGIN(nb * lora->sh_up.rank, 1)
+                q4e_lora_proj_a(&lora->sh_up, Sc->cur, D, Sc->lp_lora_h2, nb, lo, hi);
+                PH_END_NOEPI
+            }
+
             if (nb == 1) {
                 // Fast single-token decode path (zero grouping overhead)
                 const int n_exp_blks = (I + 15) / 16;
@@ -1220,15 +1468,26 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                         float gbuf[16], ubuf[16];
                         q4e_mat(&L->sh_gate, D, Sc->cur, D, gbuf - i0, 16, 1, i0, i1, tmp);
                         q4e_mat(&L->sh_up,   D, Sc->cur, D, ubuf - i0, 16, 1, i0, i1, tmp);
+                        if (lora && lora->sh_gate.a)
+                            q4e_lora_add_b(&lora->sh_gate, Sc->lp_lora_h, gbuf - i0, 16, 1, i0, i1);
+                        if (lora && lora->sh_up.a)
+                            q4e_lora_add_b(&lora->sh_up, Sc->lp_lora_h2, ubuf - i0, 16, 1, i0, i1);
                         float *ho = Sc->sh_h + i0;
                         for (int j = 0; j < i1 - i0; j++) ho[j] = q4e_silu(gbuf[j]) * ubuf[j];
                     }
                 }
                 PH_END_NOEPI
 
+                if (lora && lora->sh_down.a) {
+                    PH_BEGIN(lora->sh_down.rank, 1)
+                    q4e_lora_proj_a(&lora->sh_down, Sc->sh_h, Is, Sc->lp_lora_h, 1, lo, hi);
+                    PH_END_NOEPI
+                }
                 PH_BEGIN((D + 15) / 16, 1)
                 int i0 = lo * 16, i1 = hi * 16; if (i1 > D) i1 = D;
                 q4e_mat(&L->sh_down, Is, Sc->sh_h, Is, Sc->blk_out, D, 1, i0, i1, tmp);
+                if (lora && lora->sh_down.a)
+                    q4e_lora_add_b(&lora->sh_down, Sc->lp_lora_h, Sc->blk_out, D, 1, i0, i1);
                 size_t drb = q4e_row_bytes(L->down_exps.type, I);
                 float obuf[16];
                 float *out = Sc->blk_out;
@@ -1291,6 +1550,10 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                             int bn = nb - b0 < 64 ? nb - b0 : 64;
                             q4e_mat(&L->sh_gate, D, Sc->cur + (size_t)b0 * D, D, gbuf - i0, 16, bn, i0, i1, tmp);
                             q4e_mat(&L->sh_up,   D, Sc->cur + (size_t)b0 * D, D, ubuf - i0, 16, bn, i0, i1, tmp);
+                            if (lora && lora->sh_gate.a)
+                                q4e_lora_add_b(&lora->sh_gate, Sc->lp_lora_h + (size_t)b0 * lora->sh_gate.rank, gbuf - i0, 16, bn, i0, i1);
+                            if (lora && lora->sh_up.a)
+                                q4e_lora_add_b(&lora->sh_up, Sc->lp_lora_h2 + (size_t)b0 * lora->sh_up.rank, ubuf - i0, 16, bn, i0, i1);
                             for (int bb = 0; bb < bn; bb++) {
                                 float *ho = Sc->sh_h + (size_t)(b0 + bb) * Is + i0;
                                 for (int j = 0; j < i1 - i0; j++)
@@ -1301,6 +1564,11 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                 }
                 PH_END_NOEPI
 
+                if (lora && lora->sh_down.a) {
+                    PH_BEGIN(nb * lora->sh_down.rank, 1)
+                    q4e_lora_proj_a(&lora->sh_down, Sc->sh_h, Is, Sc->lp_lora_h, nb, lo, hi);
+                    PH_END_NOEPI
+                }
                 // Down projections: grouped per active expert + shared expert
                 const int n_d_blks = (D + 63) / 64;
                 const int d_items = nact * n_d_blks;
@@ -1323,6 +1591,8 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                         int blk = it - d_items;
                         int i0 = blk * 16, i1 = i0 + 16; if (i1 > D) i1 = D;
                         q4e_mat(&L->sh_down, Is, Sc->sh_h, Is, Sc->blk_out, D, nb, i0, i1, tmp);
+                        if (lora && lora->sh_down.a)
+                            q4e_lora_add_b(&lora->sh_down, Sc->lp_lora_h, Sc->blk_out, D, nb, i0, i1);
                     }
                 }
                 PH_END_NOEPI

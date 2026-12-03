@@ -1177,6 +1177,8 @@ int serve_main(int argc, char **argv) {
     double timeout = 600, temp = 1.0, topp = 1.0, kv_mem = 0, mem = 0;
     int page_cache = 0, repack = 0; // (--repack[=LIST] / --no-repack: RqModelOpts.repack)
     int act256 = 0; // (--act256 / --no-act256: RqModelOpts.act256; 0: the file's choice)
+    const char *loop_adapter = NULL;
+    int loop_passes = 0;
     int topk = 0, samp_given = 0; // (RQ_SAMPLING_* given: else the model's values, if any)
     for (int i = 2; i < argc; i++) {
         const char *f = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
@@ -1192,6 +1194,8 @@ int serve_main(int argc, char **argv) {
         else if (!strcmp(f, "--port")) port = atoi(v);
         else if (!strcmp(f, "--api-key")) key = v;
         else if (!strcmp(f, "--name")) name = v;
+        else if (!strcmp(f, "--loop-adapter")) loop_adapter = v;
+        else if (!strcmp(f, "--loop-passes")) loop_passes = atoi(v);
         else if (!strcmp(f, "-c") || !strcmp(f, "--ctx")) ctx = atoi(v);
         else if (!strcmp(f, "-k")) { if ((kv = rq_kv_parse(v)) < 0) usage(); }
         else if (!strcmp(f, "-b")) batch = atoi(v);
@@ -1270,6 +1274,8 @@ int serve_main(int argc, char **argv) {
     // positions, the pool is bounded by --kv-mem)
     RqModelOpts mo = { ctx, 0, 0, mem, rq_kv_bits(kv), page_cache, ckpts, repack };
     mo.act256 = act256;
+    mo.loop_adapter = loop_adapter;
+    mo.loop_passes = loop_passes;
     RqModel *m = rq_model_load(path, &mo, err, sizeof(err));
     if (!m) { fprintf(stderr, "%s\n", err); return 1; }
     if (repack > 0) rq_repack_note(m);

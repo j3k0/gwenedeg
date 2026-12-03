@@ -1146,6 +1146,8 @@ int main(int argc, char *argv[]) {
     int act256 = 0;             // --act256 / --no-act256: RqModelOpts.act256 (0: the file's choice)
     int load_only = 0;          // --load-only: validate the model and tensor headers, then exit
     const char *ids_arg = NULL; // --ids: -m logits' prompt as comma-separated token ids (test fixtures with a fake tokenizer)
+    const char *loop_adapter = NULL; // --loop-adapter: optional Looped-Qwen3.8-Flash-Next safetensors overlay
+    int loop_passes = 0;             // --loop-passes: T (0 = default 2 when --loop-adapter is given)
 
     // poor man's C argparse so we can override the defaults above from the command line
     if (argc >= 2) { checkpoint_path = argv[1]; } else { error_usage(); }
@@ -1157,6 +1159,16 @@ int main(int argc, char *argv[]) {
         if (!strcmp(argv[i], "--ids")) {
             if (i + 1 >= argc) error_usage();
             ids_arg = argv[i + 1];
+            continue;
+        }
+        if (!strcmp(argv[i], "--loop-adapter")) {
+            if (i + 1 >= argc) error_usage();
+            loop_adapter = argv[i + 1];
+            continue;
+        }
+        if (!strcmp(argv[i], "--loop-passes")) {
+            if (i + 1 >= argc) error_usage();
+            loop_passes = atoi(argv[i + 1]);
             continue;
         }
         if (!strcmp(argv[i], "--repack") || !strcmp(argv[i], "--no-repack") || !strcmp(argv[i], "--repack-info") ||
@@ -1300,6 +1312,8 @@ int main(int argc, char *argv[]) {
     RqModelOpts o = { ctx_length, 0, dequant, mem, rq_kv_bits(kv_type), page_cache, 0, repack };
     o.act256 = act256;
     o.load_only = load_only;
+    o.loop_adapter = loop_adapter;
+    o.loop_passes = loop_passes;
     if (repack_info) { // (the model loaded and timed with each choice in turn)
         repack_report(checkpoint_path, o);
         return 0;

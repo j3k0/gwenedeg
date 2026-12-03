@@ -6,6 +6,7 @@
 #include "internal.h"
 #include "inkling_model.h" // Inkling-2 (arch inkling2_loop): the ink_* loader below
 #include "q4e_model.h"     // Qwen3.8-Flash-Next (arch qwen4exp): the q4e_* loader below
+#include "safetensors.h"   // Looped-Qwen3.8-Flash-Next FP32 adapter overlay
 
 int GS = 0;
 int rq_actq_sim = 0; // (forward.c quantize(): a diagnostic activation format, GWENEDEG_ACTQ_SIM; docs/v4h.md)
@@ -1027,13 +1028,389 @@ static void q4e_weights(RqModel *m, int copy) {
         q->buf_bytes = off;
         size_t tot = 0;
         for (int s = 0; s < g->n_shards; s++) tot += (size_t)g->shard_size[s];
+        if (q->loop) tot += q->loop->bytes;
         q->read_mapped = tot;
+    }
+}
+
+static void q4e_loop_free(Q4eLoop *lp) {
+    if (!lp) return;
+    if (lp->st_file) {
+        st_close((StFile *)lp->st_file);
+        free(lp->st_file);
+    }
+    free(lp->fold_buf);
+    free(lp->entry);
+    free(lp->mixer);
+    free(lp->core_lora);
+    free(lp->coda_lora);
+    free(lp);
+}
+
+static inline int q4e_clamp_slot(int idx, int n_slots) {
+    if (idx < 0) return 0;
+    if (idx >= n_slots) return n_slots - 1;
+    return idx;
+}
+
+static const float *q4e_st_req(const StFile *sf, const char *name, size_t nelem, LoadErr *e) {
+    int bad = 0;
+    const float *p = st_get_f32(sf, name, NULL, NULL, nelem, &bad);
+    if (!p) load_fail(e, "loop adapter: %s %s (expected %zu F32 values)", bad ? "bad tensor" : "missing tensor", name, nelem);
+    return p;
+}
+
+static void q4e_loop_load_lora(const StFile *sf, const char *pfx, Q4eLora *dst,
+                               int in_dim, int out_dim, float alpha,
+                               int p_idx, int rem_idx, int per_pass,
+                               int fold, float **fcur, size_t *fcount, int *max_rank, LoadErr *e) {
+    char ka[160], kb[160], kp[160], kr[160];
+    snprintf(ka, sizeof(ka), "%s.lora_a", pfx);
+    snprintf(kb, sizeof(kb), "%s.lora_b", pfx);
+    int64_t sha[4] = {0}, shb[4] = {0};
+    int nda = 0, ndb = 0, bada = 0, badb = 0;
+    const float *a = st_get_f32(sf, ka, sha, &nda, 0, &bada);
+    const float *b = st_get_f32(sf, kb, shb, &ndb, 0, &badb);
+    if (!a && !b && !bada && !badb) return;
+    if (!a || !b || bada || badb || nda != 2 || ndb != 2 ||
+        sha[1] != in_dim || shb[0] != out_dim || sha[0] != shb[1] || sha[0] <= 0)
+        load_fail(e, "loop adapter: invalid LoRA pair %s (expected [r,%d] & [%d,r])", pfx, in_dim, out_dim);
+    int r = (int)sha[0];
+    if (max_rank && r > *max_rank) *max_rank = r;
+    size_t b_nelem = (size_t)out_dim * (size_t)r;
+    if (!fold) {
+        *fcount += b_nelem;
+        return;
+    }
+    float scale = (r > 0 && alpha > 0.0f) ? (alpha / (float)r) : 1.0f;
+    float gate[256];
+    if (r > 256) load_fail(e, "loop adapter: LoRA rank %d > 256 in %s", r, pfx);
+    for (int j = 0; j < r; j++) gate[j] = 1.0f;
+    if (per_pass && p_idx >= 0 && rem_idx >= 0) {
+        snprintf(kp, sizeof(kp), "%s.pass_delta", pfx);
+        snprintf(kr, sizeof(kr), "%s.rem_delta", pfx);
+        int64_t shp[4] = {0}, shr[4] = {0};
+        int ndp = 0, ndr = 0, badp = 0, badr = 0;
+        const float *pd = st_get_f32(sf, kp, shp, &ndp, 0, &badp);
+        const float *rd = st_get_f32(sf, kr, shr, &ndr, 0, &badr);
+        if (pd && rd && !badp && !badr && ndp == 2 && ndr == 2 && shp[1] == r && shr[1] == r && shp[0] == shr[0] && shp[0] > 0) {
+            int pi = q4e_clamp_slot(p_idx, (int)shp[0]);
+            int ri = q4e_clamp_slot(rem_idx, (int)shr[0]);
+            const float *p_row = pd + (size_t)pi * r;
+            const float *r_row = rd + (size_t)ri * r;
+            for (int j = 0; j < r; j++) gate[j] += p_row[j] + r_row[j];
+        }
+    }
+    float *b_eff = *fcur;
+    *fcur += b_nelem;
+    for (int j = 0; j < r; j++) gate[j] *= scale;
+    for (int i = 0; i < out_dim; i++) {
+        const float *brow = b + (size_t)i * r;
+        float *drow = b_eff + (size_t)i * r;
+        for (int j = 0; j < r; j++) drow[j] = brow[j] * gate[j];
+    }
+    dst->a = a;
+    dst->b = b_eff;
+    dst->rank = r;
+    dst->in_dim = in_dim;
+    dst->out_dim = out_dim;
+}
+
+static void q4e_loop_scan_layer_loras(const RqModel *m, const StFile *sf, const char *pfx,
+                                      int l, Q4eLayerLora *dst, float alpha,
+                                      int p_idx, int rem_idx, int per_pass,
+                                      int fold, float **fcur, size_t *fcount, int *max_rank, LoadErr *e) {
+    const Config *p = &m->config;
+    const Hybrid *hy = &m->hy;
+    const Q4eModel *q = m->q4e;
+    const Q4eLayer *L = &q->layer[l];
+    const int D = p->dim;
+    char k[192];
+    if (L->is_recr) {
+        snprintf(k, sizeof(k), "%s.linear_attn.in_proj_qkv", pfx);
+        q4e_loop_load_lora(sf, k, dst ? &dst->in_proj_qkv : NULL, D, hy->conv_dim, alpha, p_idx, rem_idx, per_pass, fold, fcur, fcount, max_rank, e);
+        snprintf(k, sizeof(k), "%s.linear_attn.in_proj_z", pfx);
+        q4e_loop_load_lora(sf, k, dst ? &dst->in_proj_z : NULL, D, hy->vdim, alpha, p_idx, rem_idx, per_pass, fold, fcur, fcount, max_rank, e);
+        snprintf(k, sizeof(k), "%s.linear_attn.in_proj_a", pfx);
+        q4e_loop_load_lora(sf, k, dst ? &dst->in_proj_a : NULL, D, hy->nv, alpha, p_idx, rem_idx, per_pass, fold, fcur, fcount, max_rank, e);
+        snprintf(k, sizeof(k), "%s.linear_attn.in_proj_b", pfx);
+        q4e_loop_load_lora(sf, k, dst ? &dst->in_proj_b : NULL, D, hy->nv, alpha, p_idx, rem_idx, per_pass, fold, fcur, fcount, max_rank, e);
+        snprintf(k, sizeof(k), "%s.linear_attn.out_proj", pfx);
+        q4e_loop_load_lora(sf, k, dst ? &dst->out_proj : NULL, hy->vdim, D, alpha, p_idx, rem_idx, per_pass, fold, fcur, fcount, max_rank, e);
+    } else {
+        int q_dim = 2 * p->n_heads * p->head_dim;
+        int kv_dim = p->n_kv_heads * p->head_dim;
+        int att_dim = p->n_heads * p->head_dim;
+        snprintf(k, sizeof(k), "%s.self_attn.q_proj", pfx);
+        q4e_loop_load_lora(sf, k, dst ? &dst->q_proj : NULL, D, q_dim, alpha, p_idx, rem_idx, per_pass, fold, fcur, fcount, max_rank, e);
+        snprintf(k, sizeof(k), "%s.self_attn.k_proj", pfx);
+        q4e_loop_load_lora(sf, k, dst ? &dst->k_proj : NULL, D, kv_dim, alpha, p_idx, rem_idx, per_pass, fold, fcur, fcount, max_rank, e);
+        snprintf(k, sizeof(k), "%s.self_attn.v_proj", pfx);
+        q4e_loop_load_lora(sf, k, dst ? &dst->v_proj : NULL, D, kv_dim, alpha, p_idx, rem_idx, per_pass, fold, fcur, fcount, max_rank, e);
+        snprintf(k, sizeof(k), "%s.self_attn.o_proj", pfx);
+        q4e_loop_load_lora(sf, k, dst ? &dst->o_proj : NULL, att_dim, D, alpha, p_idx, rem_idx, per_pass, fold, fcur, fcount, max_rank, e);
+    }
+    snprintf(k, sizeof(k), "%s.mlp.gate", pfx);
+    q4e_loop_load_lora(sf, k, dst ? &dst->router : NULL, D, q->n_experts, alpha, p_idx, rem_idx, per_pass, fold, fcur, fcount, max_rank, e);
+    snprintf(k, sizeof(k), "%s.mlp.shared_expert.gate_proj", pfx);
+    q4e_loop_load_lora(sf, k, dst ? &dst->sh_gate : NULL, D, q->shexp_ffn, alpha, p_idx, rem_idx, per_pass, fold, fcur, fcount, max_rank, e);
+    snprintf(k, sizeof(k), "%s.mlp.shared_expert.up_proj", pfx);
+    q4e_loop_load_lora(sf, k, dst ? &dst->sh_up : NULL, D, q->shexp_ffn, alpha, p_idx, rem_idx, per_pass, fold, fcur, fcount, max_rank, e);
+    snprintf(k, sizeof(k), "%s.mlp.shared_expert.down_proj", pfx);
+    q4e_loop_load_lora(sf, k, dst ? &dst->sh_down : NULL, q->shexp_ffn, D, alpha, p_idx, rem_idx, per_pass, fold, fcur, fcount, max_rank, e);
+}
+
+static void q4e_loop_open(RqModel *m, const char *path, int passes, float cd_omega, LoadErr *e) {
+    Q4eModel *q = m->q4e;
+    const Config *p = &m->config;
+    Q4eLoop *lp = calloc(1, sizeof(*lp));
+    if (!lp) load_fail(e, "malloc failed!");
+    q->loop = lp;
+
+    lp->T = passes > 0 ? passes : 2;
+    lp->core_start = 16;
+    lp->core_end = 32;
+    lp->coda_n = 8;
+    lp->per_pass = 1;
+    lp->entry_rank = 128;
+    lp->mixer_rank = 128;
+    lp->lora_alpha = 32.0f;
+    lp->cd_omega = cd_omega;
+
+    // Optional companion JSON (<path without .safetensors>.json)
+    size_t plen = strlen(path);
+    const char *suf = ".safetensors";
+    size_t slen = strlen(suf);
+    if (plen > slen && strcmp(path + plen - slen, suf) == 0) {
+        char *jpath = malloc(plen + 8);
+        if (jpath) {
+            memcpy(jpath, path, plen - slen);
+            strcpy(jpath + plen - slen, ".json");
+            FILE *jf = fopen(jpath, "rb");
+            if (jf) {
+                fseek(jf, 0, SEEK_END);
+                long jsz = ftell(jf);
+                fseek(jf, 0, SEEK_SET);
+                if (jsz > 0 && jsz < (1 << 20)) {
+                    char *jbuf = malloc((size_t)jsz + 1);
+                    if (jbuf && fread(jbuf, 1, (size_t)jsz, jf) == (size_t)jsz) {
+                        jbuf[jsz] = 0;
+                        char jerr[128];
+                        JsDoc *jd = json_parse(jbuf, (size_t)jsz, jerr, sizeof(jerr));
+                        if (jd) {
+                            const Js *rt = json_root(jd);
+                            long long iv;
+                            const Js *v;
+                            if ((v = json_get(rt, "core_start")) && json_is_int(v, &iv)) lp->core_start = (int)iv;
+                            if ((v = json_get(rt, "core_end")) && json_is_int(v, &iv)) lp->core_end = (int)iv;
+                            if ((v = json_get(rt, "coda_lora_layers")) && json_is_int(v, &iv)) lp->coda_n = (int)iv;
+                            if ((v = json_get(rt, "entry_rank")) && json_is_int(v, &iv)) lp->entry_rank = (int)iv;
+                            if ((v = json_get(rt, "mixer_rank")) && json_is_int(v, &iv)) lp->mixer_rank = (int)iv;
+                            if ((v = json_get(rt, "per_pass_conditioning"))) lp->per_pass = (v->t == JS_TRUE);
+                            if ((v = json_get(rt, "lora_alpha")) && v->t == JS_NUM) lp->lora_alpha = (float)v->num;
+                            if ((v = json_get(rt, "mode")) && v->t == JS_STR && !json_str_eq(v, "gated_workspace"))
+                                load_fail(e, "loop adapter: unsupported mode '%s' (only gated_workspace is supported)", v->s);
+                            json_free(jd);
+                        }
+                    }
+                    free(jbuf);
+                }
+                fclose(jf);
+            }
+            free(jpath);
+        }
+    }
+
+    if (lp->T < 1 || lp->T > 16) load_fail(e, "loop adapter: bad --loop-passes %d (expected 1..16)", lp->T);
+    if (lp->core_start < 0 || lp->core_end <= lp->core_start || lp->core_end > p->n_layers)
+        load_fail(e, "loop adapter: invalid core range [%d, %d) for %d layers", lp->core_start, lp->core_end, p->n_layers);
+    if (lp->coda_n < 0 || lp->core_end + lp->coda_n > p->n_layers)
+        lp->coda_n = p->n_layers - lp->core_end;
+    for (int l = lp->core_start; l < p->n_layers; l++)
+        if (q->layer[l].is_ple)
+            load_fail(e, "loop adapter: PLE layer %d must precede core_start=%d", l, lp->core_start);
+
+    StFile *sf = calloc(1, sizeof(*sf));
+    if (!sf) load_fail(e, "malloc failed!");
+    lp->st_file = sf;
+    char serr[256];
+    if (!st_open(sf, path, serr, sizeof(serr)))
+        load_fail(e, "%s", serr);
+
+    if (lp->T <= 1) {
+        lp->bytes = sf->file_size;
+        return;
+    }
+
+    const int hc_dim = q->hc * p->dim;
+    const int core_len = lp->core_end - lp->core_start;
+    int64_t sh[4] = {0};
+    int nd = 0, bad = 0;
+    const float *ea = st_get_f32(sf, "workspace_entry.entry_a", sh, &nd, 0, &bad);
+    if (!ea || bad || nd != 2 || sh[1] != (int64_t)2 * hc_dim || sh[0] <= 0)
+        load_fail(e, "loop adapter: bad or missing workspace_entry.entry_a");
+    lp->entry_rank = (int)sh[0];
+    q4e_st_req(sf, "workspace_entry.entry_b", (size_t)hc_dim * lp->entry_rank, e);
+    q4e_st_req(sf, "workspace_entry.norm_s.weight", (size_t)hc_dim, e);
+    q4e_st_req(sf, "workspace_entry.norm_a.weight", (size_t)hc_dim, e);
+    q4e_st_req(sf, "workspace_entry.g_state_base", (size_t)hc_dim, e);
+    q4e_st_req(sf, "workspace_entry.g_mix_base", (size_t)hc_dim, e);
+
+    size_t fcount = (size_t)(lp->T - 1) * 2 * (size_t)hc_dim; // gs_eff + gm_eff per pass
+    for (int i = 0; i < core_len; i++) {
+        char nm[160];
+        snprintf(nm, sizeof(nm), "core_steps.%d.mixer.mix_a", i);
+        const float *ma = st_get_f32(sf, nm, sh, &nd, 0, &bad);
+        if (!ma || bad || nd != 2 || sh[1] != hc_dim || sh[0] <= 0)
+            load_fail(e, "loop adapter: bad or missing %s", nm);
+        if (i == 0) lp->mixer_rank = (int)sh[0];
+        else if ((int)sh[0] != lp->mixer_rank)
+            load_fail(e, "loop adapter: inconsistent mixer rank in %s", nm);
+        snprintf(nm, sizeof(nm), "core_steps.%d.mixer.mix_b", i);
+        q4e_st_req(sf, nm, (size_t)hc_dim * lp->mixer_rank, e);
+        snprintf(nm, sizeof(nm), "core_steps.%d.mixer.norm.weight", i);
+        q4e_st_req(sf, nm, (size_t)hc_dim, e);
+        snprintf(nm, sizeof(nm), "core_steps.%d.mixer.gamma", i);
+        q4e_st_req(sf, nm, (size_t)hc_dim, e);
+        snprintf(nm, sizeof(nm), "core_steps.%d.mixer.delta_kappa", i);
+        q4e_st_req(sf, nm, (size_t)hc_dim, e);
+    }
+    fcount += (size_t)(lp->T - 1) * (size_t)core_len * 2 * (size_t)hc_dim; // g_eff + dk_eff
+
+    for (int pp = 1; pp < lp->T; pp++) {
+        for (int i = 0; i < core_len; i++) {
+            char pfx[64];
+            snprintf(pfx, sizeof(pfx), "core_steps.%d.layer", i);
+            q4e_loop_scan_layer_loras(m, sf, pfx, lp->core_start + i, NULL, lp->lora_alpha,
+                                      pp - 1, lp->T - 1 - pp, lp->per_pass, 0, NULL, &fcount, &lp->max_lora_rank, e);
+        }
+    }
+    for (int j = 0; j < lp->coda_n; j++) {
+        char pfx[64];
+        snprintf(pfx, sizeof(pfx), "coda.%d", j);
+        q4e_loop_scan_layer_loras(m, sf, pfx, lp->core_end + j, NULL, lp->lora_alpha,
+                                  -1, -1, 0, 0, NULL, &fcount, &lp->max_lora_rank, e);
+    }
+    lp->fold_floats = fcount;
+    lp->bytes = sf->file_size + fcount * sizeof(float);
+}
+
+static void q4e_loop_fold(RqModel *m, LoadErr *e) {
+    if (!m->q4e || !m->q4e->loop || m->q4e->loop->T <= 1) return;
+    Q4eModel *q = m->q4e;
+    Q4eLoop *lp = q->loop;
+    const StFile *sf = (const StFile *)lp->st_file;
+    const int hc_dim = q->hc * m->config.dim;
+    const int core_len = lp->core_end - lp->core_start;
+    const int n_extra = lp->T - 1;
+
+    lp->fold_buf = malloc((lp->fold_floats ? lp->fold_floats : 1) * sizeof(float));
+    lp->entry = calloc((size_t)n_extra, sizeof(Q4eWorkEntry));
+    lp->mixer = calloc((size_t)n_extra * (size_t)core_len, sizeof(Q4eCrossMixer));
+    lp->core_lora = calloc((size_t)n_extra * (size_t)core_len, sizeof(Q4eLayerLora));
+    lp->coda_lora = lp->coda_n > 0 ? calloc((size_t)lp->coda_n, sizeof(Q4eLayerLora)) : NULL;
+    if (!lp->fold_buf || !lp->entry || !lp->mixer || !lp->core_lora || (lp->coda_n > 0 && !lp->coda_lora))
+        load_fail(e, "malloc failed!");
+
+    float *fcur = lp->fold_buf;
+    const float *w_ns = q4e_st_req(sf, "workspace_entry.norm_s.weight", (size_t)hc_dim, e);
+    const float *w_na = q4e_st_req(sf, "workspace_entry.norm_a.weight", (size_t)hc_dim, e);
+    const float *w_ea = q4e_st_req(sf, "workspace_entry.entry_a", (size_t)lp->entry_rank * 2 * hc_dim, e);
+    const float *w_eb = q4e_st_req(sf, "workspace_entry.entry_b", (size_t)hc_dim * lp->entry_rank, e);
+    const float *gs_base = q4e_st_req(sf, "workspace_entry.g_state_base", (size_t)hc_dim, e);
+    const float *gm_base = q4e_st_req(sf, "workspace_entry.g_mix_base", (size_t)hc_dim, e);
+    int64_t sh[4] = {0};
+    int nd = 0, bad = 0;
+    const float *gs_pass = lp->per_pass ? st_get_f32(sf, "workspace_entry.g_state_pass", sh, &nd, 0, &bad) : NULL;
+    int ws_slots = (gs_pass && !bad && nd == 2 && sh[1] == hc_dim) ? (int)sh[0] : 0;
+    const float *gs_rem = ws_slots ? q4e_st_req(sf, "workspace_entry.g_state_rem", (size_t)ws_slots * hc_dim, e) : NULL;
+    const float *gm_pass = ws_slots ? q4e_st_req(sf, "workspace_entry.g_mix_pass", (size_t)ws_slots * hc_dim, e) : NULL;
+    const float *gm_rem = ws_slots ? q4e_st_req(sf, "workspace_entry.g_mix_rem", (size_t)ws_slots * hc_dim, e) : NULL;
+
+    for (int pp = 1; pp < lp->T; pp++) {
+        int p_idx = pp - 1, rem_idx = lp->T - 1 - pp;
+        Q4eWorkEntry *we = &lp->entry[pp - 1];
+        we->norm_s = w_ns;
+        we->norm_a = w_na;
+        we->entry_a = w_ea;
+        we->entry_b = w_eb;
+        we->rank = lp->entry_rank;
+        float *gs = fcur; fcur += hc_dim;
+        float *gm = fcur; fcur += hc_dim;
+        if (ws_slots > 0) {
+            int pi = q4e_clamp_slot(p_idx, ws_slots), ri = q4e_clamp_slot(rem_idx, ws_slots);
+            const float *gsp = gs_pass + (size_t)pi * hc_dim, *gsr = gs_rem + (size_t)ri * hc_dim;
+            const float *gmp = gm_pass + (size_t)pi * hc_dim, *gmr = gm_rem + (size_t)ri * hc_dim;
+            for (int k = 0; k < hc_dim; k++) {
+                gs[k] = tanhf(gs_base[k] + gsp[k] + gsr[k]);
+                gm[k] = gm_base[k] + gmp[k] + gmr[k];
+            }
+        } else {
+            for (int k = 0; k < hc_dim; k++) {
+                gs[k] = tanhf(gs_base[k]);
+                gm[k] = gm_base[k];
+            }
+        }
+        we->gs_eff = gs;
+        we->gm_eff = gm;
+
+        for (int i = 0; i < core_len; i++) {
+            char nm[160];
+            Q4eCrossMixer *mx = &lp->mixer[(pp - 1) * core_len + i];
+            snprintf(nm, sizeof(nm), "core_steps.%d.mixer.norm.weight", i);
+            mx->norm = q4e_st_req(sf, nm, (size_t)hc_dim, e);
+            snprintf(nm, sizeof(nm), "core_steps.%d.mixer.mix_a", i);
+            mx->mix_a = q4e_st_req(sf, nm, (size_t)lp->mixer_rank * hc_dim, e);
+            snprintf(nm, sizeof(nm), "core_steps.%d.mixer.mix_b", i);
+            mx->mix_b = q4e_st_req(sf, nm, (size_t)hc_dim * lp->mixer_rank, e);
+            mx->rank = lp->mixer_rank;
+            snprintf(nm, sizeof(nm), "core_steps.%d.mixer.gamma", i);
+            const float *gb = q4e_st_req(sf, nm, (size_t)hc_dim, e);
+            snprintf(nm, sizeof(nm), "core_steps.%d.mixer.delta_kappa", i);
+            const float *dkb = q4e_st_req(sf, nm, (size_t)hc_dim, e);
+            snprintf(nm, sizeof(nm), "core_steps.%d.mixer.gamma_pass", i);
+            const float *gp = lp->per_pass ? st_get_f32(sf, nm, sh, &nd, 0, &bad) : NULL;
+            int ms = (gp && !bad && nd == 2 && sh[1] == hc_dim) ? (int)sh[0] : 0;
+            float *ge = fcur; fcur += hc_dim;
+            float *dke = fcur; fcur += hc_dim;
+            if (ms > 0) {
+                snprintf(nm, sizeof(nm), "core_steps.%d.mixer.gamma_rem", i);
+                const float *gr = q4e_st_req(sf, nm, (size_t)ms * hc_dim, e);
+                snprintf(nm, sizeof(nm), "core_steps.%d.mixer.dkappa_pass", i);
+                const float *dp = q4e_st_req(sf, nm, (size_t)ms * hc_dim, e);
+                snprintf(nm, sizeof(nm), "core_steps.%d.mixer.dkappa_rem", i);
+                const float *dr = q4e_st_req(sf, nm, (size_t)ms * hc_dim, e);
+                int pi = q4e_clamp_slot(p_idx, ms), ri = q4e_clamp_slot(rem_idx, ms);
+                const float *gpp = gp + (size_t)pi * hc_dim, *grr = gr + (size_t)ri * hc_dim;
+                const float *dpp = dp + (size_t)pi * hc_dim, *drr = dr + (size_t)ri * hc_dim;
+                for (int k = 0; k < hc_dim; k++) {
+                    ge[k] = gb[k] + gpp[k] + grr[k];
+                    dke[k] = dkb[k] + dpp[k] + drr[k];
+                }
+            } else {
+                memcpy(ge, gb, (size_t)hc_dim * sizeof(float));
+                memcpy(dke, dkb, (size_t)hc_dim * sizeof(float));
+            }
+            mx->g_eff = ge;
+            mx->dk_eff = dke;
+
+            snprintf(nm, sizeof(nm), "core_steps.%d.layer", i);
+            q4e_loop_scan_layer_loras(m, sf, nm, lp->core_start + i, &lp->core_lora[(pp - 1) * core_len + i],
+                                      lp->lora_alpha, p_idx, rem_idx, lp->per_pass, 1, &fcur, NULL, NULL, e);
+        }
+    }
+    for (int j = 0; j < lp->coda_n; j++) {
+        char pfx[64];
+        snprintf(pfx, sizeof(pfx), "coda.%d", j);
+        q4e_loop_scan_layer_loras(m, sf, pfx, lp->core_end + j, &lp->coda_lora[j],
+                                  lp->lora_alpha, -1, -1, 0, 1, &fcur, NULL, NULL, e);
     }
 }
 
 static void q4e_free(RqModel *m) {
     if (!m->q4e) return;
     if (!m->borrowed) {
+        q4e_loop_free(m->q4e->loop);
         free(m->q4e->buf);
         free(m->q4e->layer);
     }
@@ -1096,6 +1473,10 @@ static void model_layers(RqModel *m, LoadErr *e) {
         la = m->ink->loop_start;
         lb = m->ink->loop_end - 1;
         ln = m->ink->loop_passes;
+    } else if (m->q4e && m->q4e->loop && m->q4e->loop->T > 1) {
+        la = m->q4e->loop->core_start;
+        lb = m->q4e->loop->core_end - 1;
+        ln = m->q4e->loop->T;
     } else {
         const char *tl = getenv("GWENEDEG_TEST_LOOP");
         if (!(tl && !m->mtp_of && sscanf(tl, "%d:%d:%d", &la, &lb, &ln) == 3 && la >= 0 && la <= lb && lb < L && ln >= 1))
@@ -2006,6 +2387,10 @@ static void load_model(RqModel *m, const char *path, const RqModelOpts *o, Loade
             load_fail(e, "Checkpoint %s has an invalid header", path);
         m->rope_dim = c->head_dim;
     }
+    if (o->loop_adapter && o->loop_adapter[0]) {
+        if (!m->q4e) load_fail(e, "--loop-adapter is only supported for qwen4exp models");
+        q4e_loop_open(m, o->loop_adapter, o->loop_passes, o->loop_cd_omega, e);
+    }
     model_layers(m, e);
     m->hdim = m->q4e ? m->q4e->hc * m->config.dim : m->config.dim;
     if (gs_models > 0 && GS != c->group_size)
@@ -2062,6 +2447,7 @@ static void load_model(RqModel *m, const char *path, const RqModelOpts *o, Loade
             m->q4e->buf = calloc(m->q4e->buf_bytes ? m->q4e->buf_bytes : 1, 1);
             if (!m->q4e->buf) load_fail(e, "malloc failed!");
             q4e_weights(m, 1);
+            q4e_loop_fold(m, e);
         } else {
             gguf_copy_norms(m);
             trl_load_sides(m);
@@ -2238,6 +2624,7 @@ static void mtp_build(RqModel *v, const RqMtpOpts *o, MtpLoader *ld) {
         *vq = *t->q4e;
         vq->is_mtp_view = 1;
         vq->ple_on = 0;
+        vq->loop = NULL;
         vq->layer = &vq->mtp_layer;
         vq->hc_head = t->q4e->mtp_hc_head;
         vq->buf = NULL;

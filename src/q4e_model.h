@@ -106,8 +106,63 @@ typedef struct Q4eModel {
     const float *mtp_hnorm;           // [hc * dim] F32
     Q4eHc mtp_hc_head;                // nextn.hc_head_norm / down / up
 
+    // Optional Looped-Qwen3.8-Flash-Next FP32 adapter overlay (--loop-adapter)
+    struct Q4eLoop *loop;
+
     // Memory estimate accounting
     size_t read_mapped, read_experts, read_head, read_ple;
 } Q4eModel;
+
+typedef struct {
+    const float *a;                   // [rank, in_dim] F32 (mmap'd)
+    const float *b;                   // [out_dim, rank] F32 (pre-folded with scale * gate)
+    int rank, in_dim, out_dim;
+} Q4eLora;
+
+typedef struct {
+    // Gated DeltaNet
+    Q4eLora in_proj_qkv, in_proj_z, in_proj_a, in_proj_b, out_proj;
+    // Full / QSA Attention
+    Q4eLora q_proj, k_proj, v_proj, o_proj;
+    // MoE router + shared expert
+    Q4eLora router, sh_gate, sh_up, sh_down;
+} Q4eLayerLora;
+
+typedef struct {
+    const float *norm_s, *norm_a;     // [hc_dim] F32 (mmap'd)
+    const float *entry_a;             // [rank, 2 * hc_dim] F32 (mmap'd)
+    const float *entry_b;             // [hc_dim, rank] F32 (mmap'd)
+    const float *gs_eff, *gm_eff;     // [hc_dim] F32 (pre-folded for this pass)
+    int rank;
+} Q4eWorkEntry;
+
+typedef struct {
+    const float *norm;                // [hc_dim] F32 (mmap'd)
+    const float *mix_a;               // [rank, hc_dim] F32 (mmap'd)
+    const float *mix_b;               // [hc_dim, rank] F32 (mmap'd)
+    const float *g_eff, *dk_eff;      // [hc_dim] F32 (pre-folded for this pass & layer)
+    int rank;
+} Q4eCrossMixer;
+
+typedef struct Q4eLoop {
+    int T;                            // total core passes (>= 1; T=1 bypasses adapter)
+    int core_start, core_end;         // default 16, 32
+    int coda_n;                       // default 8 (layers core_end .. core_end + coda_n - 1)
+    int per_pass;                     // 1 if per_pass_conditioning
+    int entry_rank, mixer_rank, max_lora_rank;
+    float lora_alpha;                 // default 32.0f
+    float cd_omega;                   // optional LoopCD-Hidden strength (default 0.0f)
+
+    void *st_file;                    // StFile* owned by loader
+    float *fold_buf;                  // single allocation for pre-folded vectors & B_eff matrices
+    size_t fold_floats;
+
+    Q4eWorkEntry *entry;              // [T - 1]
+    Q4eCrossMixer *mixer;             // [(T - 1) * (core_end - core_start)]
+    Q4eLayerLora *core_lora;          // [(T - 1) * (core_end - core_start)]
+    Q4eLayerLora *coda_lora;          // [coda_n]
+
+    size_t bytes;                     // mmap + pre-folded bytes (for memory accounting)
+} Q4eLoop;
 
 #endif // GWENEDEG_Q4E_MODEL_H

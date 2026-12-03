@@ -92,6 +92,9 @@ typedef struct {
     int load_only;      // validate the metadata and every required tensor header / shape / type, then stop before
                         // reading tensor payloads or building the tokenizer (gwenedeg --load-only). The memory
                         // estimate is still computed, but not checked: no sequence or runtime buffers are needed
+    const char *loop_adapter; // optional Looped-Qwen3.8-Flash-Next .safetensors adapter overlay (qwen4exp only)
+    int loop_passes;    // number of core passes T when loop_adapter is set (0 = default 2; 1 = stock identity)
+    float loop_cd_omega;// optional LoopCD-Hidden strength (0.0 = off)
 } RqModelOpts;
 enum { RQ_REPACK_ALL = 1, RQ_REPACK_IQ3_S = 2, RQ_REPACK_IQ3_XXS = 4 };
 

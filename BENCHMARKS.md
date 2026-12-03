@@ -164,6 +164,51 @@ VNNI weights (~630 MB, ~55 ms to pack). mynah-slm reports a 0.14-0.15 s model lo
 - mynah-slm decode is flat from 4 threads; its Q4_K_M (0.40 GB) is no faster than Q8_0 here, so it
   is compute-bound (~13 GB/s), not bandwidth-bound.
 
+## ThinkingCap-Qwen3.8-Flash-Next (`qwen4exp`) on AVX2 without AVX-512 (2026-12-03)
+
+Host: **AMD EPYC 7502P (Zen 2)** (`dexez-slave4`), 32 physical cores / 64 SMT threads, one NUMA node, AVX2 + FMA + F16C,
+**no AVX-512**, 377 GiB RAM (read-only memory bandwidth 68.96 GiB/s at 32 threads).
+Gwenedeg commit `797239f`, built with `make CC=gcc-12 CFLAGS="-Ofast -march=znver2" gwenedeg`.
+All runs used `OMP_NUM_THREADS=32 numactl --physcpubind=0-31 --membind=0 -c 4096 -t 0 --page-cache keep` with the
+weights warm in the Linux page cache (the 28.8–54.4 GB `per_layer_token_embd` PLE / Engram n-gram table is demand-paged
+directly via `mmap`, never copied into heap RAM).
+
+Model: [bottlecapai/ThinkingCap-Qwen3.8-Flash-Next-GGUF](https://huggingface.co/bottlecapai/ThinkingCap-Qwen3.8-Flash-Next-GGUF)
+(125B total / ~6B active MoE: 48 trunk layers = 36 Gated DeltaNet + 12 QSA sparse full-attention layers, 512 experts /
+10 active + shared expert, Hyper-Connections `hc=4`, PLE n-gram table on layer 1, `blk.48` MTP head, 262,144 native
+context, 8-shard GGUF).
+
+**Variant comparison (`IQ4_XS` vs `Q4_K_M` vs `Q6_K` vs `Q8_0`), 32 threads, warm page cache:**
+
+| variant | disk size | 23-tok prefill (`-r 0`) | 70-tok prefill (`-r 1`) | 672-tok prefill (`-r 0`) | plain decode | MTP decode (prose / coding) | prose PPL (`README.md`, 501 tok) | code PPL (`src/gguf.c`, 541 tok) | `llama.cpp-b12521` plain decode |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `IQ4_XS` | 95.5 GB | 21.1 tok/s | 29.3 tok/s | 38.7 tok/s | 8.9–9.3 tok/s | 9.2 / 9.2 tok/s | 11.8573 | 6.4611 | 4.8 tok/s |
+| `Q4_K_M` | 113.2 GB | 27.6 tok/s | 38.4 tok/s | 46.8 tok/s | 9.5 tok/s | **11.8** / 11.2 tok/s | 11.8151 | 6.1283 | 5.9 tok/s |
+| `Q6_K` | 171.9 GB | 26.0 tok/s | 33.4 tok/s | 37.4 tok/s | 8.5–10.0 tok/s | 11.0 / 10.5 tok/s | **11.4733** | **6.0791** | — |
+| **`Q8_0`** | **191.0 GB** | **28.1 tok/s** | **39.4 tok/s** | **51.4 tok/s** | **9.0–9.5 tok/s** | 11.2 / **11.6 tok/s** | **11.5301** | **6.1808** | — |
+
+MTP runs used `-D mtp -G 4 --tau 0.5` on the prose prompt (`-r 0`, `n=48..64`) and `-D mtp -G 6 --tau 0.6` on the coding
+prompt (`-r 1 -e low`, `n=200`); all MTP outputs are byte-identical to plain decoding (`mtp_approx = 0`), reaching
+`56.5%` acceptance (`2.22 tok/pass`) on `Q8_0` coding.
+
+**Key findings on Zen 2 (AVX2 without AVX-512):**
+- **`Q8_0` is the best overall variant on a high-RAM Zen 2 host:** unlike dense 27B models (where `Q8_0` is
+  bandwidth-bound at 2.5 tok/s), in this 125B/6B-active MoE most non-expert weights (`attn_*`, `ssm_*`, `hc_*`, shared
+  experts, `token_embd`, and the 54.4 GB PLE table) are already `Q8_0` in both `Q6_K` and `Q8_0`. The active per-token
+  weight delta of `Q8_0` over `Q6_K` is small, while `Q8_0`'s AVX2 dequantization is much cheaper than `Q6_K`'s 6-bit
+  unpacking or `IQ3_S`'s codebook lookups — giving **+37% faster 672-tok prefill (`51.4` vs `37.4 tok/s`)** and **+10%
+  faster coding MTP decode (`11.6` vs `10.5 tok/s`)** at near-lossless quality.
+- **`Q4_K_M` dominates `IQ4_XS` on Zen 2:** +21–31% faster prefill, +5–28% faster decode, and −5.15% better code PPL
+  (`6.1283` vs `6.4611`), because `Q4_K` + AVX2 `Q5_1` dequantize faster than `IQ3_S`.
+- **Thread scaling (`IQ4_XS`, 23-tok prompt):** 16 threads `15.8 / 6.7`, 24 threads `19.4 / 8.4`, **32 physical cores
+  `21.1 / 9.3` (peak)**, 48 SMT threads `18.6 / 7.9`.
+- **Long context & 256K (`262,144`) support:** QSA sparse attention (`top_k = 2048`) was verified past 2048 tokens on
+  `IQ4_XS` (`3022`-tok prompt: `30.8 tok/s` prefill, `6.4 tok/s` decode). On `Q8_0`, `-c 262144 -k q8` fits in ~4.5 GiB
+  per 256K slot (12 attention layers × 2 KV heads + QSA pooled cache + constant DeltaNet/PLE state) and verified cleanly
+  (`23.9 tok/s` prefill, `9.7 tok/s` decode).
+- **`gwenedeg serve` (`-k q8 --draft mtp -G 6 --tau 0.6`):** `Q4_K_M` served a 65-tok math chat completion with reasoning
+  at `40.2 tok/s` prefill and **`15.7 tok/s` decode** (`28/33 = 84.8%` combined MTP + lookup acceptance).
+
 ## Qwen3.8-27B (IQ3_S) on AVX2 without AVX-512 (2026-12-01)
 
 Host: **AMD EPYC 7502P (Zen 2)**, 32 physical cores / 64 SMT threads, one NUMA node, AVX2 + FMA + F16C, **no AVX-512**,

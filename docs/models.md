@@ -61,8 +61,10 @@ the 20B–54B `per_layer_token_embd.weight` (PLE / Engram) n-gram table.
   — ~3× smaller than Qwen3.8-27B.
 - **Server:** `./launch-server qwen4-35b` runs `UD-IQ4_XS` at 128K context with MTP (`--parallel 1 --admit bound`;
   `qwen4exp` currently runs one active sequence per batched pass and does not serialize to `--kv-disk` yet).
-- **AVX-512 VNNI:** `Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, `IQ4_XS`, and `IQ4_NL` use `vpdpbusd` with 8-token batching and
-  per-256 integer accumulation (`GWENEDEG_Q4E_FP32=1` restores the bit-exact FP32 path).
+- **SIMD INT8 kernels (`src/q4e_kern.h`):** All 17 quantized matrix types (`Q8_0`, `Q5_0`, `Q5_1`, `IQ4_NL`, `Q2_K`–`Q6_K`,
+  `IQ1_S`, `IQ1_M`, `IQ2_XXS/XS/S`, `IQ3_XXS/S`, `IQ4_XS`) have dedicated **AVX-512 VNNI** (`vpdpbusd`) and **AVX2 INT8**
+  (`vpmaddubsw`/`vpmaddwd`) kernels with 8-token batching, per-256 integer accumulation, and per-phase activation caching
+  (`GWENEDEG_Q4E_FP32=1` restores the bit-exact FP32 path; verified by `make q4e-simd-test`).
 
 ## Not supported, and untested
 

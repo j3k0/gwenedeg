@@ -1,0 +1,221 @@
+/* Unit test for all 17 Qwen4 (qwen4exp) SIMD INT8 kernels in src/q4e_kern.h.
+ * Compares q4e_k_dispatch() against exact FP32 reference (dequant + dot) for nb = 1, 3, 7, 12
+ * on both AVX-512 VNNI (-march=native) and AVX2 (-mavx2 -mfma -mf16c -mno-avx512f).
+ */
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <immintrin.h>
+
+// Minimal definitions matching internal.h so we can include kquants.h, iquants.h, q4e_kern.h standalone
+enum { GGML_F32 = 0, GGML_F16 = 1, GGML_Q5_0 = 6, GGML_Q5_1 = 7, GGML_Q8_0 = 8, GGML_I32 = 26, GGML_BF16 = 30 };
+#define Q8_0_BLOCK 34
+
+static inline float bf16_f32(uint16_t h) {
+    uint32_t u = (uint32_t)h << 16;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+#include "../../src/kquants.h"
+#include "../../src/iquants.h"
+#include "../../src/q4e_kern.h"
+
+static uint64_t rng_s = 0x123456789abcdef0ULL;
+static uint32_t rng_u32(void) {
+    rng_s ^= rng_s << 13;
+    rng_s ^= rng_s >> 7;
+    rng_s ^= rng_s << 17;
+    return (uint32_t)(rng_s >> 32);
+}
+
+static uint16_t f32_to_f16_simple(float f) {
+    uint32_t x;
+    memcpy(&x, &f, 4);
+    uint32_t s = (x >> 16) & 0x8000;
+    int e = (int)((x >> 23) & 0xff) - 127 + 15;
+    uint32_t m = (x >> 13) & 0x3ff;
+    if (e <= 0) return (uint16_t)s;
+    if (e >= 31) return (uint16_t)(s | 0x7bff);
+    return (uint16_t)(s | ((uint32_t)e << 10) | m);
+}
+
+static size_t type_row_bytes(int type, int k) {
+    switch (type) {
+    case GGML_Q8_0:    return (size_t)(k / 32) * 34;
+    case GGML_Q5_0:    return (size_t)(k / 32) * 22;
+    case GGML_Q5_1:    return (size_t)(k / 32) * 24;
+    case GGML_IQ4_NL:  return (size_t)(k / 32) * 18;
+    case GGML_Q2_K:    return (size_t)(k / 256) * 84;
+    case GGML_Q3_K:    return (size_t)(k / 256) * 110;
+    case GGML_Q4_K:    return (size_t)(k / 256) * 144;
+    case GGML_Q5_K:    return (size_t)(k / 256) * 176;
+    case GGML_Q6_K:    return (size_t)(k / 256) * 210;
+    case GGML_IQ1_S:   return (size_t)(k / 256) * 50;
+    case GGML_IQ1_M:   return (size_t)(k / 256) * 56;
+    case GGML_IQ2_XXS: return (size_t)(k / 256) * 66;
+    case GGML_IQ2_XS:  return (size_t)(k / 256) * 74;
+    case GGML_IQ2_S:   return (size_t)(k / 256) * 82;
+    case GGML_IQ3_XXS: return (size_t)(k / 256) * 98;
+    case GGML_IQ3_S:   return (size_t)(k / 256) * 110;
+    case GGML_IQ4_XS:  return (size_t)(k / 256) * 136;
+    default: return 0;
+    }
+}
+
+static void ref_dequant_row(int type, const uint8_t *row, int k, float *y) {
+    if (type == GGML_Q8_0) {
+        for (int g = 0; g < k / 32; g++) {
+            const uint8_t *b = row + (size_t)g * 34;
+            float d = fp16_to_f32(kq_u16(b));
+            for (int j = 0; j < 32; j++) y[32 * g + j] = (float)(int8_t)b[2 + j] * d;
+        }
+        return;
+    }
+    if (type == GGML_Q5_0) {
+        for (int g = 0; g < k / 32; g++) {
+            const uint8_t *b = row + (size_t)g * 22;
+            float d = fp16_to_f32(kq_u16(b));
+            uint32_t qh; memcpy(&qh, b + 2, 4);
+            const uint8_t *qs = b + 6;
+            for (int j = 0; j < 16; j++) {
+                int x0 = ((qs[j] & 0x0f) | (int)(((qh >> j) & 1u) << 4)) - 16;
+                int x1 = ((qs[j] >> 4)   | (int)(((qh >> (j + 16)) & 1u) << 4)) - 16;
+                y[32 * g + j] = (float)x0 * d;
+                y[32 * g + 16 + j] = (float)x1 * d;
+            }
+        }
+        return;
+    }
+    if (type == GGML_Q5_1) {
+        for (int g = 0; g < k / 32; g++) {
+            const uint8_t *b = row + (size_t)g * 24;
+            float d = fp16_to_f32(kq_u16(b)), m = fp16_to_f32(kq_u16(b + 2));
+            uint32_t qh; memcpy(&qh, b + 4, 4);
+            const uint8_t *qs = b + 8;
+            for (int j = 0; j < 16; j++) {
+                int x0 = (qs[j] & 0x0f) | (int)(((qh >> j) & 1u) << 4);
+                int x1 = (qs[j] >> 4)   | (int)(((qh >> (j + 16)) & 1u) << 4);
+                y[32 * g + j] = (float)x0 * d + m;
+                y[32 * g + 16 + j] = (float)x1 * d + m;
+            }
+        }
+        return;
+    }
+    if (iq_type(type)) iq_dequant_row(type, row, k, y);
+    else kq_dequant_row(type, row, k, y);
+}
+
+static void fill_valid_row(int type, uint8_t *row, int k) {
+    size_t rb = type_row_bytes(type, k);
+    for (size_t i = 0; i < rb; i++) row[i] = (uint8_t)(rng_u32() & 0xff);
+    // Replace all fp16 scale slots with clean finite scales in [-0.25, 0.25] (or positive [0.02, 0.25])
+    if (type == GGML_Q8_0 || type == GGML_Q5_0 || type == GGML_Q5_1 || type == GGML_IQ4_NL) {
+        size_t bsz = rb / (size_t)(k / 32);
+        for (int g = 0; g < k / 32; g++) {
+            uint8_t *b = row + (size_t)g * bsz;
+            uint16_t d = f32_to_f16_simple(0.02f + 0.1f * ((float)(rng_u32() & 255) / 255.0f));
+            memcpy(b, &d, 2);
+            if (type == GGML_Q5_1) {
+                uint16_t m = f32_to_f16_simple(-0.1f + 0.2f * ((float)(rng_u32() & 255) / 255.0f));
+                memcpy(b + 2, &m, 2);
+            }
+        }
+    } else {
+        size_t bsz = rb / (size_t)(k / 256);
+        for (int s = 0; s < k / 256; s++) {
+            uint8_t *sb = row + (size_t)s * bsz;
+            uint16_t d = f32_to_f16_simple(0.02f + 0.1f * ((float)(rng_u32() & 255) / 255.0f));
+            uint16_t dm = f32_to_f16_simple(0.01f + 0.05f * ((float)(rng_u32() & 255) / 255.0f));
+            if (type == GGML_Q2_K) { memcpy(sb + 80, &d, 2); memcpy(sb + 82, &dm, 2); }
+            else if (type == GGML_Q3_K) { memcpy(sb + 108, &d, 2); }
+            else if (type == GGML_Q4_K || type == GGML_Q5_K) { memcpy(sb, &d, 2); memcpy(sb + 2, &dm, 2); }
+            else if (type == GGML_Q6_K) { memcpy(sb + 208, &d, 2); }
+            else if (type == GGML_IQ1_M) {
+                // iq1m_d packs the 16-bit fp16 in the top 4 bits of sb[48..55]'s 4 u16s
+                uint16_t sc[4];
+                for (int j = 0; j < 4; j++) {
+                    sc[j] = (uint16_t)((rng_u32() & 0x0fff) | (((d >> (4 * j)) & 0xf) << 12));
+                }
+                memcpy(sb + 48, sc, 8);
+            } else {
+                memcpy(sb, &d, 2);
+            }
+        }
+    }
+}
+
+int main(void) {
+    const struct { int type; const char *name; } types[] = {
+        { GGML_Q8_0, "Q8_0" }, { GGML_Q5_0, "Q5_0" }, { GGML_Q5_1, "Q5_1" }, { GGML_IQ4_NL, "IQ4_NL" },
+        { GGML_Q2_K, "Q2_K" }, { GGML_Q3_K, "Q3_K" }, { GGML_Q4_K, "Q4_K" }, { GGML_Q5_K, "Q5_K" }, { GGML_Q6_K, "Q6_K" },
+        { GGML_IQ1_S, "IQ1_S" }, { GGML_IQ1_M, "IQ1_M" },
+        { GGML_IQ2_XXS, "IQ2_XXS" }, { GGML_IQ2_XS, "IQ2_XS" }, { GGML_IQ2_S, "IQ2_S" },
+        { GGML_IQ3_XXS, "IQ3_XXS" }, { GGML_IQ3_S, "IQ3_S" }, { GGML_IQ4_XS, "IQ4_XS" },
+    };
+    const int n_types = (int)(sizeof(types) / sizeof(types[0]));
+    const int nrows = 16, k = 512;
+    const int nbs[] = { 1, 3, 7, 12 };
+    float x[12 * 512];
+    for (int i = 0; i < 12 * k; i++)
+        x[i] = ((float)(int)(rng_u32() % 2001) - 1000.0f) * 0.001f;
+
+    int fail = 0;
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512VL__)
+    const char *backend = "AVX-512 VNNI";
+#elif defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)
+    const char *backend = "AVX2 INT8";
+#else
+    const char *backend = "NONE";
+#endif
+    printf("Testing %d quant types on %s (nrows=%d, k=%d)...\n", n_types, backend, nrows, k);
+
+    for (int ti = 0; ti < n_types; ti++) {
+        int type = types[ti].type;
+        size_t rb = type_row_bytes(type, k);
+        uint8_t *w = malloc((size_t)nrows * rb);
+        for (int r = 0; r < nrows; r++) fill_valid_row(type, w + (size_t)r * rb, k);
+
+        float ref_w[16 * 512];
+        for (int r = 0; r < nrows; r++) ref_dequant_row(type, w + (size_t)r * rb, k, ref_w + (size_t)r * k);
+
+        double worst_cos = 1.0, worst_rel = 0.0;
+        for (int ni = 0; ni < 4; ni++) {
+            int nb = nbs[ni];
+            float out_simd[12 * 16], out_ref[12 * 16];
+            Q4E_QINV();
+            int ok = q4e_k_dispatch(type, w, rb, k, x, k, out_simd, nrows, nb, 0, nrows);
+            if (!ok) {
+                printf("  FAIL %-8s nb=%d: q4e_k_dispatch returned 0!\n", types[ti].name, nb);
+                fail++;
+                continue;
+            }
+            for (int b = 0; b < nb; b++) {
+                for (int r = 0; r < nrows; r++) {
+                    double s = 0.0;
+                    for (int c = 0; c < k; c++) s += (double)ref_w[(size_t)r * k + c] * (double)x[(size_t)b * k + c];
+                    out_ref[(size_t)b * nrows + r] = (float)s;
+                }
+            }
+            double dot = 0, na = 0, nb2 = 0, err2 = 0;
+            for (int i = 0; i < nb * nrows; i++) {
+                double a = out_ref[i], bb = out_simd[i];
+                dot += a * bb; na += a * a; nb2 += bb * bb;
+                err2 += (a - bb) * (a - bb);
+            }
+            double cos = dot / (sqrt(na * nb2) + 1e-12);
+            double rel = sqrt(err2 / (na + 1e-12));
+            if (cos < worst_cos) worst_cos = cos;
+            if (rel > worst_rel) worst_rel = rel;
+        }
+        int ok_t = (worst_cos > 0.999 && worst_rel < 0.03);
+        printf("  %-4s %-8s  min_cos=%.6f  max_rel_l2=%.5f\n", ok_t ? "PASS" : "FAIL", types[ti].name, worst_cos, worst_rel);
+        if (!ok_t) fail++;
+        free(w);
+    }
+    printf("Result (%s): %d/%d passed\n", backend, n_types - fail, n_types);
+    return fail ? 1 : 0;
+}

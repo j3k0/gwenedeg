@@ -31,7 +31,7 @@ HDR = $(wildcard src/*.h)
 Q8  = models/Qwen3-0.6B-q8.bin
 B   = build
 
-.PHONY: all debug generic clean test test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq3s-avx2-test iq-gemm-test iq64-test moe-test moe-bench ink-moe-test v4h-bench flat-bench api-test tools-test ink-chat-test ink-load-test ink-parse-test ink-serve-check ink-api-test ink-shape-test bench-batch bench-verify long-ctx bench-long bench-mtp ink-bench spec-sweep teacher-force mem-probe bf16dp-test FORCE
+.PHONY: all debug generic clean test test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq3s-avx2-test q4e-simd-test iq-gemm-test iq64-test moe-test moe-bench ink-moe-test v4h-bench flat-bench api-test tools-test ink-chat-test ink-load-test ink-parse-test ink-serve-check ink-api-test ink-shape-test bench-batch bench-verify long-ctx bench-long bench-mtp ink-bench spec-sweep teacher-force mem-probe bf16dp-test FORCE
 
 all: gwenedeg
 
@@ -241,6 +241,17 @@ $(B)/iq3s_avx2_test: tests/kernels/iq3s_avx2_test.c src/iquants.h src/ink_kern.h
 	$(CC) -Ofast -march=znver2 $(CPPFLAGS) $< $(LDLIBS) -o $@
 iq3s-avx2-test: $(B)/iq3s_avx2_test
 	$(B)/iq3s_avx2_test
+
+# Qwen4 (qwen4exp) SIMD INT8 kernels (src/q4e_kern.h) for all 17 quant types: AVX-512 VNNI + AVX2 INT8 vs FP32 ref
+$(B)/q4e_simd_test_avx512: tests/kernels/q4e_simd_test.c src/q4e_kern.h src/kquants.h src/iquants.h src/iq_grids.h
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LDLIBS) -o $@
+$(B)/q4e_simd_test_avx2: tests/kernels/q4e_simd_test.c src/q4e_kern.h src/kquants.h src/iquants.h src/iq_grids.h
+	@mkdir -p $(@D)
+	$(CC) -O3 -mavx2 -mfma -mf16c -mno-avx512f $(CPPFLAGS) $< $(LDLIBS) -o $@
+q4e-simd-test: $(B)/q4e_simd_test_avx512 $(B)/q4e_simd_test_avx2
+	$(B)/q4e_simd_test_avx512
+	$(B)/q4e_simd_test_avx2
 
 # the prefill GEMM of Q2_K and the i-quants (iquants.h: iqx_gemm_item) vs iq_rows and iq_dot, AVX-512 build, on random
 # blocks: bit-identical (tests/kernels/iq_gemm_test -b [TYPES [NB [D [K]]]]: the micro-benchmark, OMP_NUM_THREADS threads)

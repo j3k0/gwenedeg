@@ -220,11 +220,11 @@ void build_tokenizer_gguf(Tokenizer *t, const Gguf *g, int vocab_size) {
     const char *model = gguf_get_str(g, "tokenizer.ggml.model", &n);
     if (!model || n != 4 || memcmp(model, "gpt2", 4)) gguf_fail(g, "tokenizer.ggml.model must be gpt2 (byte-level BPE)%s", NULL);
     const char *pre = gguf_get_str(g, "tokenizer.ggml.pre", &n);
-    int kind = pre && n == 6 && !memcmp(pre, "qwen35", 6) ? TOK_PRE_QWEN35
+    int kind = pre && ((n == 6 && !memcmp(pre, "qwen35", 6)) || (n == 5 && !memcmp(pre, "qwen4", 5))) ? TOK_PRE_QWEN35
              : pre && n == 8 && !memcmp(pre, "inkling2", 8) ? TOK_PRE_INKLING2
              : pre && n == 5 && !memcmp(pre, "qwen2", 5) ? TOK_PRE_QWEN2 : -1;
     if (kind < 0)
-        gguf_fail(g, "tokenizer.ggml.pre must be qwen2, qwen35 or inkling2 (the pre-tokenizers gwenedeg implements)%s", NULL);
+        gguf_fail(g, "tokenizer.ggml.pre must be qwen2, qwen35, qwen4 or inkling2 (the pre-tokenizers gwenedeg implements)%s", NULL);
     t->pre = kind;
     const GgufKV *tk = gguf_get_array(g, "tokenizer.ggml.tokens", GV_STR);
     const GgufKV *ty = gguf_get_array(g, "tokenizer.ggml.token_type", GV_I32);

@@ -887,7 +887,12 @@ static void q4e_load_layer(RqModel *m, Q4eLayer *L, int l, int copy, size_t *off
             q4e_mat_opt(m, &L->wz, nm, hy->vdim, D, 0, 1);
         }
         snprintf(nm, sizeof(nm), "blk.%d.ssm_ba.weight", l);
-        if (!q4e_mat_opt(m, &L->wba, nm, 2 * hy->nv, D, 0, 0)) {
+        int has_ba = q4e_mat_opt(m, &L->wba, nm, 2 * hy->nv, D, 0, 0);
+        if (!has_ba) {
+            snprintf(nm, sizeof(nm), "blk.%d.ssm_beta_alpha.weight", l);
+            has_ba = q4e_mat_opt(m, &L->wba, nm, 2 * hy->nv, D, 0, 0);
+        }
+        if (!has_ba) {
             snprintf(nm, sizeof(nm), "blk.%d.ssm_alpha.weight", l);
             q4e_mat_opt(m, &L->wa, nm, hy->nv, D, 0, 1);
             snprintf(nm, sizeof(nm), "blk.%d.ssm_beta.weight", l);
@@ -994,6 +999,14 @@ static void q4e_weights(RqModel *m, int copy) {
         q->ple_rows = (int64_t)pt->ne[1];
         q->ple_embd.b = pt->data;
         q->ple_embd.type = (int)pt->type;
+        if (!copy && pt->size != UINT64_MAX) q->read_ple = (size_t)pt->size;
+#if !defined _WIN32 && defined MADV_RANDOM
+        if (copy && pt->size != UINT64_MAX && pt->size > 4096) {
+            uintptr_t a = (uintptr_t)pt->data & ~(uintptr_t)4095;
+            size_t len = (size_t)(((uintptr_t)pt->data + (size_t)pt->size) - a);
+            madvise((void *)a, len, MADV_RANDOM);
+        }
+#endif
         const GgufTensor *ps = gguf_tensor(g, "per_layer_token_embd.scale");
         if (ps && ps->type == GGML_F32 && copy)
             memcpy(&q->ple_scale, ps->data, 4);
@@ -1028,6 +1041,7 @@ static void q4e_weights(RqModel *m, int copy) {
         q->buf_bytes = off;
         size_t tot = 0;
         for (int s = 0; s < g->n_shards; s++) tot += (size_t)g->shard_size[s];
+        if (q->read_ple && tot > q->read_ple) tot -= q->read_ple; // PLE/engram is demand-paged from disk
         if (q->loop) tot += q->loop->bytes;
         q->read_mapped = tot;
     }

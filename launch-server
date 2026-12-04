@@ -79,6 +79,22 @@ elif [ "$CONFIG" = "inkling" ]; then
   KV_DISK_MAX=""
   KV_DISK_FREE=""
   BIND_PORT=8419
+elif [ "$CONFIG" = "qwen4-35b" ]; then
+  # Unsloth Qwen4-35B-A3B UD-IQ4_XS (2-shard GGUF, arch qwen4exp: 19.19 GiB core + 11.5 GB SSD-paged IQ4_NL engram,
+  # 40 trunk layers = 30 Gated DeltaNet + 10 QSA sparse attention, blk.40 MTP head). qwen4exp runs 1 sequence per
+  # batched pass (PARALLEL=1; ADMIT=bound keeps 2 idle prefix-cache slots) and has no --kv-disk state serializer yet.
+  # --mem 0 allows loading when core + 128K KV (~21.4 GiB) slightly exceeds MemAvailable (coldest experts page from SSD).
+  MODEL=models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+  NAME=qwen4-35b-a3b
+  KV_CACHE_TYPE=q8-dot
+  SPEC_ARGS="--draft mtp -G 6 --tau 0.5"
+  EXTRA_ARGS="--mem 0 --page-cache keep"
+  CONTEXT=131072
+  PARALLEL=1
+  ADMIT=bound
+  KV_DISK=""
+  KV_DISK_MAX=""
+  KV_DISK_FREE=""
 else
   echo "Usage: $0 <config>"
   echo "Config:"
@@ -89,6 +105,7 @@ else
   echo "- ista-iq3s"
   echo "- nariq"
   echo "- inkling"
+  echo "- qwen4-35b"
   echo "Env: KV=<type> overrides the KV cache type (q8-dot, q4-dot, q4k4-dot, ...); PAR=<n> the parallel requests; ADMIT_MODE=worst|bound|chunk the admission"
   exit 2
 fi

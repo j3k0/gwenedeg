@@ -35,7 +35,9 @@ The [Apple M1 Pro section](#apple-m1-pro-macos-neon) is a different machine and 
 Numbers carry the release they were measured on. **v0.1** (tag `v0.1`) is one activation scale per 32 values;
 **v0.2** (tag `v0.2`, 2026-11-25 on) makes one per 256 the default for K-quant and i-quant files; **v0.3** (tag `v0.3`,
 2026-12-02) adds bit-identical AVX2 + F16C kernels (for x86-64 CPUs without AVX-512), Inkling-2-Mini (`inkling2_loop`)
-support, `GWENEDEG_API_KEY`, and `ATT_ROWS 10` (AVX-512 outputs bit-identical to v0.2). The two activation formats
+support, `GWENEDEG_API_KEY`, and `ATT_ROWS 10` (AVX-512 outputs bit-identical to v0.2); **v0.4** (tag `v0.4`, 2026-12-04)
+adds full **Qwen4 (`qwen4exp`)** support (`Qwen4-35B-A3B` and `ThinkingCap-Qwen3.8-Flash-Next`, split GGUFs, SSD-paged
+Engram / PLE, QSA sparse attention, MTP, and AVX-512 VNNI kernels for `Q8_0`/`Q6_K`/`Q5_K`/`Q4_K`/`IQ4_XS`/`IQ4_NL`). The two activation formats
 differ in prefill speed and, slightly, in quality ([CHANGELOG.md](CHANGELOG.md), v0.2); decode is unchanged, and Q8_0 /
 F32 / NariQ files are unaffected. Every table below is v0.1 unless
 marked otherwise. Measured v0.2 prefill, same sessions on both (measurements and setups: docs/v4h.md sections 12-14):
@@ -163,6 +165,31 @@ VNNI weights (~630 MB, ~55 ms to pack). mynah-slm reports a 0.14-0.15 s model lo
   23.6), 1 run Q4_K_M; ~65-90 s per run, so not repeated more.
 - mynah-slm decode is flat from 4 threads; its Q4_K_M (0.40 GB) is no faster than Q8_0 here, so it
   is compute-bound (~13 GB/s), not bandwidth-bound.
+
+## Qwen4-35B-A3B (`qwen4exp`) on AVX-512 VNNI (2026-12-04)
+
+Host: **AMD EPYC Genoa (Zen 4)**, 16 vCPUs (KVM VM, 1 thread per core), 30 GiB RAM (~19.3 GiB `MemAvailable` with
+daytime services stopped), default 12 threads (`-t 0 -r 0 --page-cache keep`). Gwenedeg **v0.4** (`7e5160a`,
+`gcc -Ofast -march=native`).
+
+Model: [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) (35B total / ~3.8B active MoE +
+20B `per_layer_token_embd` Engram n-gram table = 56B total; 40 trunk layers = 30 Gated DeltaNet + 10 QSA sparse
+attention layers, 256 routed experts / 8 active + 1 shared expert, Hyper-Connections `hc=4`, `blk.40` MTP head,
+1,048,576 native context, 2-shard GGUF). Shard 2 (11.52 GB `IQ4_NL` Engram, identical across quants) stays demand-paged
+on SSD via `mmap` + `MADV_RANDOM` and is excluded from resident weight accounting (`read_ple`).
+
+| variant | core (RAM) / engram (SSD) | plain decode (FP32) | **plain decode (VNNI)** | **MTP 4K (`-D mtp -G 6 --tau 0.5`)** | **MTP 128K (`-k q8-dot`)** | 787-tok prefill (`README.md`) |
+|---|---:|---:|---:|---:|---:|---:|
+| `UD-IQ3_XXS` | 16.03 GiB / 11.52 GB | 15.1 tok/s | **18.4 tok/s** *(Q8/Q6/Q4 VNNI)* | — | **22.6 tok/s** *(18.27 GiB est.)* | 71.9 tok/s |
+| **`UD-IQ4_XS`** | **19.19 GiB / 11.52 GB** | 15.1 tok/s | **25.1 tok/s** *(+66%)* | **29.7 tok/s** *(87.9% accept)* | **30.5 tok/s** *(21.35 GiB est., `approx 0`)* | **84.7 tok/s** |
+
+- **Active read per token (`UD-IQ4_XS`):** 2.66 GB (`0.88 GB` `Q8_0`, `0.56 GB` `Q6_K`, `0.52 GB` `Q5_K`, `0.36 GB`
+  `IQ4_XS`, `0.19 GB` `Q4_K`, `0.16 GB` `F32`/`BF16`) — 100% of quantized weights hit the AVX-512 VNNI kernels.
+- **Accuracy vs. `GWENEDEG_Q4E_FP32=1` (`-m logits`):** 5/5 top-1 match, cosine similarity `0.9935–0.9995`; MTP
+  speculative output is exact (`approx 0`).
+- **Context footprint vs. `Qwen3.8-27B`:** 10 QSA layers × 2 KV heads × 256 (`21.25 KiB/tok` F16, `11.9 KiB/tok` Q8
+  incl. QSA pool, plus 63 MiB fixed DeltaNet state) — **~3× cheaper** than `Qwen3.8-27B` (`64 / 34 KiB/tok`, 155 MiB
+  fixed), so a 128K `-k q8-dot` slot takes **~1.51 GiB**.
 
 ## ThinkingCap-Qwen3.8-Flash-Next (`qwen4exp`) on AVX2 without AVX-512 (2026-12-03)
 

@@ -1,6 +1,7 @@
 # Gwenedeg
 
-Gwenedeg runs dense Qwen3, Qwen3.5 and Qwen3.8 language models on the CPU, in plain C with no third-party libraries
+Gwenedeg runs Qwen3, Qwen3.5, Qwen3.8, **Qwen4 (`qwen4exp`: Qwen4-35B-A3B, Qwen3.8-Flash-Next)**, and Inkling-2
+language models on the CPU, in plain C with no third-party libraries
 (only the system C library: libc, libm, pthreads; on Linux, `ldd gwenedeg` also lists libmvec, glibc's vector math).
 It is a small inference library (`src/gwenedeg.h`), a command line, and an OpenAI-compatible HTTP server. **The binary
 is called `gwenedeg`**, the library `gwenedeg.h` (its API keeps the short `rq_` prefix); the project grew from
@@ -39,9 +40,14 @@ the i-quants IQ1_S .. IQ4_XS) directly, weights, tokenizer and hyperparameters f
 
 ## Headline numbers
 
-The best numbers measured on this machine, at **v0.2** (2026-11-25). Full tables, setups and methodology:
-[BENCHMARKS.md](BENCHMARKS.md). The machine is a 16-vCPU AMD EPYC Genoa (Zen 4) KVM VM with 30 GB of RAM, shared with
-other workloads (run-to-run noise ±15-30%).
+The best numbers measured on this machine, at **v0.4** (2026-12-04) / **v0.2** (2026-11-25). Full tables, setups and
+methodology: [BENCHMARKS.md](BENCHMARKS.md). The machine is a 16-vCPU AMD EPYC Genoa (Zen 4) KVM VM with 30 GB of RAM,
+shared with other workloads (run-to-run noise ±15-30%).
+
+**Qwen4-35B-A3B (`qwen4exp`, v0.4)** — Unsloth `UD-IQ4_XS` (19.2 GiB core in RAM + 11.5 GB `IQ4_NL` Engram demand-paged
+from SSD, 12 threads, AVX-512 VNNI, [BENCHMARKS.md](BENCHMARKS.md#qwen4-35b-a3b-qwen4exp-on-avx-512-vnni-2026-12-04)):
+**25.1 tok/s** plain decode, **30.5 tok/s** MTP decode (`-D mtp -G 6 --tau 0.5`) at **128K context** (`-k q8-dot`,
+~1.5 GiB KV — 3× smaller than Qwen3.8-27B), **84.7 tok/s** 787-token prefill.
 
 **Qwen3.8-27B against llama.cpp and ik_llama.cpp** — same IQ3_S file of 12.1 GB, 14 threads, one day and the same server
 benchmark `scripts/s9c_bench.py` (setups, tuning and all configurations:
@@ -97,10 +103,12 @@ variable requires a bearer token): keep it on localhost or a trusted network.
 ## Models
 
 Qwen3 dense (0.6B, 1.7B, 4B, 8B; 4B-Instruct-2507 and 4B-Thinking-2507), Qwen3.5 dense (0.8B and 4B tested; the hybrid
-Gated DeltaNet + gated attention architecture) and Qwen3.8-27B, including Underdog Saluki 27B. GGUF types: Q8_0,
-Q3_K_M, Q4_K_M, Q5_K_M, Q2_K and the i-quant mixes (any mix of Q8_0, Q2_K .. Q6_K and IQ1_S .. IQ4_XS tensors), plus
-qwen3.c's Q8_0 `.bin` export. `scripts/download_models.py --list` shows the downloadable sets. The model table, the
-chat templates and what is not supported (MoE, images, RoPE scaling, other GGUF types) are in
+Gated DeltaNet + gated attention architecture), Qwen3.8-27B (including Underdog Saluki 27B and NariQ), **Qwen4 /
+Qwen3.8-Flash-Next (`qwen4exp`: Qwen4-35B-A3B, ThinkingCap-Qwen3.8-Flash-Next)** with split GGUFs, SSD-paged Engram /
+PLE tables, QSA sparse attention, and MTP, and **Inkling-2-Mini (`inkling2_loop`)**. GGUF types: Q8_0, Q5_0, Q5_1,
+Q3_K_M, Q4_K_M, Q5_K_M, Q2_K and the i-quant mixes (any mix of Q8_0, Q2_K .. Q6_K and IQ1_S .. IQ4_XS / IQ4_NL tensors),
+plus qwen3.c's Q8_0 `.bin` export. `scripts/download_models.py --list` shows the downloadable sets. The model table, the
+chat templates and what is not supported (legacy `qwen3moe` / `qwen35moe`, images, RoPE scaling, other GGUF types) are in
 [docs/models.md](docs/models.md). No model weights are in this repository.
 
 ## Documentation

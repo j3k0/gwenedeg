@@ -7,6 +7,41 @@ and the README can be updated without re-measuring anything.
 Numbers live in [README.md](README.md#headline-numbers) (current, one set) and [BENCHMARKS.md](BENCHMARKS.md) (every
 table, labelled with its release). Measurements and setups behind a figure are linked from each.
 
+## v0.4 — 2026-12-04
+
+Full **Qwen4 (`qwen4exp`)** support — including **Qwen4-35B-A3B** (35B total / ~3.8B active MoE + 20B SSD-paged
+Engram n-gram table + native 1M context + MTP) and **ThinkingCap-Qwen3.8-Flash-Next** (125B / ~6B active) — plus
+AVX-512 VNNI kernels for `qwen4exp` pushing `Qwen4-35B-A3B-UD-IQ4_XS` to **30.5 tok/s MTP decode at 128K context** on a
+16-vCPU Genoa VM.
+
+**Added**
+
+- **Qwen4 / Qwen3.8-Flash-Next (`qwen4exp`, `797239f`, `7e5160a`):** Full forward pass in `src/q4e.h` / `src/q4e_model.h`:
+  multi-shard split GGUFs (`*-00001-of-NNNNN.gguf`), 4-stream Hyper-Connections (`hc_*`, fused or split), 3:1 hybrid
+  Gated DeltaNet + QSA sparse attention (`indexer.*`, `compress_ratios`, `top_k`), MoE + shared expert (fused or split),
+  demand-paged PLE / Engram n-gram embeddings (`per_layer_token_embd.weight` mapped read-only from NVMe SSD with
+  `MADV_RANDOM`, excluded from resident RAM admission via `read_ple`), `blk.<n_layers>` MTP speculative decoding
+  (`-D mtp`), `Q5_0`/`Q5_1` kernels, `blk.%d.ssm_beta_alpha.weight` fallback, and `tokenizer.ggml.pre = qwen4`.
+- **AVX-512 VNNI kernels for `qwen4exp` (`7e5160a`):** `vpdpbusd` kernels for `Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, `IQ4_XS`,
+  and `IQ4_NL` with 8-token batching (so MTP `-G 6` reads every weight matrix once per verify pass), per-256 integer
+  super-block accumulation, and a per-phase thread-local activation quantization cache (`GWENEDEG_Q4E_FP32=1` falls back
+  to the bit-exact FP32 path). Verified against FP32 logits: 5/5 top-1 match, cosine 0.9935–0.9995, MTP `approx 0`.
+- **Looped-Qwen3.8-Flash-Next adapter overlay (`30d48e5`):** `--loop-adapter` and `--loop-passes` for FP32 looped-core
+  safetensors adapters on `qwen4exp`.
+- **`launch-server qwen4-35b` (`ce592b4`):** Ready-to-run server config for `Qwen4-35B-A3B-UD-IQ4_XS` (`--ctx 131072`,
+  `-k q8-dot`, `--draft mtp -G 6 --tau 0.5`, `--parallel 1 --admit bound`).
+
+**Numbers (AVX-512 VNNI, `Qwen4-35B-A3B` on 16-vCPU AMD EPYC Genoa VM, 30 GiB RAM, 12 threads, warm page cache):**
+
+| variant (`unsloth/Qwen4-35B-A3B-GGUF`) | core / engram (SSD) | plain decode (FP32 → **VNNI**) | **MTP 128K (`-k q8-dot -G 6 --tau 0.5`)** | 787-tok prefill |
+|---|---:|---:|---:|---:|
+| `UD-IQ3_XXS` | 16.0 GiB / 11.5 GB | 15.1 → **18.4 tok/s** | **22.6 tok/s** (est. 18.27 GiB) | 71.9 tok/s |
+| **`UD-IQ4_XS`** | **19.2 GiB / 11.5 GB** | 15.1 → **25.1 tok/s** | **30.5 tok/s** (est. 21.35 GiB) | **84.7 tok/s** |
+
+Context cost is ~3× lower than `Qwen3.8-27B` (`21.25 KiB/tok` F16 / `11.9 KiB/tok` Q8 vs `64 / 34 KiB/tok`; 128K
+`q8-dot` KV + DeltaNet state is ~1.51 GiB). Full Genoa and Zen 2 (`ThinkingCap-Qwen3.8-Flash-Next`) tables:
+[BENCHMARKS.md](BENCHMARKS.md#qwen4-35b-a3b-qwen4exp-on-avx-512-vnni-2026-12-04).
+
 ## v0.3 — 2026-12-02
 
 Bit-identical AVX2 + F16C kernels for x86-64 CPUs without AVX-512, Inkling-2-Mini (`inkling2_loop`) support,

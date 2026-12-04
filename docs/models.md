@@ -47,11 +47,28 @@ The tests use it, and it is the format for comparing with upstream: `scripts/dow
 scripts/setup_venv.sh && scripts/export_q8.sh` (a `.venv` with CPU torch) gives `models/Qwen3-0.6B-q8.bin`.
 `make models` does the same.
 
+## Qwen4 / Qwen3.8-Flash-Next (`qwen4exp`)
+
+**Qwen4-35B-A3B** (e.g. `unsloth/Qwen4-35B-A3B-GGUF`, 2-shard GGUF) and **ThinkingCap-Qwen3.8-Flash-Next** (8-shard
+GGUF) are supported natively (`src/q4e.h`, `src/q4e_model.h`): 4-stream Hyper-Connections, 3:1 Gated DeltaNet + QSA
+sparse attention (native 1M context), MoE + shared expert, `blk.<n_layers>` MTP speculative decoding (`-D mtp`), and
+the 20B–54B `per_layer_token_embd.weight` (PLE / Engram) n-gram table.
+
+- **SSD-paged Engram:** `per_layer_token_embd.weight` is `mmap`'d read-only with `MADV_RANDOM` and never copied to heap
+  RAM; its bytes are excluded from resident memory admission (`read_ple`). Pass the first shard (`*-00001-of-NNNNN.gguf`)
+  and `gwenedeg` maps the remaining shards automatically.
+- **KV cache:** 10 QSA layers × 2 KV heads × 256 (`11.9 KiB/tok` at `-k q8-dot`, ~1.51 GiB at 128K incl. DeltaNet state)
+  — ~3× smaller than Qwen3.8-27B.
+- **Server:** `./launch-server qwen4-35b` runs `UD-IQ4_XS` at 128K context with MTP (`--parallel 1 --admit bound`;
+  `qwen4exp` currently runs one active sequence per batched pass and does not serialize to `--kv-disk` yet).
+- **AVX-512 VNNI:** `Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, `IQ4_XS`, and `IQ4_NL` use `vpdpbusd` with 8-token batching and
+  per-256 integer accumulation (`GWENEDEG_Q4E_FP32=1` restores the bit-exact FP32 path).
+
 ## Not supported, and untested
 
-Not supported: other GGUF types (Q4_0, Q4_1, IQ4_NL, TQ1_0 / TQ2_0, F16 / BF16 matrices, and the files that use them:
-rejected with a clean error; Unsloth's "UD" files made of Q2_K / Q3_K .. Q6_K / the i-quants / Q8_0 load), Qwen3-14B and larger (untested),
-the MoE models (`qwen3moe`, `qwen35moe`: Qwen3.5-35B-A3B and up, Qwen3.6-35B-A3B), images, Qwen3-Embedding / Reranker,
+Not supported: other GGUF types (Q4_0, Q4_1, TQ1_0 / TQ2_0, F16 matrices; `qwen4exp` additionally supports Q5_0, Q5_1,
+IQ4_NL, and BF16 matrices), Qwen3-14B and larger (untested), legacy MoE architectures (`qwen3moe`, `qwen35moe`:
+Qwen3.5-35B-A3B, Qwen3.6-35B-A3B), images, Qwen3-Embedding / Reranker,
 RoPE scaling (YaRN), and Hadamard-folded GGUFs (`prism.hadamard.*` metadata: rejected). The other dense Qwen3.5 / 3.6
 sizes should load but are untested: 2B (as many value heads as key heads, like 0.8B), 9B, 27B and Qwen3.6-27B (2x / 3x
 as many value heads, like 4B; the 27B shape is covered by synthetic test models). **Qwen3.8-27B** (Unsloth's Q4_K_M,

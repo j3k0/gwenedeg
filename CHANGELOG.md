@@ -7,6 +7,44 @@ and the README can be updated without re-measuring anything.
 Numbers live in [README.md](README.md#headline-numbers) (current, one set) and [BENCHMARKS.md](BENCHMARKS.md) (every
 table, labelled with its release). Measurements and setups behind a figure are linked from each.
 
+## v0.5 — 2026-12-05
+
+Major **Qwen4 (`qwen4exp`)** prefill and decode speedup across **all 17 quantized GGUF formats** on both **AVX-512 VNNI**
+and **AVX2 INT8**: `Qwen4-35B-A3B-UD-IQ4_XS` jumps from 84.7 → **122.9 tok/s** prefill (+45%), hits **100.0 tok/s** on
+2.4K-token QSA sparse prefill, and reaches **29.7–34.2 tok/s** plain decode / **30.9–34.1 tok/s** 128K MTP decode on a
+16-vCPU Genoa VM.
+
+**Added**
+
+- **Full 17-type AVX-512 VNNI + AVX2 INT8 `qwen4exp` kernel suite (`src/q4e_kern.h`, `adbed88`):** Complete coverage of
+  all 17 quantized GGUF matrix formats (`Q8_0`, `Q5_0`, `Q5_1`, `IQ4_NL`, `Q2_K`, `Q3_K`, `Q4_K`, `Q5_K`, `Q6_K`,
+  `IQ1_S`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`) for both AVX-512 VNNI and AVX2 + FMA +
+  F16C, verified by `make q4e-simd-test` (34/34 pass: 17/17 AVX-512 VNNI + 17/17 AVX2 INT8, `min_cos >= 0.999980`).
+- **Register-blocked `2×8` (AVX-512 VNNI) / `2×4` (AVX2 INT8) microkernels & shared parallel pre-quantization
+  (`e74c923`, `9562d40`, HEAD):**
+  - Eliminated 4 KB L1D set aliasing in `Q4eQxCache` with a compact dynamic stride (`k + 64`, `CAP = 64`), plus
+    compile-time `bn == 8`/`4` and `bn == 1` unrolling for zero ZMM/YMM spills on `Q8_0`, `Q6_K`, `Q5_K`, `Q4_K`, and
+    `IQ4_XS` (plus AVX-512BW `vptestmb` high-bit unpacking for `Q5_K`).
+  - Added shared parallel activation pre-quantization (`Q4eQxView`, `Sc->sh_qx`, `Sc->moe_qx`) for `nb >= 32` across
+    both AVX-512 and AVX2: quantizes once across threads for DeltaNet `wqkv`+`wz`, `wso`, FullAttn `wq`+`wk`+`wv`, `wo`,
+    and MoE `gate_up`+`down` (eliminating 12×–160× redundant quantization and reading large weights once per chunk),
+    with token-parallel batching on small matrices (`hc_down_inject`, `hc_up`, `wba`).
+  - Parallelized QSA indexer (`qk_norm_rope`, `kv_store`, `idx_k`, `idx_q`, `q4e_qsa_topk`), tiled the F32 MoE router
+    (8 tokens/row AVX-512), register-tiled the `dv == 128` Gated DeltaNet recurrence in 8 ZMMs, and added 16-wide
+    AVX-512 `expf`/`sigmoid`/`silu` for HC mix and MoE `gate_up`.
+
+**Numbers (`Qwen4-35B-A3B-UD-IQ4_XS`, 16-vCPU AMD EPYC Genoa VM, 30 GiB RAM, 12 threads, warm page cache):**
+
+| workload | v0.4 | **v0.5** | speedup |
+|---|---:|---:|---:|
+| **~800-tok prefill** (`README.md[:2500]`, `-c 4096`) | 84.7 tok/s | **122.9 tok/s** (809 tok / 6.58 s) | **+45.1%** |
+| **2,389-tok QSA sparse prefill** (`>2048` tok, `-c 4096`) | *(serial QSA)* | **100.0 tok/s** (23.90 s) | — |
+| **Plain decode** (`-c 4096`, 64 tok / post-prefill 16 tok) | 22.5–25.1 tok/s | **29.7–34.2 tok/s** | **+32–36%** |
+| **MTP 128K decode** (`-k q8-dot -D mtp -G 6 --tau 0.5`) | 30.5 tok/s | **30.9–34.1 tok/s** (`approx 0`) | **+1–12%** |
+
+Verified against `GWENEDEG_Q4E_FP32=1` (`-m logits`, 89-token prompt): **89/89 top-1 match**, `mean_cos = 0.985442`.
+Full table: [BENCHMARKS.md](BENCHMARKS.md#qwen4-35b-a3b-qwen4exp-on-avx-512-vnni-2026-12-04-updated-v05-2026-12-05).
+
 ## v0.4 — 2026-12-04
 
 Full **Qwen4 (`qwen4exp`)** support — including **Qwen4-35B-A3B** (35B total / ~3.8B active MoE + 20B SSD-paged

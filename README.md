@@ -40,14 +40,14 @@ the i-quants IQ1_S .. IQ4_XS) directly, weights, tokenizer and hyperparameters f
 
 ## Headline numbers
 
-The best numbers measured on this machine, at **v0.4** (2026-12-04) / **v0.2** (2026-11-25). Full tables, setups and
+The best numbers measured on this machine, at **v0.5** (2026-12-05) / **v0.2** (2026-11-25). Full tables, setups and
 methodology: [BENCHMARKS.md](BENCHMARKS.md). The machine is a 16-vCPU AMD EPYC Genoa (Zen 4) KVM VM with 30 GB of RAM,
 shared with other workloads (run-to-run noise ±15-30%).
 
-**Qwen4-35B-A3B (`qwen4exp`, v0.4)** — Unsloth `UD-IQ4_XS` (19.2 GiB core in RAM + 11.5 GB `IQ4_NL` Engram demand-paged
-from SSD, 12 threads, AVX-512 VNNI, [BENCHMARKS.md](BENCHMARKS.md#qwen4-35b-a3b-qwen4exp-on-avx-512-vnni-2026-12-04)):
-**25.1 tok/s** plain decode, **30.5 tok/s** MTP decode (`-D mtp -G 6 --tau 0.5`) at **128K context** (`-k q8-dot`,
-~1.5 GiB KV — 3× smaller than Qwen3.8-27B), **84.7 tok/s** 787-token prefill.
+**Qwen4-35B-A3B (`qwen4exp`, v0.5)** — Unsloth `UD-IQ4_XS` (19.2 GiB core in RAM + 11.5 GB `IQ4_NL` Engram demand-paged
+from SSD, 12 threads, AVX-512 VNNI, [BENCHMARKS.md](BENCHMARKS.md#qwen4-35b-a3b-qwen4exp-on-avx-512-vnni-2026-12-04-updated-v05-2026-12-05)):
+**29.7–34.2 tok/s** plain decode, **30.9–34.1 tok/s** MTP decode (`-D mtp -G 6 --tau 0.5`) at **128K context** (`-k q8-dot`,
+~1.5 GiB KV — 3× smaller than Qwen3.8-27B), **122.9 tok/s** 809-token prefill, and **100.0 tok/s** 2.4K-token QSA sparse prefill.
 
 **Qwen3.8-27B against llama.cpp and ik_llama.cpp** — same IQ3_S file of 12.1 GB, 14 threads, one day and the same server
 benchmark `scripts/s9c_bench.py` (setups, tuning and all configurations:

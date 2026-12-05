@@ -45,10 +45,11 @@ typedef struct Q4eScratch {
     float *v_cur;     // [nb, KV * hd]
     float *att_out;   // [nb, H * hd]
     float *idx_q;     // [nb, idx_n_head * idx_head_dim]
+    float *idx_k_tmp; // [nb, idx_head_dim]
     int   *qsa_sel;   // [nb, max_sel_pools] sorted block indices when sparse
     int   *qsa_nsel;  // [nb] number of selected full pools (0 = dense)
-    float *qsa_sc;    // [nb, max_pools] scratch for block scores (allocated on demand)
-    int    qsa_cap;   // capacity of qsa_sc per token
+    float *qsa_sc;    // [nthr, qsa_cap] per-thread scratch for block scores (allocated on demand)
+    int    qsa_cap;   // capacity of qsa_sc per thread
 
     // MoE FFN
     float *router_lg; // [nb, n_experts]
@@ -88,7 +89,7 @@ static void q4e_scratch_free(Q4eScratch *S) {
     free(S->ple_emb); free(S->ple_key); free(S->ple_val); free(S->ple_gated); free(S->ple_norm);
     free(S->qkv); free(S->z); free(S->alpha); free(S->beta); free(S->dn_out);
     free(S->q_full); free(S->k_cur); free(S->v_cur); free(S->att_out);
-    free(S->idx_q); free(S->qsa_sel); free(S->qsa_nsel); free(S->qsa_sc);
+    free(S->idx_q); free(S->idx_k_tmp); free(S->qsa_sel); free(S->qsa_nsel); free(S->qsa_sc);
     free(S->router_lg); free(S->topk_id); free(S->topk_w); free(S->sh_gw);
     free(S->moe_h); free(S->sh_h);
     free(S->exp_cnt); free(S->exp_off); free(S->act_exp); free(S->grp_tok); free(S->bs_to_grp);
@@ -164,6 +165,7 @@ static Q4eScratch *q4e_scratch_ensure(RqCtx *c, int nb) {
     S->v_cur     = malloc((size_t)nb * S->kv_dim * sizeof(float));
     S->att_out   = malloc((size_t)nb * p->n_heads * p->head_dim * sizeof(float));
     S->idx_q     = malloc((size_t)nb * S->idx_n_head * S->idx_head_dim * sizeof(float));
+    S->idx_k_tmp = malloc((size_t)nb * S->idx_head_dim * sizeof(float));
     S->qsa_sel   = malloc((size_t)nb * max_sel * sizeof(int));
     S->qsa_nsel  = malloc((size_t)nb * sizeof(int));
 
@@ -202,7 +204,7 @@ static Q4eScratch *q4e_scratch_ensure(RqCtx *c, int nb) {
     if (!S->res_hc || !S->xn || !S->hc_lo || !S->hc_gate || !S->hc_inj || !S->cur || !S->blk_out ||
         !S->ple_emb || !S->ple_key || !S->ple_val || !S->ple_gated || !S->ple_norm ||
         !S->qkv || !S->z || !S->alpha || !S->beta || !S->dn_out ||
-        !S->q_full || !S->k_cur || !S->v_cur || !S->att_out || !S->idx_q || !S->qsa_sel || !S->qsa_nsel ||
+        !S->q_full || !S->k_cur || !S->v_cur || !S->att_out || !S->idx_q || !S->idx_k_tmp || !S->qsa_sel || !S->qsa_nsel ||
         !S->router_lg || !S->topk_id || !S->topk_w || !S->sh_gw || !S->moe_h || !S->sh_h ||
         !S->exp_cnt || !S->exp_off || !S->act_exp || !S->grp_tok || !S->bs_to_grp ||
         !S->moe_xin || !S->moe_yout ||
@@ -271,7 +273,7 @@ static int q4e_phases(const RqModel *m, int has_logits) {
         }
         if (L->is_ple) n += 4;
         n += 4; // hc_attn mix
-        n += L->is_recr ? 6 : 5; // token mixer
+        n += 6; // token mixer (recr: 6; full attn: 5 dense or 6 sparse QSA)
         n += 4; // hc_attn combine + hc_ffn mix
         n += 5; // MoE FFN (router, topk+group, gate_up, down, scatter/combine)
         n += 1; // hc_ffn combine
@@ -889,20 +891,48 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
             }
             PH_END_NOEPI
 
-            PH_BEGIN((hc_lr + 15) / 16, 1)
-            int i0 = lo * 16, i1 = hi * 16; if (i1 > hc_lr) i1 = hc_lr;
-            const QuantizedTensor *wd = H_->down_inject.b ? &H_->down_inject : &H_->down;
-            q4e_mat(wd, hc_dim, Sc->xn, hc_dim, Sc->hc_lo, hc_lr, nb, i0, i1, tmp);
-            for (int b = 0; b < nb; b++) {
-                float *row = Sc->hc_lo + (size_t)b * hc_lr;
-                for (int i = i0; i < i1; i++) row[i] = q4e_silu(row[i] * inv_hc);
+            if (nb >= 32 && H_->down_inject.b) {
+                PH_BEGIN(nb, 1)
+                if (hi > lo) {
+                    int nloc = hi - lo;
+                    const float *xn_lo = Sc->xn + (size_t)lo * hc_dim;
+                    q4e_mat(&H_->down_inject, hc_dim, xn_lo, hc_dim,
+                            Sc->hc_lo + (size_t)lo * hc_lr, hc_lr, nloc, 0, hc_lr, tmp);
+                    q4e_mat(&H_->down_inject, hc_dim, xn_lo, hc_dim,
+                            Sc->hc_inj + (size_t)lo * hc - hc_lr, hc, nloc, hc_lr, hc_lr + hc, tmp);
+                    for (int b = lo; b < hi; b++) {
+                        float *row = Sc->hc_lo + (size_t)b * hc_lr;
+                        for (int i = 0; i < hc_lr; i++) row[i] = q4e_silu(row[i] * inv_hc);
+                        float *inj = Sc->hc_inj + (size_t)b * hc;
+                        for (int st = 0; st < hc; st++) inj[st] *= inv_hc;
+                    }
+                }
+                PH_END_NOEPI
+            } else {
+                PH_BEGIN((hc_lr + 15) / 16, 1)
+                int i0 = lo * 16, i1 = hi * 16; if (i1 > hc_lr) i1 = hc_lr;
+                const QuantizedTensor *wd = H_->down_inject.b ? &H_->down_inject : &H_->down;
+                q4e_mat(wd, hc_dim, Sc->xn, hc_dim, Sc->hc_lo, hc_lr, nb, i0, i1, tmp);
+                for (int b = 0; b < nb; b++) {
+                    float *row = Sc->hc_lo + (size_t)b * hc_lr;
+                    for (int i = i0; i < i1; i++) row[i] = q4e_silu(row[i] * inv_hc);
+                }
+                PH_END_NOEPI
             }
-            PH_END_NOEPI
 
-            PH_BEGIN((hc_dim + 15) / 16, 1)
-            int i0 = lo * 16, i1 = hi * 16; if (i1 > hc_dim) i1 = hc_dim;
-            q4e_mat(&H_->up, hc_lr, Sc->hc_lo, hc_lr, Sc->hc_gate, hc_dim, nb, i0, i1, tmp);
-            PH_END_NOEPI
+            if (nb >= 32) {
+                PH_BEGIN(nb, 1)
+                if (hi > lo) {
+                    q4e_mat(&H_->up, hc_lr, Sc->hc_lo + (size_t)lo * hc_lr, hc_lr,
+                            Sc->hc_gate + (size_t)lo * hc_dim, hc_dim, hi - lo, 0, hc_dim, tmp);
+                }
+                PH_END_NOEPI
+            } else {
+                PH_BEGIN((hc_dim + 15) / 16, 1)
+                int i0 = lo * 16, i1 = hi * 16; if (i1 > hc_dim) i1 = hc_dim;
+                q4e_mat(&H_->up, hc_lr, Sc->hc_lo, hc_lr, Sc->hc_gate, hc_dim, nb, i0, i1, tmp);
+                PH_END_NOEPI
+            }
 
             PH_BEGIN(nb, 1)
             for (int b = lo; b < hi; b++) {
@@ -917,14 +947,21 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                     }
                     out[i] = sum * inv_hc;
                 }
+            }
+            if (!(nb >= 32 && H_->down_inject.b) && hi > lo) {
+                int nloc = hi - lo;
+                const float *xn_lo = Sc->xn + (size_t)lo * hc_dim;
+                float *inj_lo = Sc->hc_inj + (size_t)lo * hc;
                 if (H_->down_inject.b) {
-                    q4e_mat(&H_->down_inject, hc_dim, xnb, hc_dim, Sc->hc_inj + (size_t)b * hc - hc_lr, hc, 1,
+                    q4e_mat(&H_->down_inject, hc_dim, xn_lo, hc_dim, inj_lo - hc_lr, hc, nloc,
                             hc_lr, hc_lr + hc, tmp);
                 } else {
-                    q4e_mat(&H_->inject, hc_dim, xnb, hc_dim, Sc->hc_inj + (size_t)b * hc, hc, 1, 0, hc, tmp);
+                    q4e_mat(&H_->inject, hc_dim, xn_lo, hc_dim, inj_lo, hc, nloc, 0, hc, tmp);
                 }
-                float *inj = Sc->hc_inj + (size_t)b * hc;
-                for (int st = 0; st < hc; st++) inj[st] *= inv_hc;
+                for (int b = 0; b < nloc; b++) {
+                    float *inj = inj_lo + (size_t)b * hc;
+                    for (int st = 0; st < hc; st++) inj[st] *= inv_hc;
+                }
             }
             PH_END_NOEPI
         }
@@ -975,19 +1012,34 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                 q4e_lora_proj_a(&lora->in_proj_b, Sc->cur, D, Sc->lp_lora_h2, nb, lo, hi);
                 PH_END_NOEPI
             }
-            PH_BEGIN(nv, 1)
-            if (L->wba.b) {
-                q4e_mat(&L->wba, D, Sc->cur, D, Sc->beta, nv, nb, lo, hi, tmp);
-                q4e_mat(&L->wba, D, Sc->cur, D, Sc->alpha - nv, nv, nb, nv + lo, nv + hi, tmp);
+            if (nb >= 32 && L->wba.b) {
+                PH_BEGIN(nb, 1)
+                if (hi > lo) {
+                    int nloc = hi - lo;
+                    const float *xlo = Sc->cur + (size_t)lo * D;
+                    q4e_mat(&L->wba, D, xlo, D, Sc->beta + (size_t)lo * nv, nv, nloc, 0, nv, tmp);
+                    q4e_mat(&L->wba, D, xlo, D, Sc->alpha + (size_t)lo * nv - nv, nv, nloc, nv, 2 * nv, tmp);
+                    if (lora && lora->in_proj_a.a)
+                        q4e_lora_add_b(&lora->in_proj_a, Sc->lp_lora_h + (size_t)lo * lora->in_proj_a.rank, Sc->alpha + (size_t)lo * nv, nv, nloc, 0, nv);
+                    if (lora && lora->in_proj_b.a)
+                        q4e_lora_add_b(&lora->in_proj_b, Sc->lp_lora_h2 + (size_t)lo * lora->in_proj_b.rank, Sc->beta + (size_t)lo * nv, nv, nloc, 0, nv);
+                }
+                PH_END_NOEPI
             } else {
-                q4e_mat(&L->wa, D, Sc->cur, D, Sc->alpha, nv, nb, lo, hi, tmp);
-                q4e_mat(&L->wb, D, Sc->cur, D, Sc->beta, nv, nb, lo, hi, tmp);
+                PH_BEGIN(nv, 1)
+                if (L->wba.b) {
+                    q4e_mat(&L->wba, D, Sc->cur, D, Sc->beta, nv, nb, lo, hi, tmp);
+                    q4e_mat(&L->wba, D, Sc->cur, D, Sc->alpha - nv, nv, nb, nv + lo, nv + hi, tmp);
+                } else {
+                    q4e_mat(&L->wa, D, Sc->cur, D, Sc->alpha, nv, nb, lo, hi, tmp);
+                    q4e_mat(&L->wb, D, Sc->cur, D, Sc->beta, nv, nb, lo, hi, tmp);
+                }
+                if (lora && lora->in_proj_a.a)
+                    q4e_lora_add_b(&lora->in_proj_a, Sc->lp_lora_h, Sc->alpha, nv, nb, lo, hi);
+                if (lora && lora->in_proj_b.a)
+                    q4e_lora_add_b(&lora->in_proj_b, Sc->lp_lora_h2, Sc->beta, nv, nb, lo, hi);
+                PH_END_NOEPI
             }
-            if (lora && lora->in_proj_a.a)
-                q4e_lora_add_b(&lora->in_proj_a, Sc->lp_lora_h, Sc->alpha, nv, nb, lo, hi);
-            if (lora && lora->in_proj_b.a)
-                q4e_lora_add_b(&lora->in_proj_b, Sc->lp_lora_h2, Sc->beta, nv, nb, lo, hi);
-            PH_END_NOEPI
 
             // Causal depthwise conv1d + SiLU (state per channel: K-1 floats at st_base + ch*(K-1))
             PH_BEGIN((cd + 31) / 32, 1)
@@ -1034,26 +1086,82 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                     float dec = g_val < -80.0f ? 0.0f : expf(g_val);
 
                     // S *= dec; pred = S^T k; delta = bt*(v - pred); S += k delta^T; o = S^T q
-                    float pred[256], out_h[256];
-                    for (int j = 0; j < dv; j++) { pred[j] = 0.0f; out_h[j] = 0.0f; }
-                    for (int i = 0; i < dk; i++) {
-                        float *Sr = Sh + (size_t)i * dv;
-                        float ki = kn[i];
-                        for (int j = 0; j < dv; j++) {
-                            float sv = Sr[j] * dec;
-                            Sr[j] = sv;
-                            pred[j] += sv * ki;
+                    float out_h[256];
+#ifdef __AVX512F__
+                    if (dv == 128) {
+                        __m512 p0 = _mm512_setzero_ps(), p1 = _mm512_setzero_ps();
+                        __m512 p2 = _mm512_setzero_ps(), p3 = _mm512_setzero_ps();
+                        __m512 p4 = _mm512_setzero_ps(), p5 = _mm512_setzero_ps();
+                        __m512 p6 = _mm512_setzero_ps(), p7 = _mm512_setzero_ps();
+                        __m512 vdec = _mm512_set1_ps(dec);
+                        for (int i = 0; i < dk; i++) {
+                            float *Sr = Sh + (size_t)i * 128;
+                            __m512 vki = _mm512_set1_ps(kn[i]);
+                            __m512 s;
+                            s = _mm512_mul_ps(_mm512_loadu_ps(Sr +   0), vdec); _mm512_storeu_ps(Sr +   0, s); p0 = _mm512_fmadd_ps(s, vki, p0);
+                            s = _mm512_mul_ps(_mm512_loadu_ps(Sr +  16), vdec); _mm512_storeu_ps(Sr +  16, s); p1 = _mm512_fmadd_ps(s, vki, p1);
+                            s = _mm512_mul_ps(_mm512_loadu_ps(Sr +  32), vdec); _mm512_storeu_ps(Sr +  32, s); p2 = _mm512_fmadd_ps(s, vki, p2);
+                            s = _mm512_mul_ps(_mm512_loadu_ps(Sr +  48), vdec); _mm512_storeu_ps(Sr +  48, s); p3 = _mm512_fmadd_ps(s, vki, p3);
+                            s = _mm512_mul_ps(_mm512_loadu_ps(Sr +  64), vdec); _mm512_storeu_ps(Sr +  64, s); p4 = _mm512_fmadd_ps(s, vki, p4);
+                            s = _mm512_mul_ps(_mm512_loadu_ps(Sr +  80), vdec); _mm512_storeu_ps(Sr +  80, s); p5 = _mm512_fmadd_ps(s, vki, p5);
+                            s = _mm512_mul_ps(_mm512_loadu_ps(Sr +  96), vdec); _mm512_storeu_ps(Sr +  96, s); p6 = _mm512_fmadd_ps(s, vki, p6);
+                            s = _mm512_mul_ps(_mm512_loadu_ps(Sr + 112), vdec); _mm512_storeu_ps(Sr + 112, s); p7 = _mm512_fmadd_ps(s, vki, p7);
                         }
-                    }
-                    float delta[256];
-                    for (int j = 0; j < dv; j++) delta[j] = bt * (v_raw[j] - pred[j]);
-                    for (int i = 0; i < dk; i++) {
-                        float *Sr = Sh + (size_t)i * dv;
-                        float ki = kn[i], qi = qn[i];
-                        for (int j = 0; j < dv; j++) {
-                            float sv = Sr[j] + ki * delta[j];
-                            Sr[j] = sv;
-                            out_h[j] += sv * qi;
+                        __m512 vbt = _mm512_set1_ps(bt);
+                        __m512 d0 = _mm512_mul_ps(vbt, _mm512_sub_ps(_mm512_loadu_ps(v_raw +   0), p0));
+                        __m512 d1 = _mm512_mul_ps(vbt, _mm512_sub_ps(_mm512_loadu_ps(v_raw +  16), p1));
+                        __m512 d2 = _mm512_mul_ps(vbt, _mm512_sub_ps(_mm512_loadu_ps(v_raw +  32), p2));
+                        __m512 d3 = _mm512_mul_ps(vbt, _mm512_sub_ps(_mm512_loadu_ps(v_raw +  48), p3));
+                        __m512 d4 = _mm512_mul_ps(vbt, _mm512_sub_ps(_mm512_loadu_ps(v_raw +  64), p4));
+                        __m512 d5 = _mm512_mul_ps(vbt, _mm512_sub_ps(_mm512_loadu_ps(v_raw +  80), p5));
+                        __m512 d6 = _mm512_mul_ps(vbt, _mm512_sub_ps(_mm512_loadu_ps(v_raw +  96), p6));
+                        __m512 d7 = _mm512_mul_ps(vbt, _mm512_sub_ps(_mm512_loadu_ps(v_raw + 112), p7));
+                        __m512 o0 = _mm512_setzero_ps(), o1 = _mm512_setzero_ps();
+                        __m512 o2 = _mm512_setzero_ps(), o3 = _mm512_setzero_ps();
+                        __m512 o4 = _mm512_setzero_ps(), o5 = _mm512_setzero_ps();
+                        __m512 o6 = _mm512_setzero_ps(), o7 = _mm512_setzero_ps();
+                        for (int i = 0; i < dk; i++) {
+                            float *Sr = Sh + (size_t)i * 128;
+                            __m512 vki = _mm512_set1_ps(kn[i]);
+                            __m512 vqi = _mm512_set1_ps(qn[i]);
+                            __m512 s;
+                            s = _mm512_fmadd_ps(vki, d0, _mm512_loadu_ps(Sr +   0)); _mm512_storeu_ps(Sr +   0, s); o0 = _mm512_fmadd_ps(s, vqi, o0);
+                            s = _mm512_fmadd_ps(vki, d1, _mm512_loadu_ps(Sr +  16)); _mm512_storeu_ps(Sr +  16, s); o1 = _mm512_fmadd_ps(s, vqi, o1);
+                            s = _mm512_fmadd_ps(vki, d2, _mm512_loadu_ps(Sr +  32)); _mm512_storeu_ps(Sr +  32, s); o2 = _mm512_fmadd_ps(s, vqi, o2);
+                            s = _mm512_fmadd_ps(vki, d3, _mm512_loadu_ps(Sr +  48)); _mm512_storeu_ps(Sr +  48, s); o3 = _mm512_fmadd_ps(s, vqi, o3);
+                            s = _mm512_fmadd_ps(vki, d4, _mm512_loadu_ps(Sr +  64)); _mm512_storeu_ps(Sr +  64, s); o4 = _mm512_fmadd_ps(s, vqi, o4);
+                            s = _mm512_fmadd_ps(vki, d5, _mm512_loadu_ps(Sr +  80)); _mm512_storeu_ps(Sr +  80, s); o5 = _mm512_fmadd_ps(s, vqi, o5);
+                            s = _mm512_fmadd_ps(vki, d6, _mm512_loadu_ps(Sr +  96)); _mm512_storeu_ps(Sr +  96, s); o6 = _mm512_fmadd_ps(s, vqi, o6);
+                            s = _mm512_fmadd_ps(vki, d7, _mm512_loadu_ps(Sr + 112)); _mm512_storeu_ps(Sr + 112, s); o7 = _mm512_fmadd_ps(s, vqi, o7);
+                        }
+                        _mm512_storeu_ps(out_h +   0, o0); _mm512_storeu_ps(out_h +  16, o1);
+                        _mm512_storeu_ps(out_h +  32, o2); _mm512_storeu_ps(out_h +  48, o3);
+                        _mm512_storeu_ps(out_h +  64, o4); _mm512_storeu_ps(out_h +  80, o5);
+                        _mm512_storeu_ps(out_h +  96, o6); _mm512_storeu_ps(out_h + 112, o7);
+                    } else
+#endif
+                    {
+                        float pred[256];
+                        for (int j = 0; j < dv; j++) { pred[j] = 0.0f; out_h[j] = 0.0f; }
+                        for (int i = 0; i < dk; i++) {
+                            float *Sr = Sh + (size_t)i * dv;
+                            float ki = kn[i];
+                            for (int j = 0; j < dv; j++) {
+                                float sv = Sr[j] * dec;
+                                Sr[j] = sv;
+                                pred[j] += sv * ki;
+                            }
+                        }
+                        float delta[256];
+                        for (int j = 0; j < dv; j++) delta[j] = bt * (v_raw[j] - pred[j]);
+                        for (int i = 0; i < dk; i++) {
+                            float *Sr = Sh + (size_t)i * dv;
+                            float ki = kn[i], qi = qn[i];
+                            for (int j = 0; j < dv; j++) {
+                                float sv = Sr[j] + ki * delta[j];
+                                Sr[j] = sv;
+                                out_h[j] += sv * qi;
+                            }
                         }
                     }
 
@@ -1100,29 +1208,38 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                 q4e_lora_add_b(&lora->q_proj, Sc->lp_lora_h, Sc->q_full, Sc->q_dim, nb, i0, i1);
             PH_END_NOEPI
 
-            if (lora && lora->k_proj.a) {
-                PH_BEGIN(nb * lora->k_proj.rank, 1)
-                q4e_lora_proj_a(&lora->k_proj, Sc->cur, D, Sc->lp_lora_h, nb, lo, hi);
+            if (nb >= 32 && !lora) {
+                PH_BEGIN(nb, 1)
+                if (hi > lo) {
+                    int nloc = hi - lo;
+                    const float *xlo = Sc->cur + (size_t)lo * D;
+                    q4e_mat(&L->wk, D, xlo, D, Sc->k_cur + (size_t)lo * Sc->kv_dim, Sc->kv_dim, nloc, 0, Sc->kv_dim, tmp);
+                    q4e_mat(&L->wv, D, xlo, D, Sc->v_cur + (size_t)lo * Sc->kv_dim, Sc->kv_dim, nloc, 0, Sc->kv_dim, tmp);
+                }
+                PH_END_NOEPI
+            } else {
+                if (lora && lora->k_proj.a) {
+                    PH_BEGIN(nb * lora->k_proj.rank, 1)
+                    q4e_lora_proj_a(&lora->k_proj, Sc->cur, D, Sc->lp_lora_h, nb, lo, hi);
+                    PH_END_NOEPI
+                }
+                if (lora && lora->v_proj.a) {
+                    PH_BEGIN(nb * lora->v_proj.rank, 1)
+                    q4e_lora_proj_a(&lora->v_proj, Sc->cur, D, Sc->lp_lora_h2, nb, lo, hi);
+                    PH_END_NOEPI
+                }
+                PH_BEGIN((Sc->kv_dim + 15) / 16, 1)
+                int i0 = lo * 16, i1 = hi * 16; if (i1 > Sc->kv_dim) i1 = Sc->kv_dim;
+                q4e_mat(&L->wk, D, Sc->cur, D, Sc->k_cur, Sc->kv_dim, nb, i0, i1, tmp);
+                q4e_mat(&L->wv, D, Sc->cur, D, Sc->v_cur, Sc->kv_dim, nb, i0, i1, tmp);
+                if (lora && lora->k_proj.a)
+                    q4e_lora_add_b(&lora->k_proj, Sc->lp_lora_h, Sc->k_cur, Sc->kv_dim, nb, i0, i1);
+                if (lora && lora->v_proj.a)
+                    q4e_lora_add_b(&lora->v_proj, Sc->lp_lora_h2, Sc->v_cur, Sc->kv_dim, nb, i0, i1);
                 PH_END_NOEPI
             }
-            if (lora && lora->v_proj.a) {
-                PH_BEGIN(nb * lora->v_proj.rank, 1)
-                q4e_lora_proj_a(&lora->v_proj, Sc->cur, D, Sc->lp_lora_h2, nb, lo, hi);
-                PH_END_NOEPI
-            }
-            PH_BEGIN((Sc->kv_dim + 15) / 16, 1)
-            int i0 = lo * 16, i1 = hi * 16; if (i1 > Sc->kv_dim) i1 = Sc->kv_dim;
-            q4e_mat(&L->wk, D, Sc->cur, D, Sc->k_cur, Sc->kv_dim, nb, i0, i1, tmp);
-            q4e_mat(&L->wv, D, Sc->cur, D, Sc->v_cur, Sc->kv_dim, nb, i0, i1, tmp);
-            if (lora && lora->k_proj.a)
-                q4e_lora_add_b(&lora->k_proj, Sc->lp_lora_h, Sc->k_cur, Sc->kv_dim, nb, i0, i1);
-            if (lora && lora->v_proj.a)
-                q4e_lora_add_b(&lora->v_proj, Sc->lp_lora_h2, Sc->v_cur, Sc->kv_dim, nb, i0, i1);
-            PH_END_NOEPI
 
-            // QK-norm + RoPE + KV store + QSA indexer key update & selection
-            PH_BEGIN(1, 1)
-            (void)lo;
+            // QK-norm + RoPE + KV store + QSA indexer key update (parallel over tokens)
             const int kpool = L->compress_ratio;
             const int idim = q->idx_head_dim, inh = q->idx_n_head;
             const int max_full_pools = kpool > 0 ? q->idx_top_k / kpool : 0;
@@ -1130,7 +1247,8 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
             float *raw_base = kpool > 0 ? s->q4e_idx_raw + (size_t)ai * kpool * idim : NULL;
             float *pool_base = kpool > 0 ? s->q4e_idx_pool + (size_t)ai * pool_cap * idim : NULL;
 
-            for (int b = 0; b < nb; b++) {
+            PH_BEGIN(nb, 1)
+            for (int b = lo; b < hi; b++) {
                 int pos = pos0 + b;
                 float cs[256];
                 rope_row(cs, rd, pos, m->rope_log_theta);
@@ -1140,12 +1258,19 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                     kv_store(s->att, kl, vl, pos, g, KV, hd,
                              Sc->k_cur + (size_t)b * Sc->kv_dim + (size_t)g * hd,
                              Sc->v_cur + (size_t)b * Sc->kv_dim + (size_t)g * hd);
-
                 Sc->qsa_nsel[b] = 0;
-                if (kpool > 0) {
+            }
+            if (kpool > 0 && hi > lo) {
+                q4e_mat(&L->idx_k, D, Sc->cur + (size_t)lo * D, D,
+                        Sc->idx_k_tmp + (size_t)lo * idim, idim, hi - lo, 0, idim, tmp);
+            }
+            PH_EPILOGUE
+            if (kpool > 0) {
+                for (int b = 0; b < nb; b++) {
+                    int pos = pos0 + b;
                     int rslot = pos % kpool;
                     float *rdst = raw_base + (size_t)rslot * idim;
-                    q4e_mat(&L->idx_k, D, Sc->cur + (size_t)b * D, D, rdst, idim, 1, 0, idim, tmp);
+                    memcpy(rdst, Sc->idx_k_tmp + (size_t)b * idim, (size_t)idim * sizeof(float));
                     if (rslot == kpool - 1) {
                         int bidx = pos / kpool;
                         float *pdst = pool_base + (size_t)bidx * idim;
@@ -1161,25 +1286,41 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                     for (int r = 0; r < s->ckw.n; r++)
                         if (s->ckw.row[r] == b)
                             memcpy(s->ckw.st[r] + ck_raw_off + (size_t)ai * kpool * idim, raw_base, (size_t)kpool * idim * sizeof(float));
-                    int n_full = (pos + 1) / kpool;
-                    if (n_full > max_full_pools) {
+                }
+                int max_n_full = (pos0 + nb) / kpool;
+                if (max_n_full > max_full_pools && Sc->qsa_cap < max_n_full) {
+                    free(Sc->qsa_sc);
+                    Sc->qsa_cap = max_n_full + 256;
+                    Sc->qsa_sc = malloc((size_t)Sc->nthr * Sc->qsa_cap * sizeof(float));
+                }
+            }
+            PH_END
+
+            // QSA sparse block selection (parallel over tokens, only when sequence exceeds dense window)
+            if (kpool > 0 && (pos0 + nb) / kpool > max_full_pools) {
+                const int b0_sparse = (max_full_pools + 1) * kpool - 1 - pos0;
+                PH_BEGIN(nb, 1)
+                int bs = lo > b0_sparse ? lo : b0_sparse;
+                if (bs < hi) {
+                    q4e_mat(&L->idx_q, D, Sc->cur + (size_t)bs * D, D,
+                            Sc->idx_q + (size_t)bs * inh * idim, inh * idim, hi - bs, 0, inh * idim, tmp);
+                    float *sc_thr = Sc->qsa_sc ? Sc->qsa_sc + (size_t)(tid < Sc->nthr ? tid : 0) * Sc->qsa_cap : NULL;
+                    for (int b = bs; b < hi; b++) {
+                        int pos = pos0 + b;
+                        int n_full = (pos + 1) / kpool;
+                        float cs[256];
+                        rope_row(cs, rd, pos, m->rope_log_theta);
                         float *qi = Sc->idx_q + (size_t)b * inh * idim;
-                        q4e_mat(&L->idx_q, D, Sc->cur + (size_t)b * D, D, qi, inh * idim, 1, 0, inh * idim, tmp);
                         qk_norm_rope(qi, inh, idim, L->idx_q_norm, idim, cs, rd);
-                        if (Sc->qsa_cap < n_full) {
-                            free(Sc->qsa_sc);
-                            Sc->qsa_cap = n_full + 256;
-                            Sc->qsa_sc = malloc((size_t)Sc->qsa_cap * sizeof(float));
-                        }
-                        if (Sc->qsa_sc) {
+                        if (sc_thr) {
                             q4e_qsa_topk(qi, inh, idim, pool_base, n_full, max_full_pools,
-                                         Sc->qsa_sc, Sc->qsa_sel + (size_t)b * (max_full_pools + 4));
+                                         sc_thr, Sc->qsa_sel + (size_t)b * (max_full_pools + 4));
                             Sc->qsa_nsel[b] = max_full_pools;
                         }
                     }
                 }
+                PH_END_NOEPI
             }
-            PH_END_NOEPI
 
             // Attention across nb * H query heads (dense when qsa_nsel == 0, sparse QSA when > 0)
             PH_BEGIN(nb * H, 1)
@@ -1305,20 +1446,48 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
             }
             PH_END_NOEPI
 
-            PH_BEGIN((hc_lr + 15) / 16, 1)
-            int i0 = lo * 16, i1 = hi * 16; if (i1 > hc_lr) i1 = hc_lr;
-            const QuantizedTensor *wd = H_->down_inject.b ? &H_->down_inject : &H_->down;
-            q4e_mat(wd, hc_dim, Sc->xn, hc_dim, Sc->hc_lo, hc_lr, nb, i0, i1, tmp);
-            for (int b = 0; b < nb; b++) {
-                float *row = Sc->hc_lo + (size_t)b * hc_lr;
-                for (int i = i0; i < i1; i++) row[i] = q4e_silu(row[i] * inv_hc);
+            if (nb >= 32 && H_->down_inject.b) {
+                PH_BEGIN(nb, 1)
+                if (hi > lo) {
+                    int nloc = hi - lo;
+                    const float *xn_lo = Sc->xn + (size_t)lo * hc_dim;
+                    q4e_mat(&H_->down_inject, hc_dim, xn_lo, hc_dim,
+                            Sc->hc_lo + (size_t)lo * hc_lr, hc_lr, nloc, 0, hc_lr, tmp);
+                    q4e_mat(&H_->down_inject, hc_dim, xn_lo, hc_dim,
+                            Sc->hc_inj + (size_t)lo * hc - hc_lr, hc, nloc, hc_lr, hc_lr + hc, tmp);
+                    for (int b = lo; b < hi; b++) {
+                        float *row = Sc->hc_lo + (size_t)b * hc_lr;
+                        for (int i = 0; i < hc_lr; i++) row[i] = q4e_silu(row[i] * inv_hc);
+                        float *inj = Sc->hc_inj + (size_t)b * hc;
+                        for (int st = 0; st < hc; st++) inj[st] *= inv_hc;
+                    }
+                }
+                PH_END_NOEPI
+            } else {
+                PH_BEGIN((hc_lr + 15) / 16, 1)
+                int i0 = lo * 16, i1 = hi * 16; if (i1 > hc_lr) i1 = hc_lr;
+                const QuantizedTensor *wd = H_->down_inject.b ? &H_->down_inject : &H_->down;
+                q4e_mat(wd, hc_dim, Sc->xn, hc_dim, Sc->hc_lo, hc_lr, nb, i0, i1, tmp);
+                for (int b = 0; b < nb; b++) {
+                    float *row = Sc->hc_lo + (size_t)b * hc_lr;
+                    for (int i = i0; i < i1; i++) row[i] = q4e_silu(row[i] * inv_hc);
+                }
+                PH_END_NOEPI
             }
-            PH_END_NOEPI
 
-            PH_BEGIN((hc_dim + 15) / 16, 1)
-            int i0 = lo * 16, i1 = hi * 16; if (i1 > hc_dim) i1 = hc_dim;
-            q4e_mat(&H_->up, hc_lr, Sc->hc_lo, hc_lr, Sc->hc_gate, hc_dim, nb, i0, i1, tmp);
-            PH_END_NOEPI
+            if (nb >= 32) {
+                PH_BEGIN(nb, 1)
+                if (hi > lo) {
+                    q4e_mat(&H_->up, hc_lr, Sc->hc_lo + (size_t)lo * hc_lr, hc_lr,
+                            Sc->hc_gate + (size_t)lo * hc_dim, hc_dim, hi - lo, 0, hc_dim, tmp);
+                }
+                PH_END_NOEPI
+            } else {
+                PH_BEGIN((hc_dim + 15) / 16, 1)
+                int i0 = lo * 16, i1 = hi * 16; if (i1 > hc_dim) i1 = hc_dim;
+                q4e_mat(&H_->up, hc_lr, Sc->hc_lo, hc_lr, Sc->hc_gate, hc_dim, nb, i0, i1, tmp);
+                PH_END_NOEPI
+            }
 
             PH_BEGIN(nb, 1)
             for (int b = lo; b < hi; b++) {
@@ -1333,14 +1502,21 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                     }
                     out[i] = sum * inv_hc;
                 }
+            }
+            if (!(nb >= 32 && H_->down_inject.b) && hi > lo) {
+                int nloc = hi - lo;
+                const float *xn_lo = Sc->xn + (size_t)lo * hc_dim;
+                float *inj_lo = Sc->hc_inj + (size_t)lo * hc;
                 if (H_->down_inject.b) {
-                    q4e_mat(&H_->down_inject, hc_dim, xnb, hc_dim, Sc->hc_inj + (size_t)b * hc - hc_lr, hc, 1,
+                    q4e_mat(&H_->down_inject, hc_dim, xn_lo, hc_dim, inj_lo - hc_lr, hc, nloc,
                             hc_lr, hc_lr + hc, tmp);
                 } else {
-                    q4e_mat(&H_->inject, hc_dim, xnb, hc_dim, Sc->hc_inj + (size_t)b * hc, hc, 1, 0, hc, tmp);
+                    q4e_mat(&H_->inject, hc_dim, xn_lo, hc_dim, inj_lo, hc, nloc, 0, hc, tmp);
                 }
-                float *inj = Sc->hc_inj + (size_t)b * hc;
-                for (int st = 0; st < hc; st++) inj[st] *= inv_hc;
+                for (int b = 0; b < nloc; b++) {
+                    float *inj = inj_lo + (size_t)b * hc;
+                    for (int st = 0; st < hc; st++) inj[st] *= inv_hc;
+                }
             }
             PH_END_NOEPI
         }
@@ -1358,13 +1534,60 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
             PH_BEGIN((E + 15) / 16, 1)
             int i0 = lo * 16, i1 = hi * 16; if (i1 > E) i1 = E;
             const float *rp = (const float *)L->router.p;
-            for (int b = 0; b < nb; b++) {
-                const float *xb = Sc->cur + (size_t)b * D;
-                float *lg = Sc->router_lg + (size_t)b * E;
-                for (int e = i0; e < i1; e++)
-                    lg[e] = rq_dot16(rp + (size_t)e * D, xb, D);
-                if (lo == 0)
-                    Sc->sh_gw[b] = q4e_sigmoid(rq_dot16(L->sh_gate_inp, xb, D));
+            for (int e = i0; e < i1; e++) {
+                const float *re = rp + (size_t)e * D;
+                int b = 0;
+#ifdef __AVX512F__
+                for (; b + 8 <= nb; b += 8) {
+                    const float *x0 = Sc->cur + (size_t)(b + 0) * D;
+                    const float *x1 = Sc->cur + (size_t)(b + 1) * D;
+                    const float *x2 = Sc->cur + (size_t)(b + 2) * D;
+                    const float *x3 = Sc->cur + (size_t)(b + 3) * D;
+                    const float *x4 = Sc->cur + (size_t)(b + 4) * D;
+                    const float *x5 = Sc->cur + (size_t)(b + 5) * D;
+                    const float *x6 = Sc->cur + (size_t)(b + 6) * D;
+                    const float *x7 = Sc->cur + (size_t)(b + 7) * D;
+                    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+                    __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+                    __m512 a4 = _mm512_setzero_ps(), a5 = _mm512_setzero_ps();
+                    __m512 a6 = _mm512_setzero_ps(), a7 = _mm512_setzero_ps();
+                    int d = 0;
+                    for (; d + 16 <= D; d += 16) {
+                        __m512 w = _mm512_loadu_ps(re + d);
+                        a0 = _mm512_fmadd_ps(w, _mm512_loadu_ps(x0 + d), a0);
+                        a1 = _mm512_fmadd_ps(w, _mm512_loadu_ps(x1 + d), a1);
+                        a2 = _mm512_fmadd_ps(w, _mm512_loadu_ps(x2 + d), a2);
+                        a3 = _mm512_fmadd_ps(w, _mm512_loadu_ps(x3 + d), a3);
+                        a4 = _mm512_fmadd_ps(w, _mm512_loadu_ps(x4 + d), a4);
+                        a5 = _mm512_fmadd_ps(w, _mm512_loadu_ps(x5 + d), a5);
+                        a6 = _mm512_fmadd_ps(w, _mm512_loadu_ps(x6 + d), a6);
+                        a7 = _mm512_fmadd_ps(w, _mm512_loadu_ps(x7 + d), a7);
+                    }
+                    float s0 = _mm512_reduce_add_ps(a0), s1 = _mm512_reduce_add_ps(a1);
+                    float s2 = _mm512_reduce_add_ps(a2), s3 = _mm512_reduce_add_ps(a3);
+                    float s4 = _mm512_reduce_add_ps(a4), s5 = _mm512_reduce_add_ps(a5);
+                    float s6 = _mm512_reduce_add_ps(a6), s7 = _mm512_reduce_add_ps(a7);
+                    for (; d < D; d++) {
+                        float w = re[d];
+                        s0 += w * x0[d]; s1 += w * x1[d]; s2 += w * x2[d]; s3 += w * x3[d];
+                        s4 += w * x4[d]; s5 += w * x5[d]; s6 += w * x6[d]; s7 += w * x7[d];
+                    }
+                    Sc->router_lg[(size_t)(b + 0) * E + e] = s0;
+                    Sc->router_lg[(size_t)(b + 1) * E + e] = s1;
+                    Sc->router_lg[(size_t)(b + 2) * E + e] = s2;
+                    Sc->router_lg[(size_t)(b + 3) * E + e] = s3;
+                    Sc->router_lg[(size_t)(b + 4) * E + e] = s4;
+                    Sc->router_lg[(size_t)(b + 5) * E + e] = s5;
+                    Sc->router_lg[(size_t)(b + 6) * E + e] = s6;
+                    Sc->router_lg[(size_t)(b + 7) * E + e] = s7;
+                }
+#endif
+                for (; b < nb; b++)
+                    Sc->router_lg[(size_t)b * E + e] = rq_dot16(re, Sc->cur + (size_t)b * D, D);
+            }
+            if (lo == 0) {
+                for (int b = 0; b < nb; b++)
+                    Sc->sh_gw[b] = q4e_sigmoid(rq_dot16(L->sh_gate_inp, Sc->cur + (size_t)b * D, D));
             }
             if (lora && lora->router.a)
                 q4e_lora_add_b(&lora->router, Sc->lp_lora_h, Sc->router_lg, E, nb, i0, i1);

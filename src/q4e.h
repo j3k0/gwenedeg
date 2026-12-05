@@ -74,12 +74,19 @@ typedef struct Q4eScratch {
     float *thr_kv;    // [nthr, 2 * ATT_P * hd]
 
     // Shared pre-quantized activation buffer for large row-parallel prefill matmuls (nb >= 32)
-    int8_t  *sh_qx;   // [nb, sh_qx_k + 64]
-    float   *sh_sx;   // [nb, sh_qx_k / 32]
-    int32_t *sh_sum8; // [nb, sh_qx_k / 8]
-    int32_t *sh_sum16;// [nb, sh_qx_k / 16]
-    int32_t *sh_sum32;// [nb, sh_qx_k / 32]
+    int8_t  *sh_qx;    // [nb, sh_qx_k + 64]
+    float   *sh_sx;    // [nb, sh_qx_k / 32]
+    int32_t *sh_sum8;  // [nb, sh_qx_k / 8]
+    int32_t *sh_sum16; // [nb, sh_qx_k / 16]
+    int32_t *sh_sum32; // [nb, sh_qx_k / 32]
     int      sh_qx_k;
+
+    // Shared pre-quantized MoE grouped activation buffer (reused for moe_gu & moe_dn when nb >= 32)
+    int8_t  *moe_qx;    // [nb * n_used, moe_qx_k + 64]
+    float   *moe_sx;    // [nb * n_used, moe_qx_k / 32 + 1]
+    int32_t *moe_sum16; // [nb * n_used, moe_qx_k / 16 + 1]
+    int32_t *moe_sum32; // [nb * n_used, moe_qx_k / 32 + 1]
+    int      moe_qx_k;
 
     // Loop adapter scratch (allocated only when q->loop && q->loop->T > 1)
     float *lp_anchor; // [nb, hc_dim]
@@ -104,6 +111,7 @@ static void q4e_scratch_free(Q4eScratch *S) {
     free(S->moe_xin); free(S->moe_yout);
     free(S->thr_tmp); free(S->thr_kv);
     free(S->sh_qx); free(S->sh_sx); free(S->sh_sum8); free(S->sh_sum16); free(S->sh_sum32);
+    free(S->moe_qx); free(S->moe_sx); free(S->moe_sum16); free(S->moe_sum32);
     free(S->lp_anchor); free(S->lp_mprev); free(S->lp_cat); free(S->lp_mid);
     free(S->lp_lora_h); free(S->lp_lora_h2);
     free(S);
@@ -205,6 +213,14 @@ static Q4eScratch *q4e_scratch_ensure(RqCtx *c, int nb) {
     S->sh_sum16  = malloc((size_t)nb * (sh_k / 16 + 1) * sizeof(int32_t));
     S->sh_sum32  = malloc((size_t)nb * (sh_k / 32 + 1) * sizeof(int32_t));
 
+    int moe_k = S->dim > S->exp_ffn ? S->dim : S->exp_ffn;
+    size_t moe_n = (size_t)nb * S->n_used;
+    S->moe_qx_k  = moe_k;
+    S->moe_qx    = malloc(moe_n * (moe_k + 64) * sizeof(int8_t));
+    S->moe_sx    = malloc(moe_n * (moe_k / 32 + 1) * sizeof(float));
+    S->moe_sum16 = malloc(moe_n * (moe_k / 16 + 1) * sizeof(int32_t));
+    S->moe_sum32 = malloc(moe_n * (moe_k / 32 + 1) * sizeof(int32_t));
+
     if (q->loop && q->loop->T > 1) {
         int mid_r = q->loop->entry_rank > q->loop->mixer_rank ? q->loop->entry_rank : q->loop->mixer_rank;
         int lr_r = q->loop->max_lora_rank > 0 ? q->loop->max_lora_rank : 16;
@@ -228,7 +244,8 @@ static Q4eScratch *q4e_scratch_ensure(RqCtx *c, int nb) {
         !S->exp_cnt || !S->exp_off || !S->act_exp || !S->grp_tok || !S->bs_to_grp ||
         !S->moe_xin || !S->moe_yout ||
         !S->thr_tmp || !S->thr_kv ||
-        !S->sh_qx || !S->sh_sx || !S->sh_sum8 || !S->sh_sum16 || !S->sh_sum32) {
+        !S->sh_qx || !S->sh_sx || !S->sh_sum8 || !S->sh_sum16 || !S->sh_sum32 ||
+        !S->moe_qx || !S->moe_sx || !S->moe_sum16 || !S->moe_sum32) {
         q4e_scratch_free(S);
         return NULL;
     }
@@ -295,7 +312,7 @@ static int q4e_phases(const RqModel *m, int has_logits) {
         n += 4; // hc_attn mix
         n += 8; // token mixer (recr: up to 8 w/ prequant; full attn: up to 8 w/ prequant+QSA)
         n += 4; // hc_attn combine + hc_ffn mix
-        n += 5; // MoE FFN (router, topk+group, gate_up, down, scatter/combine)
+        n += 7; // MoE FFN (router, topk+group, gather_qx, gate_up, prequant_dn, down, scatter/combine)
         n += 1; // hc_ffn combine
     }
     if (has_logits) n += 5; // hc_head (4) + classifier (1)
@@ -312,6 +329,67 @@ static inline float q4e_silu(float x) {
     if (x < -80.0f) return 0.0f;
     if (x > 80.0f) return x;
     return x / (1.0f + expf(-x));
+}
+
+#ifdef __AVX512F__
+static inline __m512 q4e_expf_v16(__m512 x) {
+    const __m512 lo = _mm512_set1_ps(-80.0f), hi = _mm512_set1_ps(80.0f);
+    x = _mm512_max_ps(lo, _mm512_min_ps(hi, x));
+    const __m512 log2e = _mm512_set1_ps(1.44269504088896341f);
+    const __m512 ln2_hi = _mm512_set1_ps(0.693145751953125f);
+    const __m512 ln2_lo = _mm512_set1_ps(1.428606765330187045e-6f);
+    __m512 n = _mm512_roundscale_ps(_mm512_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m512 r = _mm512_fnmadd_ps(n, ln2_hi, x);
+    r = _mm512_fnmadd_ps(n, ln2_lo, r);
+    __m512 p = _mm512_set1_ps(1.9875691500e-4f);
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.3981999507e-3f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(8.3334519073e-3f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(4.1665795894e-2f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(1.6666665459e-1f));
+    p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(5.0000001201e-1f));
+    p = _mm512_fmadd_ps(p, _mm512_mul_ps(r, r), _mm512_add_ps(r, _mm512_set1_ps(1.0f)));
+    return _mm512_scalef_ps(p, n);
+}
+
+static inline __m512 q4e_sigmoid_v16(__m512 x) {
+    const __m512 one = _mm512_set1_ps(1.0f);
+    return _mm512_div_ps(one, _mm512_add_ps(one, q4e_expf_v16(_mm512_sub_ps(_mm512_setzero_ps(), x))));
+}
+#endif
+
+static inline void q4e_hc_mix_row(const float *xnb, const float *gtb, float *out, int D, int hc, float inv_hc) {
+    int i = 0;
+#ifdef __AVX512F__
+    __m512 vinv = _mm512_set1_ps(inv_hc);
+    for (; i + 16 <= D; i += 16) {
+        __m512 sum = _mm512_setzero_ps();
+        for (int st = 0; st < hc; st++) {
+            size_t idx = (size_t)st * D + i;
+            sum = _mm512_fmadd_ps(_mm512_loadu_ps(xnb + idx), q4e_sigmoid_v16(_mm512_loadu_ps(gtb + idx)), sum);
+        }
+        _mm512_storeu_ps(out + i, _mm512_mul_ps(sum, vinv));
+    }
+#endif
+    for (; i < D; i++) {
+        float sum = 0.0f;
+        for (int st = 0; st < hc; st++) {
+            size_t idx = (size_t)st * D + i;
+            sum += xnb[idx] * q4e_sigmoid(gtb[idx]);
+        }
+        out[i] = sum * inv_hc;
+    }
+}
+
+static inline void q4e_silu_mul_row(const float *g, const float *u, float *ho, int n) {
+    int j = 0;
+#ifdef __AVX512F__
+    for (; j + 16 <= n; j += 16) {
+        __m512 vg = _mm512_loadu_ps(g + j);
+        __m512 vu = _mm512_loadu_ps(u + j);
+        _mm512_storeu_ps(ho + j, _mm512_mul_ps(_mm512_mul_ps(vg, q4e_sigmoid_v16(vg)), vu));
+    }
+#endif
+    for (; j < n; j++) ho[j] = q4e_silu(g[j]) * u[j];
 }
 
 static inline float q4e_softplus(float x) {
@@ -536,6 +614,20 @@ static inline Q4eQxView q4e_sh_qx_view(const Q4eScratch *Sc, int k) {
     V.sx_stride = k >> 5;
     V.s16_stride = k >> 4;
     V.s32_stride = k >> 5;
+    return V;
+}
+
+static inline Q4eQxView q4e_moe_qx_view(const Q4eScratch *Sc, int k, int goff) {
+    Q4eQxView V;
+    int qxs = k + 64, sxs = k >> 5, s16s = k >> 4, s32s = k >> 5;
+    V.qx = Sc->moe_qx + (size_t)goff * qxs;
+    V.sx = Sc->moe_sx + (size_t)goff * sxs;
+    V.sumx16 = Sc->moe_sum16 + (size_t)goff * s16s;
+    V.sumx32 = Sc->moe_sum32 + (size_t)goff * s32s;
+    V.qx_stride = qxs;
+    V.sx_stride = sxs;
+    V.s16_stride = s16s;
+    V.s32_stride = s32s;
     return V;
 }
 
@@ -978,19 +1070,9 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
             }
 
             PH_BEGIN(nb, 1)
-            for (int b = lo; b < hi; b++) {
-                const float *xnb = Sc->xn + (size_t)b * hc_dim;
-                const float *gtb = Sc->hc_gate + (size_t)b * hc_dim;
-                float *out = Sc->cur + (size_t)b * D;
-                for (int i = 0; i < D; i++) {
-                    float sum = 0.0f;
-                    for (int st = 0; st < hc; st++) {
-                        size_t idx = (size_t)st * D + i;
-                        sum += xnb[idx] * q4e_sigmoid(gtb[idx]);
-                    }
-                    out[i] = sum * inv_hc;
-                }
-            }
+            for (int b = lo; b < hi; b++)
+                q4e_hc_mix_row(Sc->xn + (size_t)b * hc_dim, Sc->hc_gate + (size_t)b * hc_dim,
+                               Sc->cur + (size_t)b * D, D, hc, inv_hc);
             if (!(nb >= 32 && H_->down_inject.b) && hi > lo) {
                 int nloc = hi - lo;
                 const float *xn_lo = Sc->xn + (size_t)lo * hc_dim;
@@ -1568,19 +1650,9 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
             }
 
             PH_BEGIN(nb, 1)
-            for (int b = lo; b < hi; b++) {
-                const float *xnb = Sc->xn + (size_t)b * hc_dim;
-                const float *gtb = Sc->hc_gate + (size_t)b * hc_dim;
-                float *out = Sc->cur + (size_t)b * D;
-                for (int i = 0; i < D; i++) {
-                    float sum = 0.0f;
-                    for (int st = 0; st < hc; st++) {
-                        size_t idx = (size_t)st * D + i;
-                        sum += xnb[idx] * q4e_sigmoid(gtb[idx]);
-                    }
-                    out[i] = sum * inv_hc;
-                }
-            }
+            for (int b = lo; b < hi; b++)
+                q4e_hc_mix_row(Sc->xn + (size_t)b * hc_dim, Sc->hc_gate + (size_t)b * hc_dim,
+                               Sc->cur + (size_t)b * D, D, hc, inv_hc);
             if (!(nb >= 32 && H_->down_inject.b) && hi > lo) {
                 int nloc = hi - lo;
                 const float *xn_lo = Sc->xn + (size_t)lo * hc_dim;
@@ -1672,6 +1744,9 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
             PH_END_NOEPI
 
             // Softmax + top-K_u + renorm (and build expert grouping when nb > 1 in epilogue)
+            const int gu_gt = L->exps_fused ? L->gate_up_exps.type : L->gate_exps.type;
+            const int gu_ut = L->exps_fused ? L->gate_up_exps.type : L->up_exps.type;
+            const int gu_qmode = (nb >= 32 && gu_gt == gu_ut) ? q4e_k_qx_mode(gu_gt, D) : 0;
             PH_BEGIN(nb, 1)
             for (int b = lo; b < hi; b++) {
                 float *lg = Sc->router_lg + (size_t)b * E;
@@ -1700,6 +1775,12 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                 float inv_w = wsum > 0.0f ? (1.0f / wsum) : 1.0f;
                 for (int k = 0; k < K_u; k++) ws[k] *= inv_w;
             }
+            if (gu_qmode == 32) {
+                q4e_k_prequant32(Sc->cur, D, D, lo, hi, Sc->sh_qx, D + 64, Sc->sh_sx, D >> 5, Sc->sh_sum32, D >> 5);
+            } else if (gu_qmode == 256) {
+                q4e_k_prequant256(Sc->cur, D, D, lo, hi, Sc->sh_qx, D + 64, Sc->sh_sx, D >> 5,
+                                  NULL, 0, Sc->sh_sum16, D >> 4, Sc->sh_sum32, D >> 5);
+            }
             PH_EPILOGUE
             if (nb > 1) {
                 memset(Sc->exp_cnt, 0, (size_t)E * sizeof(int));
@@ -1724,11 +1805,26 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                         int gi = Sc->exp_off[e] + Sc->exp_cnt[e]++;
                         Sc->grp_tok[gi] = b;
                         Sc->bs_to_grp[(size_t)b * K_u + slot] = gi;
-                        memcpy(Sc->moe_xin + (size_t)gi * D, xb, (size_t)D * sizeof(float));
+                        if (!gu_qmode)
+                            memcpy(Sc->moe_xin + (size_t)gi * D, xb, (size_t)D * sizeof(float));
                     }
                 }
             }
             PH_END
+
+            if (gu_qmode) {
+                const int qxs = D + 64, sxs = D >> 5, s16s = D >> 4, s32s = D >> 5;
+                PH_BEGIN(nb * K_u, 1)
+                for (int gi = lo; gi < hi; gi++) {
+                    int b = Sc->grp_tok[gi];
+                    memcpy(Sc->moe_qx + (size_t)gi * qxs, Sc->sh_qx + (size_t)b * qxs, (size_t)D * sizeof(int8_t));
+                    memcpy(Sc->moe_sx + (size_t)gi * sxs, Sc->sh_sx + (size_t)b * sxs, (size_t)sxs * sizeof(float));
+                    if (gu_qmode == 256)
+                        memcpy(Sc->moe_sum16 + (size_t)gi * s16s, Sc->sh_sum16 + (size_t)b * s16s, (size_t)s16s * sizeof(int32_t));
+                    memcpy(Sc->moe_sum32 + (size_t)gi * s32s, Sc->sh_sum32 + (size_t)b * s32s, (size_t)s32s * sizeof(int32_t));
+                }
+                PH_END_NOEPI
+            }
 
             if (lora && lora->sh_gate.a) {
                 PH_BEGIN(nb * lora->sh_gate.rank, 1)
@@ -1841,13 +1937,18 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                         int uoff = L->exps_fused ? I : 0;
                         for (int g0 = 0; g0 < m_cnt; g0 += 64) {
                             int gn = m_cnt - g0 < 64 ? m_cnt - g0 : 64;
-                            const float *xg = Sc->moe_xin + (size_t)(goff + g0) * D;
-                            q4e_mat_raw(gt, gb, grb, D, xg, D, gbuf - i0, 32, gn, i0, i1, tmp);
-                            q4e_mat_raw(ut, ub, urb, D, xg, D, ubuf - (uoff + i0), 32, gn, uoff + i0, uoff + i1, tmp);
+                            if (gu_qmode) {
+                                Q4eQxView Vg = q4e_moe_qx_view(Sc, D, goff + g0);
+                                q4e_k_dispatch_qx(gt, gb, grb, D, &Vg, gbuf - i0, 32, gn, i0, i1);
+                                q4e_k_dispatch_qx(ut, ub, urb, D, &Vg, ubuf - (uoff + i0), 32, gn, uoff + i0, uoff + i1);
+                            } else {
+                                const float *xg = Sc->moe_xin + (size_t)(goff + g0) * D;
+                                q4e_mat_raw(gt, gb, grb, D, xg, D, gbuf - i0, 32, gn, i0, i1, tmp);
+                                q4e_mat_raw(ut, ub, urb, D, xg, D, ubuf - (uoff + i0), 32, gn, uoff + i0, uoff + i1, tmp);
+                            }
                             for (int gg = 0; gg < gn; gg++) {
                                 float *ho = Sc->moe_h + (size_t)(goff + g0 + gg) * I + i0;
-                                for (int j = 0; j < i1 - i0; j++)
-                                    ho[j] = q4e_silu(gbuf[gg * 32 + j]) * ubuf[gg * 32 + j];
+                                q4e_silu_mul_row(gbuf + gg * 32, ubuf + gg * 32, ho, i1 - i0);
                             }
                         }
                     } else {
@@ -1864,13 +1965,23 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                                 q4e_lora_add_b(&lora->sh_up, Sc->lp_lora_h2 + (size_t)b0 * lora->sh_up.rank, ubuf - i0, 16, bn, i0, i1);
                             for (int bb = 0; bb < bn; bb++) {
                                 float *ho = Sc->sh_h + (size_t)(b0 + bb) * Is + i0;
-                                for (int j = 0; j < i1 - i0; j++)
-                                    ho[j] = q4e_silu(gbuf[bb * 16 + j]) * ubuf[bb * 16 + j];
+                                q4e_silu_mul_row(gbuf + bb * 16, ubuf + bb * 16, ho, i1 - i0);
                             }
                         }
                     }
                 }
                 PH_END_NOEPI
+
+                const int dn_qmode = (nb >= 32) ? q4e_k_qx_mode(L->down_exps.type, I) : 0;
+                if (dn_qmode) {
+                    PH_BEGIN(nb * K_u, 1)
+                    if (dn_qmode == 32)
+                        q4e_k_prequant32(Sc->moe_h, I, I, lo, hi, Sc->moe_qx, I + 64, Sc->moe_sx, I >> 5, Sc->moe_sum32, I >> 5);
+                    else
+                        q4e_k_prequant256(Sc->moe_h, I, I, lo, hi, Sc->moe_qx, I + 64, Sc->moe_sx, I >> 5,
+                                          NULL, 0, Sc->moe_sum16, I >> 4, Sc->moe_sum32, I >> 5);
+                    PH_END_NOEPI
+                }
 
                 if (lora && lora->sh_down.a) {
                     PH_BEGIN(nb * lora->sh_down.rank, 1)
@@ -1892,9 +2003,15 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                         int m_cnt = Sc->exp_cnt[e];
                         int i0 = blk * 64, i1 = i0 + 64; if (i1 > D) i1 = D;
                         const uint8_t *db = q4e_expert_rows(&L->down_exps, D, I, e);
-                        q4e_mat_raw(L->down_exps.type, db, drb, I,
-                                    Sc->moe_h + (size_t)goff * I, I,
-                                    Sc->moe_yout + (size_t)goff * D, D, m_cnt, i0, i1, tmp);
+                        if (dn_qmode) {
+                            Q4eQxView Vd = q4e_moe_qx_view(Sc, I, goff);
+                            q4e_k_dispatch_qx(L->down_exps.type, db, drb, I, &Vd,
+                                              Sc->moe_yout + (size_t)goff * D, D, m_cnt, i0, i1);
+                        } else {
+                            q4e_mat_raw(L->down_exps.type, db, drb, I,
+                                        Sc->moe_h + (size_t)goff * I, I,
+                                        Sc->moe_yout + (size_t)goff * D, D, m_cnt, i0, i1, tmp);
+                        }
                     } else {
                         int blk = it - d_items;
                         int i0 = blk * 16, i1 = i0 + 16; if (i1 > D) i1 = D;

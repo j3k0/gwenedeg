@@ -33,7 +33,7 @@ HDR = $(wildcard src/*.h)
 Q8  = models/Qwen3-0.6B-q8.bin
 B   = build
 
-.PHONY: all debug generic clean test test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq3s-avx2-test q4e-simd-test iq-gemm-test iq64-test moe-test moe-bench ink-moe-test v4h-bench flat-bench api-test tools-test ink-chat-test ink-load-test ink-parse-test ink-serve-check ink-api-test ink-shape-test bench-batch bench-verify long-ctx bench-long bench-mtp ink-bench spec-sweep teacher-force mem-probe bf16dp-test FORCE
+.PHONY: all debug generic portable clean test test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq3s-avx2-test q4e-simd-test iq-gemm-test iq64-test moe-test moe-bench ink-moe-test v4h-bench flat-bench api-test tools-test ink-chat-test ink-load-test ink-parse-test ink-serve-check ink-api-test ink-shape-test bench-batch bench-verify long-ctx bench-long bench-mtp ink-bench spec-sweep teacher-force mem-probe bf16dp-test FORCE
 
 all: gwenedeg
 
@@ -313,8 +313,39 @@ flat-bench: $(B)/flat_bench
 
 generic: gwenedeg-generic
 
+# Multi-ISA portable x86-64 Linux binary: embeds 4 stripped ISA tiers (v2, v3, v4-vnni, v4-bf16) into a tiny
+# x86-64-v2 launcher (src/portable.c) that live-detects the host CPU via __builtin_cpu_supports() and fexecve()s
+# the matching tier from an anonymous memfd (zero disk writes, zero hot-path dispatch overhead).
+PORTABLE_TIERS = v2 v3 v4-vnni v4-bf16
+PORTABLE_FLAGS_v2      = -Ofast -march=x86-64-v2
+PORTABLE_FLAGS_v3      = -Ofast -march=x86-64-v3
+PORTABLE_FLAGS_v4-vnni = -Ofast -march=x86-64-v4 -mavx512vnni -mavx512vbmi -mavx512vbmi2
+PORTABLE_FLAGS_v4-bf16 = -Ofast -march=x86-64-v4 -mavx512vnni -mavx512vbmi -mavx512vbmi2 -mavx512bf16
+
+define PORTABLE_TIER_RULES
+$(B)/portable/$(1)/.flags: FORCE
+	@mkdir -p $$(@D); f='$$(CC) $$(PORTABLE_FLAGS_$(1)) $$(CPPFLAGS)'; echo "$$$$f" | cmp -s - $$@ || echo "$$$$f" > $$@
+$(B)/portable/$(1)/%.o: src/%.c $$(HDR) $(B)/portable/$(1)/.flags
+	$$(CC) $$(PORTABLE_FLAGS_$(1)) $$(CPPFLAGS) -c $$< -o $$@
+$(B)/portable/gwenedeg-$(1): $$(LIB:%=$(B)/portable/$(1)/%.o) $$(SRV:%=$(B)/portable/$(1)/%.o) $(B)/portable/$(1)/cli.o
+	$$(CC) $$(PORTABLE_FLAGS_$(1)) $$^ $$(LDLIBS) -o $$@
+	strip -s $$@
+endef
+$(foreach t,$(PORTABLE_TIERS),$(eval $(call PORTABLE_TIER_RULES,$(t))))
+
+gwenedeg-portable: src/portable.c $(PORTABLE_TIERS:%=$(B)/portable/gwenedeg-%)
+	$(CC) -O2 -march=x86-64-v2 -mno-avx -Wall -Wextra \
+		-DPORTABLE_V2=$(B)/portable/gwenedeg-v2 \
+		-DPORTABLE_V3=$(B)/portable/gwenedeg-v3 \
+		-DPORTABLE_V4_VNNI=$(B)/portable/gwenedeg-v4-vnni \
+		-DPORTABLE_V4_BF16=$(B)/portable/gwenedeg-v4-bf16 \
+		src/portable.c -o $@
+	strip -s $@
+
+portable: gwenedeg-portable
+
 clean:
-	rm -rf gwenedeg gwenedeg-debug gwenedeg-generic gwenedeg-debug.dSYM tests/kernels/kq_neon_test tests/kernels/iq_neon_test $(B)
+	rm -rf gwenedeg gwenedeg-debug gwenedeg-generic gwenedeg-portable gwenedeg-debug.dSYM tests/kernels/kq_neon_test tests/kernels/iq_neon_test $(B)
 
 # (run_tests.sh builds gwenedeg and gwenedeg-generic itself, in parallel)
 test:

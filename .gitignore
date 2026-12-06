@@ -1,6 +1,7 @@
 /gwenedeg
 /gwenedeg-debug
 /gwenedeg-generic
+/gwenedeg-portable
 /models/
 /.venv/
 /logs/

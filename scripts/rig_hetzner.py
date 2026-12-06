@@ -34,6 +34,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -203,7 +204,8 @@ def cmd_wait(a):
     if not canc.get("earliest_cancellation_date"):
         st.save(cancel_today=None)
         sys.exit(f"WARNING: no earliest cancellation date ({s2}): the billing is unknown. No second box without JC's go.")
-    if canc["earliest_cancellation_date"] > datetime.now(timezone.utc).strftime("%Y-%m-%d"):
+    # Robot's dates are German local dates (after 23:00 UTC in winter it is already tomorrow there)
+    if canc["earliest_cancellation_date"] > datetime.now(ZoneInfo("Europe/Berlin")).strftime("%Y-%m-%d"):
         st.save(cancel_today=False)
         sys.exit("WARNING: it cannot be cancelled today: the cost is then not hourly (up to the monthly cap). "
                  "No second box without JC's go.")

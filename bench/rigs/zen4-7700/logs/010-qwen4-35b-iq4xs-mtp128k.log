@@ -1,0 +1,14 @@
+# 2026-12-06T22:07:25Z rc=0 3.5 s
+# OMP_NUM_THREADS=8 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -c 131072 -n 64 -t 0 -r 0 -b 512 --page-cache keep -k q8-dot -D mtp -G 6 --tau 0.5 -i Explain how CPU caches work, in detail.
+--- stdout
+# CPU Caches
+
+## The Problem They Solve
+
+A modern CPU core can retire several instructions per cycle, but main memory (DRAM) takes roughly 200–350 nanoseconds to deliver a cache line. At 4 GHz, that's on the order of **800–14
+
+--- stderr
+
+[timing] prompt: 22 tok in 0.387 s (56.8 tok/s) | generated: 64 tok in 2.886 s (22.2 tok/s)
+[timing] speculative: draft mtp (blk.40, vocab 100000), k 6, tau 0.5: 37 passes, 31 drafted, 26 accepted (83.9%), 1.73 tok/pass | draft 0.383 s (68 steps), verify 2.483 s | mtp rows 94 (approx 0)
+

@@ -1,0 +1,128 @@
+{
+ "url": "https://github.com/ikawrakow/ik_llama.cpp",
+ "commit": "d6960b3b0d2e8eb8068ea9866d0069bf12aa2e2f",
+ "cmake": [
+  "-DGGML_NATIVE=ON",
+  "-DLLAMA_CURL=OFF"
+ ],
+ "qwen4-35b-iq4xs": {
+  "cmd": "/var/tmp/rig-engines/ikllama/build/bin/llama-bench -m /root/gwenedeg/models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -t 8 -p 512 -n 128 -r 2 -fa 1 -rtr 1 -o json",
+  "rows": [
+   {
+    "n_prompt": 512,
+    "n_gen": 0,
+    "avg_ts": 332.03,
+    "stddev_ts": 2.05
+   },
+   {
+    "n_prompt": 0,
+    "n_gen": 128,
+    "avg_ts": 18.47,
+    "stddev_ts": 0.0
+   }
+  ]
+ },
+ "qwen4-35b-iq3xxs": {
+  "cmd": "/var/tmp/rig-engines/ikllama/build/bin/llama-bench -m /root/gwenedeg/models/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf -t 8 -p 512 -n 128 -r 2 -fa 1 -rtr 1 -o json",
+  "rows": [
+   {
+    "n_prompt": 512,
+    "n_gen": 0,
+    "avg_ts": 307.99,
+    "stddev_ts": 2.23
+   },
+   {
+    "n_prompt": 0,
+    "n_gen": 128,
+    "avg_ts": 17.38,
+    "stddev_ts": 0.01
+   }
+  ]
+ },
+ "qwen38-27b-iq3s": {
+  "cmd": "/var/tmp/rig-engines/ikllama/build/bin/llama-bench -m /root/gwenedeg/models/Qwen3.8-27B-GSQ-RCO-GGUF/Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf -t 8 -p 512 -n 128 -r 2 -fa 1 -rtr 1 -o json",
+  "rows": [
+   {
+    "n_prompt": 512,
+    "n_gen": 0,
+    "avg_ts": 76.07,
+    "stddev_ts": 0.0
+   },
+   {
+    "n_prompt": 0,
+    "n_gen": 128,
+    "avg_ts": 3.72,
+    "stddev_ts": 0.0
+   }
+  ]
+ },
+ "qwen38-27b-q4km": {
+  "cmd": "/var/tmp/rig-engines/ikllama/build/bin/llama-bench -m /root/gwenedeg/models/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_K_M.gguf -t 8 -p 512 -n 128 -r 2 -fa 1 -rtr 1 -o json",
+  "rows": [
+   {
+    "n_prompt": 512,
+    "n_gen": 0,
+    "avg_ts": 74.7,
+    "stddev_ts": 0.08
+   },
+   {
+    "n_prompt": 0,
+    "n_gen": 128,
+    "avg_ts": 3.25,
+    "stddev_ts": 0.0
+   }
+  ]
+ },
+ "qwen35-4b-q8": {
+  "cmd": "/var/tmp/rig-engines/ikllama/build/bin/llama-bench -m /root/gwenedeg/models/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q8_0.gguf -t 8 -p 512 -n 128 -r 2 -fa 1 -rtr 1 -o json",
+  "rows": [
+   {
+    "n_prompt": 512,
+    "n_gen": 0,
+    "avg_ts": 409.05,
+    "stddev_ts": 0.47
+   },
+   {
+    "n_prompt": 0,
+    "n_gen": 128,
+    "avg_ts": 11.46,
+    "stddev_ts": 0.0
+   }
+  ]
+ },
+ "qwen35-0.8b-q8": {
+  "cmd": "/var/tmp/rig-engines/ikllama/build/bin/llama-bench -m /root/gwenedeg/models/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf -t 8 -p 512 -n 128 -r 2 -fa 1 -rtr 1 -o json",
+  "rows": [
+   {
+    "n_prompt": 512,
+    "n_gen": 0,
+    "avg_ts": 2311.27,
+    "stddev_ts": 24.08
+   },
+   {
+    "n_prompt": 0,
+    "n_gen": 128,
+    "avg_ts": 61.32,
+    "stddev_ts": 0.01
+   }
+  ]
+ },
+ "qwen3-0.6b-q8": {
+  "cmd": "/var/tmp/rig-engines/ikllama/build/bin/llama-bench -m /root/gwenedeg/models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf -t 8 -p 512 -n 128 -r 2 -fa 1 -rtr 1 -o json",
+  "rows": [
+   {
+    "n_prompt": 512,
+    "n_gen": 0,
+    "avg_ts": 2368.55,
+    "stddev_ts": 18.85
+   },
+   {
+    "n_prompt": 0,
+    "n_gen": 128,
+    "avg_ts": 78.71,
+    "stddev_ts": 0.0
+   }
+  ]
+ },
+ "step_seconds": 451
+}

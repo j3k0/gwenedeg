@@ -1,0 +1,27 @@
+{
+ "qwen4_smoke": {
+  "cmd": "OMP_NUM_THREADS=8 GWENEDEG_API_KEY=... /root/gwenedeg/gwenedeg serve /root/gwenedeg/models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --host 127.0.0.1 --port 18193 --ctx 16384 -k q8-dot --draft mtp -G 6 --tau 0.5 --parallel 2 --slots 2 -v --admit bound --kv-disk /var/tmp/gw_rig_kvdisk_sbhxlesr --kv-disk-min 16 --page-cache keep",
+  "no_key_status": 401,
+  "parallel2": true,
+  "parallel2_running_at_admission": [
+   1,
+   2
+  ],
+  "parallel2_decode_overlap_s": 4.91,
+  "parallel2_gen_tokens": [
+   64,
+   64
+  ],
+  "parallel2_same_as_alone": false,
+  "prefix_reuse_cache_n": 740,
+  "prefix_reuse_same_answer": false,
+  "stream_chunks": 26,
+  "stream_done": true,
+  "tool_call": true,
+  "kv_disk_files": 19,
+  "kv_disk_restore_cache_n": 740,
+  "kv_disk_restore_same_answer": false,
+  "ok": false
+ },
+ "step_seconds": 45
+}

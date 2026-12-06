@@ -1,0 +1,14 @@
+# 2026-12-06T22:10:13Z rc=0 3.6 s
+# OMP_NUM_THREADS=8 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf -c 131072 -n 64 -t 0 -r 0 -b 512 --page-cache keep -k q8-dot -D mtp -G 6 --tau 0.5 -i Explain how CPU caches work, in detail.
+--- stdout
+# CPU Caches: A Deep Dive
+
+## The Fundamental Problem
+
+Modern CPUs can execute instructions in a fraction of a nanosecond, but main memory (DRAM) takes roughly **100 nanoseconds** to deliver data — that's **100–300x slower**. This gap, called
+
+--- stderr
+
+[timing] prompt: 22 tok in 0.381 s (57.7 tok/s) | generated: 64 tok in 2.986 s (21.4 tok/s)
+[timing] speculative: draft mtp (blk.40, vocab 100000), k 6, tau 0.5: 37 passes, 33 drafted, 26 accepted (78.8%), 1.73 tok/pass | draft 0.338 s (71 steps), verify 2.625 s | mtp rows 97 (approx 0)
+

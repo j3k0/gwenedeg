@@ -249,8 +249,9 @@ def cmd_run(a):
     ssh(a, st, f"test -d {rb}/.git || git clone -q {a.repo} {rb}; cd {rb} && git fetch -q origin && git checkout -q {a.rev}",
         timeout=900)
     out = f"bench/rigs/{a.name}"
-    cmd = (f"cd {rb} && setsid nohup python3 scripts/rig_bench.py --out {out} --steps {a.steps} "
-           f"> /root/rig-bench.log 2>&1 < /dev/null & echo $! > /root/rig-bench.pid")
+    # (cd on its own: "cd X && cmd > log &" backgrounds a subshell that keeps ssh's output open, and ssh never returns)
+    cmd = (f"cd {rb} || exit 1; setsid nohup python3 scripts/rig_bench.py --out {out} --steps {a.steps} "
+           f">> /root/rig-bench.log 2>&1 < /dev/null & echo $! > /root/rig-bench.pid")
     ssh(a, st, cmd)
     st.save(stage="running", rev=a.rev, steps=a.steps, run_started=now())
     print(f"started rig_bench.py at {a.rev} ({a.steps}); status {a.name} to follow")

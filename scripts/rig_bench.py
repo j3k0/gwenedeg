@@ -426,9 +426,9 @@ def serve_smoke(model, draft=("--draft", "mtp", "-G", "6", "--tau", "0.5")):
 
         long_q = q(prompt(3000) + "\nName one function above.", 16)
         s, r0 = chat(long_q)
-        s, r = chat(long_q)
-        res["prefix_reuse_cache_n"] = (r or {}).get("timings", {}).get("cache_n")
-        res["prefix_reuse_same_answer"] = full_output(r0) is not None and full_output(r) == full_output(r0)
+        s, rc_ = chat(long_q)
+        res["prefix_reuse_cache_n"] = (rc_ or {}).get("timings", {}).get("cache_n")
+        res["prefix_reuse_same_answer"] = full_output(r0) is not None and full_output(rc_) == full_output(r0)
         body = dict(q("Count from 1 to 10.", 32), stream=True)
         s, txt = http(port, "/v1/chat/completions", body, key, stream=True)
         res["stream_chunks"] = txt.count("data: {") if txt else 0
@@ -444,10 +444,16 @@ def serve_smoke(model, draft=("--draft", "mtp", "-G", "6", "--tau", "0.5")):
         s, r = chat(long_q)  # evicted by now: its prefix comes back from --kv-disk, then the same decoding
         res["kv_disk_restore_cache_n"] = (r or {}).get("timings", {}).get("cache_n")
         res["kv_disk_restore_same_answer"] = full_output(r0) is not None and full_output(r) == full_output(r0)
-        res["ok"] = (res["no_key_status"] == 401 and res["parallel2"] and res["parallel2_same_as_alone"] is True
-                     and (res["prefix_reuse_cache_n"] or 0) > 0 and res["prefix_reuse_same_answer"]
-                     and res["stream_done"] and res["tool_call"] and res["kv_disk_files"] > 0
-                     and (res["kv_disk_restore_cache_n"] or 0) > 0 and res["kv_disk_restore_same_answer"])
+        # the serializer alone: the restored prefix == the same prefix kept in memory (the same prompt split), so a
+        # batch-shape dependence of the forward pass (fresh 747 tokens vs 740 cached + 7) does not count against it
+        res["kv_disk_restore_same_as_cached"] = full_output(rc_) is not None and full_output(r) == full_output(rc_)
+        # two verdicts: the features work; the outputs do not depend on how the tokens were batched
+        res["ok_features"] = (res["no_key_status"] == 401 and res["parallel2"] and (res["prefix_reuse_cache_n"] or 0) > 0
+                              and res["stream_done"] and res["tool_call"] and res["kv_disk_files"] > 0
+                              and (res["kv_disk_restore_cache_n"] or 0) > 0 and res["kv_disk_restore_same_as_cached"])
+        res["bit_exact_across_batch_shapes"] = (res["parallel2_same_as_alone"] is True and res["prefix_reuse_same_answer"]
+                                                and res["kv_disk_restore_same_answer"])
+        res["ok"] = res["ok_features"] and res["bit_exact_across_batch_shapes"]
     except Exception as e:  # noqa: BLE001 (record whatever broke: a finding, the sweep goes on)
         res["error"] = str(e)[:500]
     finally:

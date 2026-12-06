@@ -10,6 +10,7 @@ from typing import Any
 
 from aiohttp import ClientError, hdrs, web
 
+from .config import ModelConfig
 from .supervisor import ModelSupervisor, ModelUnavailable, ShuttingDown, TooManyWaiting
 
 
@@ -62,24 +63,34 @@ class MetaApplication:
     async def health(self, request: web.Request) -> web.Response:
         return web.json_response(self.supervisor.status())
 
+    @staticmethod
+    def _model_object(model: ModelConfig) -> dict[str, Any]:
+        obj: dict[str, Any] = {
+            "id": model.name,
+            "object": "model",
+            "created": 0,
+            "owned_by": "gwenedeg-meta",
+        }
+        if model.context_length is not None:
+            obj["context_length"] = model.context_length
+        return obj
+
     async def models(self, request: web.Request) -> web.Response:
         if not self.authorized(request):
             return error_response(401, "invalid or missing API key", kind="authentication_error", code="invalid_api_key")
         return web.json_response({
             "object": "list",
-            "data": [
-                {"id": name, "object": "model", "created": 0, "owned_by": "gwenedeg-meta"}
-                for name in self.supervisor.models
-            ],
+            "data": [self._model_object(model) for model in self.supervisor.models.values()],
         })
 
     async def model(self, request: web.Request) -> web.Response:
         if not self.authorized(request):
             return error_response(401, "invalid or missing API key", kind="authentication_error", code="invalid_api_key")
         name = request.match_info["name"]
-        if name not in self.supervisor.models:
+        model = self.supervisor.models.get(name)
+        if model is None:
             return error_response(404, f"The model {name!r} does not exist", kind="not_found_error", param="model", code="model_not_found")
-        return web.json_response({"id": name, "object": "model", "created": 0, "owned_by": "gwenedeg-meta"})
+        return web.json_response(self._model_object(model))
 
     async def chat(self, request: web.Request) -> web.StreamResponse:
         if not self.authorized(request):

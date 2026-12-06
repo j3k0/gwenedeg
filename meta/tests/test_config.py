@@ -33,6 +33,27 @@ class ConfigTest(unittest.TestCase):
         self.assertIn("qwen3-0.6b", config.models)
         self.assertTrue(all(model.command for model in config.models.values()))
 
+    def test_context_length_explicit_and_inferred(self) -> None:
+        path = self.write("""
+            [models.inferred_long]
+            command = ["./gwenedeg", "serve", "a.gguf", "--ctx", "98304"]
+
+            [models.inferred_short]
+            command = ["./gwenedeg", "serve", "b.gguf", "-c", "32768"]
+
+            [models.explicit]
+            command = ["./gwenedeg", "serve", "c.gguf", "--ctx", "4096"]
+            context_length = 8192
+
+            [models.none]
+            command = ["./gwenedeg", "serve", "d.gguf"]
+        """)
+        config = load_config(path)
+        self.assertEqual(config.models["inferred_long"].context_length, 98304)
+        self.assertEqual(config.models["inferred_short"].context_length, 32768)
+        self.assertEqual(config.models["explicit"].context_length, 8192)
+        self.assertIsNone(config.models["none"].context_length)
+
     def test_validation(self) -> None:
         bad_configs = [
             "[server]\nport = 70000\n[models.a]\ncommand=['x']",
@@ -43,6 +64,8 @@ class ConfigTest(unittest.TestCase):
             "[server]\nstartup_timeout=nan\n[models.a]\ncommand=['x']",
             "[server]\ndefault_model=['a']\n[models.a]\ncommand=['x']",
             "[models.a]\ncommand=['x']\nurl='file:///tmp/socket'",
+            "[models.a]\ncommand=['x']\ncontext_length=0",
+            "[models.a]\ncommand=['x']\ncontext_length='4096'",
         ]
         for text in bad_configs:
             with self.subTest(text=text), self.assertRaises(ConfigError):

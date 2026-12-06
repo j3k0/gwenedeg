@@ -20,6 +20,7 @@ class ModelConfig:
     cwd: Path
     url: str | None = None
     startup_timeout: float | None = None
+    context_length: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,6 +53,31 @@ def _integer(value: Any, name: str, *, minimum: int = 0) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
         raise ConfigError(f"{name} must be an integer >= {minimum}")
     return value
+
+
+def _infer_context_length(command: list[str]) -> int | None:
+    """Infer context_length from gwenedeg serve's --ctx / -c flags when not explicitly configured."""
+    value: str | None = None
+    i = 0
+    while i < len(command):
+        arg = command[i]
+        if arg in ("--ctx", "-c") and i + 1 < len(command):
+            value = command[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--ctx="):
+            value = arg[6:]
+        elif arg.startswith("-c="):
+            value = arg[3:]
+        i += 1
+    if value is not None:
+        try:
+            parsed = int(value)
+            if parsed >= 1:
+                return parsed
+        except ValueError:
+            pass
+    return None
 
 
 def _path(value: Any, name: str, base: Path) -> Path:
@@ -115,12 +141,18 @@ def load_config(filename: str | Path) -> Config:
         model_timeout = spec.get("startup_timeout")
         if model_timeout is not None:
             model_timeout = _number(model_timeout, f"models.{name}.startup_timeout", allow_zero=False)
+        context_length = spec.get("context_length")
+        if context_length is not None:
+            context_length = _integer(context_length, f"models.{name}.context_length", minimum=1)
+        else:
+            context_length = _infer_context_length(command)
         models[name] = ModelConfig(
             name=name,
             command=tuple(command),
             cwd=model_cwd,
             url=url.rstrip("/") if url else None,
             startup_timeout=model_timeout,
+            context_length=context_length,
         )
 
     default_model = server.get("default_model")

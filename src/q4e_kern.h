@@ -284,13 +284,13 @@ static inline __attribute__((always_inline)) void q4e_k_q8_0_rows(
                     __m512i xv = _mm512_loadu_si512((const void *)(qxp[t] + (size_t)p * 64));
                     float s0 = sxp[t][2 * p], s1 = sxp[t][2 * p + 1];
                     __m512 sxv = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_set1_ps(s0)), _mm256_set1_ps(s1), 1);
-                    float sm0 = (float)sum32p[t][2 * p], sm1 = (float)sum32p[t][2 * p + 1];
+                    float u0 = s0 * (float)sum32p[t][2 * p], u1 = s1 * (float)sum32p[t][2 * p + 1];
                     __m512i dpA = _mm512_dpbusd_epi32(z512, wuA, xv);
                     __m512i dpB = _mm512_dpbusd_epi32(z512, wuB, xv);
                     accA[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dpA), _mm512_mul_ps(dAv, sxv), accA[t]);
                     accB[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dpB), _mm512_mul_ps(dBv, sxv), accB[t]);
-                    biasA[t] += (dA0 * s0) * sm0 + (dA1 * s1) * sm1;
-                    biasB[t] += (dB0 * s0) * sm0 + (dB1 * s1) * sm1;
+                    biasA[t] += dA0 * u0 + dA1 * u1;
+                    biasB[t] += dB0 * u0 + dB1 * u1;
                 }
             }
             if (ng & 1) {

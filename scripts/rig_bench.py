@@ -204,11 +204,24 @@ def step_hw(a):
 
 # ---- models / build / test
 
+TEST_SETS = ["hf", "q8gguf", "q4km", "3.5-0.8b-q8", "3.5-0.8b-q4km", "3.5-0.8b-q3km"]  # make test's files (+ the .bin)
+BIN = MODELS / "Qwen3-0.6B-q8.bin"
+
+
 def step_models(a):
-    sets = sorted({RIG_MODELS[t][0] for t in a.models} | {"q4km"})
+    sets = sorted({RIG_MODELS[t][0] for t in a.models} | set(TEST_SETS))
     rc, out, err, dt = run([sys.executable, str(ROOT / "scripts" / "download_models.py"), *sets], timeout=6 * 3600,
                            label="download")
-    return {"sets": sets, "rc": rc, "seconds": round(dt), "tail": (out + err)[-1500:]}
+    res = {"sets": sets, "rc": rc, "seconds": round(dt), "tail": (out + err)[-1500:]}
+    if rc != 0:
+        raise SystemExit(f"models: download failed (rc {rc}), see {OUT}/logs")
+    if not BIN.exists():  # qwen3.c's Q8_0 export of the HF weights (a CPU-torch .venv): make test's main model
+        for cmd in (["bash", "scripts/setup_venv.sh"], ["bash", "scripts/export_q8.sh"]):
+            rc, out, err, _ = run(cmd, timeout=3600, label=Path(cmd[1]).stem)
+            if rc != 0:
+                raise SystemExit(f"models: {cmd[1]} failed (rc {rc}), see {OUT}/logs")
+    res["bin"] = BIN.exists()
+    return res
 
 
 def step_build(a):
@@ -226,14 +239,17 @@ def step_build(a):
 
 def step_test(a):
     res = {}
-    if not (MODELS / "Qwen3-0.6B-q8.bin").exists():
-        res["make_test"] = {"skipped": "models/Qwen3-0.6B-q8.bin missing (qwen3.c export: copy it in)"}
-    else:
-        rc, out, err, dt = run(["make", "test"], env={"TMPDIR": "/var/tmp"}, timeout=3 * 3600, label="make-test")
-        res["make_test"] = {"rc": rc, "seconds": round(dt), "tail": (out + err)[-2000:]}
+    if not BIN.exists():  # (a skipped make test must not pass for a green one)
+        raise SystemExit(f"test: {BIN} missing: run the models step (it exports it) or copy it in")
+    rc, out, err, dt = run(["make", "test"], env={"TMPDIR": "/var/tmp"}, timeout=3 * 3600, label="make-test")
+    summ = re.search(r"Summary: (\d+) passed, (\d+) failed", out)
+    res["make_test"] = {"rc": rc, "seconds": round(dt), "passed": int(summ[1]) if summ else None,
+                        "failed": int(summ[2]) if summ else None, "failures": re.findall(r"^\s+FAILED: (\S+)", out, re.M),
+                        "skipped_notes": [l.strip()[:200] for l in out.splitlines() if re.search(r"\bskipp", l)][:40],
+                        "tail": (out + err)[-2000:]}
     tags = [t for t, f in [("3.5-4b-q8", "Qwen3.5-4B-GGUF/Qwen3.5-4B-Q8_0.gguf"),
                            ("3.8-27b-q4km", "Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_K_M.gguf")] if (MODELS / f).exists()]
-    if tags and (MODELS / "Qwen3-0.6B-q8.bin").exists():
+    if tags:
         rc, out, err, dt = run(["bash", "tests/run_tests.sh", "--models", "--model-tags", ",".join(tags)],
                                env={"TMPDIR": "/var/tmp"}, timeout=3 * 3600, label="test-models")
         res["models_test"] = {"tags": tags, "rc": rc, "seconds": round(dt), "tail": (out + err)[-2000:]}
@@ -365,6 +381,11 @@ def serve_smoke(model, draft=("--draft", "mtp", "-G", "6", "--tau", "0.5")):
             f2 = ex.submit(http, port, "/v1/chat/completions", q("Define a B-tree in one sentence."), key)
             (s1, r1), (s2, r2) = f1.result(), f2.result()
         res["parallel2"] = s1 == 200 and s2 == 200 and bool(r1["choices"]) and bool(r2["choices"])
+        content = lambda r: (r or {}).get("choices", [{}])[0].get("message", {}).get("content")
+        # the same two requests alone (greedy): == their answers in the shared pass (qwen4exp: nseg > 1)
+        a1 = http(port, "/v1/chat/completions", q("Define a hash table in one sentence."), key)[1]
+        a2 = http(port, "/v1/chat/completions", q("Define a B-tree in one sentence."), key)[1]
+        res["parallel2_same_as_alone"] = content(r1) is not None and content(r1) == content(a1) and content(r2) == content(a2)
         long_q = q(prompt(3000) + "\nName one function above.", 16)
         s, r0 = http(port, "/v1/chat/completions", long_q, key)
         s, r = http(port, "/v1/chat/completions", long_q, key)
@@ -385,7 +406,8 @@ def serve_smoke(model, draft=("--draft", "mtp", "-G", "6", "--tau", "0.5")):
         s, r = http(port, "/v1/chat/completions", long_q, key)  # evicted by now: its prefix comes back from --kv-disk
         res["kv_disk_restore_cache_n"] = (r or {}).get("timings", {}).get("cache_n")
         res["kv_disk_restore_same_answer"] = answer(r) is not None and answer(r) == answer(r0)
-        res["ok"] = (res["no_key_status"] == 401 and res["parallel2"] and (res["prefix_reuse_cache_n"] or 0) > 0
+        res["ok"] = (res["no_key_status"] == 401 and res["parallel2"] and res["parallel2_same_as_alone"]
+                     and (res["prefix_reuse_cache_n"] or 0) > 0
                      and res["stream_done"] and res["tool_call"] and res["kv_disk_files"] > 0
                      and (res["kv_disk_restore_cache_n"] or 0) > 0 and res["kv_disk_restore_same_answer"])
     except Exception as e:  # noqa: BLE001 (record whatever broke)

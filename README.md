@@ -34,7 +34,8 @@ the i-quants IQ1_S .. IQ4_XS) directly, weights, tokenizer and hyperparameters f
   requests, 16 by default, share each forward pass), KV prefix reuse across requests, tool calls for Qwen3.5 / 3.8, constrained
   decoding for JSON schemas with a finite set of outputs, memory-aware admission, and an optional **disk tier** for the
   KV cache that survives eviction and restart (a 27k-token Qwen3.8-27B Q4_K_M conversation, 16 threads: 408-418 s to prefill, 0.58-0.61 s to
-  load back; 2026-10-31, [docs/kv-disk.md](docs/kv-disk.md)).
+  load back; 2026-10-31, [docs/kv-disk.md](docs/kv-disk.md)). [gwenedeg-meta](meta/README.md) supervises several
+  configured models with live switching while guaranteeing that only one backend is loaded.
 - **Exact tokenizer.** Byte-level BPE matching Hugging Face `tokenizers` on Qwen's tokenizer, including NFC
   normalization (tested against HF).
 

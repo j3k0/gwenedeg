@@ -2,7 +2,8 @@
  * connection (at most max_conns; more get a 503), keep-alive (HTTP/1.1 default, `Connection: close`
  * honoured, HTTP/1.0 keep-alive on request), request bodies by Content-Length only (chunked uploads get
  * 411), limits on the header and body sizes (431 / 413), timeouts for a slow or idle client, responses
- * with a Content-Length or chunked (streaming), `Expect: 100-continue`, shutdown on SIGINT / SIGTERM.
+ * with a Content-Length or chunked (streaming), `Expect: 100-continue`, shutdown on SIGINT / SIGTERM
+ * or http_shutdown().
  * Not a general web server: no TLS, no pipelining guarantees beyond sequential requests, no ranges.
  */
 #ifndef GWENEDEG_HTTP_H
@@ -45,6 +46,9 @@ void http_run(int lfd, const HttpOpts *o, HttpHandler h, void *app);
 // before creating any other thread; http_run unblocks them in its own thread only)
 int http_signals(void);
 int http_shutting_down(void);
+// Stop accepting connections and wake the accept loop (safe from a server thread; SIGINT / SIGTERM use
+// the same path). Existing connection threads finish according to their request / response state.
+void http_shutdown(void);
 // After http_run returned: wait until every connection thread has ended (1) or the timeout (0)
 int http_wait_conns(double seconds);
 

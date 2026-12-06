@@ -63,14 +63,18 @@ static int g_conns = 0;
 static int stopping(void) { return __atomic_load_n(&g_stop, __ATOMIC_ACQUIRE); }
 int http_shutting_down(void) { return stopping(); }
 
-static void on_signal(int sig) {
-    (void)sig;
-    if (stopping()) _exit(130); // (a second signal: no more grace)
+void http_shutdown(void) {
     __atomic_store_n(&g_stop, 1, __ATOMIC_RELEASE);
     if (g_pipe[1] >= 0) {
         ssize_t r = write(g_pipe[1], "x", 1);
         (void)r;
     }
+}
+
+static void on_signal(int sig) {
+    (void)sig;
+    if (stopping()) _exit(130); // (a second signal: no more grace)
+    http_shutdown();
 }
 
 int http_signals(void) {

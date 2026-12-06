@@ -399,6 +399,9 @@ static inline float q4e_softplus(float x) {
 }
 
 static inline size_t q4e_row_bytes(int type, int k) {
+    if (type == GGML_F16)    return (size_t)k * 2;
+    if (type == GGML_Q4_0)   return (size_t)(k / 32) * 18;
+    if (type == GGML_Q4_1)   return (size_t)(k / 32) * 20;
     if (type == GGML_IQ4_NL) return (size_t)(k / 32) * 18;
     if (type == GGML_Q5_0)   return (size_t)(k / 32) * 22;
     if (type == GGML_Q5_1)   return (size_t)(k / 32) * 24;
@@ -410,6 +413,34 @@ static inline const uint8_t *q4e_expert_rows(const QuantizedTensor *t, int rpe, 
 }
 
 static void q4e_dq_row(int type, const uint8_t *blk, int k, float *y) {
+    if (type == GGML_F16) {
+        const uint16_t *h = (const uint16_t *)blk;
+        for (int i = 0; i < k; i++) y[i] = fp16_to_f32(h[i]);
+        return;
+    }
+    if (type == GGML_Q4_0) {
+        for (int g = 0; g < k / 32; g++) {
+            const uint8_t *b = blk + (size_t)g * 18;
+            float d = fp16_to_f32((uint16_t)(b[0] | ((uint16_t)b[1] << 8)));
+            for (int j = 0; j < 16; j++) {
+                y[32 * g + j]      = (float)((b[2 + j] & 0x0f) - 8) * d;
+                y[32 * g + 16 + j] = (float)((b[2 + j] >> 4) - 8) * d;
+            }
+        }
+        return;
+    }
+    if (type == GGML_Q4_1) {
+        for (int g = 0; g < k / 32; g++) {
+            const uint8_t *b = blk + (size_t)g * 20;
+            float d = fp16_to_f32((uint16_t)(b[0] | ((uint16_t)b[1] << 8)));
+            float m = fp16_to_f32((uint16_t)(b[2] | ((uint16_t)b[3] << 8)));
+            for (int j = 0; j < 16; j++) {
+                y[32 * g + j]      = (float)(b[4 + j] & 0x0f) * d + m;
+                y[32 * g + 16 + j] = (float)(b[4 + j] >> 4) * d + m;
+            }
+        }
+        return;
+    }
     if (type == GGML_IQ4_NL) {
         for (int g = 0; g < k / 32; g++) {
             const uint8_t *b = blk + (size_t)g * 18;
@@ -584,6 +615,14 @@ static void q4e_gemv_q5(int is_q5_1, const uint8_t *wb, size_t rb, int k, const 
 static inline void q4e_mat_raw(int type, const uint8_t *wb, size_t rb, int k, const float *x, int ldx,
                                float *out, int ldo, int nb, int i0, int i1, float *tmp) {
     if (q4e_k_dispatch(type, wb, rb, k, x, ldx, out, ldo, nb, i0, i1)) return;
+    if (type == GGML_F16 || type == GGML_Q4_0 || type == GGML_Q4_1) {
+        for (int i = i0; i < i1; i++) {
+            q4e_dq_row(type, wb + (size_t)i * rb, k, tmp);
+            for (int t = 0; t < nb; t++)
+                out[(size_t)t * ldo + i] = rq_dot16(tmp, x + (size_t)t * ldx, k);
+        }
+        return;
+    }
     if (type == GGML_Q5_0 || type == GGML_Q5_1) {
 #if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__) && !defined(GWENEDEG_GENERIC)
         q4e_gemv_q5(type == GGML_Q5_1, wb, rb, k, x, ldx, out, ldo, nb, i0, i1);

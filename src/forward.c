@@ -1018,6 +1018,35 @@ void embed_row(float *x, const QuantizedTensor *t, int token, int dim) {
         iq_dequant_row(t->type, t->b + (size_t)token * (dim / iq_unit(t->type)) * iq_block_bytes(t->type), dim, x);
         return;
     }
+    if (t->b && t->type == GGML_F16) {
+        const uint16_t *h = (const uint16_t *)t->b + e0;
+        for (int i = 0; i < dim; i++) x[i] = fp16_to_f32(h[i]);
+        return;
+    }
+    if (t->b && t->type == GGML_Q4_0) {
+        const uint8_t *blk = t->b + e0 / 32 * 18;
+        for (int g = 0; g < dim / 32; g++, blk += 18) {
+            uint16_t h; memcpy(&h, blk, 2);
+            float d = fp16_to_f32(h);
+            for (int j = 0; j < 16; j++) {
+                x[g * 32 + j]      = (float)((blk[2 + j] & 0x0f) - 8) * d;
+                x[g * 32 + 16 + j] = (float)((blk[2 + j] >> 4) - 8) * d;
+            }
+        }
+        return;
+    }
+    if (t->b && t->type == GGML_Q4_1) {
+        const uint8_t *blk = t->b + e0 / 32 * 20;
+        for (int g = 0; g < dim / 32; g++, blk += 20) {
+            uint16_t hd, hm; memcpy(&hd, blk, 2); memcpy(&hm, blk + 2, 2);
+            float d = fp16_to_f32(hd), m = fp16_to_f32(hm);
+            for (int j = 0; j < 16; j++) {
+                x[g * 32 + j]      = (float)(blk[4 + j] & 0x0f) * d + m;
+                x[g * 32 + 16 + j] = (float)(blk[4 + j] >> 4) * d + m;
+            }
+        }
+        return;
+    }
     if (t->b && t->type != GGML_Q8_0) {
         // GGUF K-quants (Q3_K .. Q6_K): ggml's dequantization of the row's blocks (dim % 256 == 0). By the tensor's
         // type, not by t->kp: an untied embedding table (Qwen3-8B: Q4_K, output.weight Q6_K) is never
@@ -3937,20 +3966,26 @@ int rq_forward_batch(RqCtx *c, const RqSegment *sg, int nseg, float *out, float 
     if (gemv) out = c->logits;
 
     if (m->q4e) {
-        if (nseg > 1) return ctx_fail(c, RQ_ERR_ARG, "qwen4exp: one sequence per batched pass");
-        RqSeq *s = sg[0].seq;
-        float *lg = sg[0].logits == RQ_LOGITS_ALL ? out
-                  : sg[0].logits == RQ_LOGITS_LAST ? (out ? out : c->logits) : NULL;
-        int e = q4e_step(c, s, sg[0].tokens, sg[0].n, lg, sg[0].hidden, sg[0].h_in, sg[0].logits == RQ_LOGITS_LAST);
-        if (e == RQ_OK) {
-            memcpy(s->tokens + s->len, sg[0].tokens, (size_t)sg[0].n * sizeof(int));
-            seq_grow(s, s->len + sg[0].n);
+        const size_t V = (size_t)m->config.vocab_size;
+        int sel = 0, e = RQ_OK;
+        for (int si = 0; si < nseg; si++) {
+            RqSeq *s = sg[si].seq;
+            int want = sg[si].logits == RQ_LOGITS_ALL ? sg[si].n : sg[si].logits == RQ_LOGITS_LAST;
+            float *lg = !want ? NULL : (gemv ? c->logits : out + (size_t)sel * V);
+            e = q4e_step(c, s, sg[si].tokens, sg[si].n, lg, sg[si].hidden, sg[si].h_in, sg[si].logits == RQ_LOGITS_LAST);
+            if (e != RQ_OK) {
+                if (m->hy.on) {
+                    for (int sj = si; sj < nseg; sj++) ck_unplan(sg[sj].seq);
+                }
+                return e;
+            }
+            memcpy(s->tokens + s->len, sg[si].tokens, (size_t)sg[si].n * sizeof(int));
+            seq_grow(s, s->len + sg[si].n);
             if (m->hy.on) ck_done(s);
-            if (logits) *logits = nsel ? (nsel == 1 && !any_all && !out ? c->logits : out) : NULL;
-        } else if (m->hy.on) {
-            ck_unplan(s);
+            sel += want;
         }
-        return e;
+        if (logits) *logits = nsel ? (gemv ? c->logits : out) : NULL;
+        return RQ_OK;
     }
     if (m->ink) { // Inkling-2: one sequence per pass (its rows run in order through ink_pass: the same bits as decode)
         if (nseg > 1) return ctx_fail(c, RQ_ERR_ARG, "inkling2_loop: one sequence per batched pass");

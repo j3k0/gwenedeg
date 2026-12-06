@@ -5,6 +5,7 @@
 #define _GNU_SOURCE // (O_DIRECT, posix_fallocate, posix_fadvise)
 #endif
 #include "internal.h"
+#include "q4e_model.h"
 
 // One file per sequence, every section at a multiple of
 // SF_ALIGN bytes, so that the KV blocks go straight from / to the cache with O_DIRECT (the cache is page-aligned
@@ -26,6 +27,7 @@
 #define SF_ALIGN 4096
 #define SF_VERSION 1
 #define SF_VERSION_H 2
+#define SF_VERSION_Q4E 3
 static const char sf_magic[8] = { 'R', 'Q', 'S', 'E', 'Q', '\r', '\n', 0x1a };
 
 typedef struct {
@@ -40,10 +42,24 @@ typedef struct {
 } SeqFileHdr;
 _Static_assert(sizeof(SeqFileHdr) == 264, "SeqFileHdr: version 1's layout");
 
-typedef struct {                   // version 2 only, after SeqFileHdr
-    int32_t hpos, dim;             // the kept state's position (len - 1) and length (the model's dim)
-    uint64_t off_h;                // its offset: version 1's file_bytes (file_bytes = off_h + sf_round(dim x 4))
+typedef struct {                   // version 2 / 3, after SeqFileHdr
+    int32_t hpos, dim;             // the kept state's position (len - 1) and length (0 if no kept state)
+    uint64_t off_h;                // its offset (0 if dim == 0)
 } SeqFileExt;
+
+typedef struct {                   // version 3 (qwen4exp) only, after SeqFileExt
+    int32_t n_pools, idx_dim, kpool, _pad;
+    uint64_t off_pool;             // n_attn * n_pools * idx_dim floats, padded to SF_ALIGN
+} SeqFileQ4e;
+
+static size_t sf_q4e_extra_floats(const RqModel *m) {
+    if (!m->q4e || m->q4e->is_mtp_view) return 0;
+    const Q4eModel *q = m->q4e;
+    size_t pf = q->ple_on ? (size_t)(q->ple_conv_k - 1) * q->ple_ngram * (size_t)q->hc * m->config.dim : 0;
+    int nk = m->n_kvs > 0 ? m->n_kvs : m->n_attn;
+    size_t rf = (q->idx_kpool > 0 && nk > 0) ? (size_t)nk * q->idx_kpool * q->idx_head_dim : 0;
+    return pf + rf;
+}
 
 static inline uint64_t sf_round(uint64_t n) { return (n + SF_ALIGN - 1) / SF_ALIGN * SF_ALIGN; }
 // the header's kv_esz: V's bytes per element, rounded down (4, 2; q8 1, q4 0); a K (kv 0) or V (kv 1) block's bytes (all
@@ -131,24 +147,26 @@ static void sf_worker(void *arg, int tid, int nt) {
     }
 }
 
-static uint64_t sf_hash(const SeqFileHdr *h, const SeqFileExt *x, const int *tokens, const float *hs) {
-    // version 1: the header (hash 0) and the tokens; version 2: the header, x, the tokens and the state hs
+static uint64_t sf_hash(const SeqFileHdr *h, const SeqFileExt *x, const SeqFileQ4e *q4, const int *tokens, const float *hs) {
+    // version 1: the header (hash 0) and the tokens; version 2: + x + hs; version 3: + x + q4 + hs (if x->dim > 0)
     SeqFileHdr c = *h;
     c.hash = 0;
     uint64_t r = fnv1a64(1469598103934665603ull, &c, sizeof(c));
-    if (h->version == SF_VERSION_H) r = fnv1a64(r, x, sizeof(*x));
+    if (h->version == SF_VERSION_H || h->version == SF_VERSION_Q4E) r = fnv1a64(r, x, sizeof(*x));
+    if (h->version == SF_VERSION_Q4E) r = fnv1a64(r, q4, sizeof(*q4));
     r = fnv1a64(r, tokens, (size_t)h->len * sizeof(int));
-    return h->version == SF_VERSION_H ? fnv1a64(r, hs, (size_t)x->dim * sizeof(float)) : r;
+    return (x->dim > 0 && hs) ? fnv1a64(r, hs, (size_t)x->dim * sizeof(float)) : r;
 }
 
-static void sf_header(const RqSeq *s, SeqFileHdr *h, SeqFileExt *x) {
+static void sf_header(const RqSeq *s, SeqFileHdr *h, SeqFileExt *x, SeqFileQ4e *q4) {
     // the header of s as it would be saved (the checkpoints held: taken, not being written); version 2 (x) for an MTP
-    // view's sequence with the target's hidden state kept at its last row
+    // view's sequence with the target's hidden state kept at its last row; version 3 (q4) for qwen4exp
     const RqModel *m = s->m;
     memset(h, 0, sizeof(*h));
     memset(x, 0, sizeof(*x));
+    memset(q4, 0, sizeof(*q4));
     memcpy(h->magic, sf_magic, 8);
-    h->version = SF_VERSION;
+    h->version = m->q4e ? SF_VERSION_Q4E : SF_VERSION;
     h->endian = 0x01020304;
     h->model_fp = m->fp;
     h->n_attn = m->n_kvs;
@@ -171,26 +189,37 @@ static void sf_header(const RqSeq *s, SeqFileHdr *h, SeqFileExt *x) {
     h->file_bytes = h->off_ssm + (m->hy.on ? (uint64_t)(1 + h->nck) * h->ssm_stride : 0);
     h->rng = s->rng;
     if (m->mtp_of && s->hprev && s->len > 0 && s->hpos == s->len - 1) {
-        h->version = SF_VERSION_H;
+        if (!m->q4e) h->version = SF_VERSION_H;
         x->hpos = s->hpos;
-        x->dim = m->config.dim;
+        x->dim = m->q4e ? m->q4e->hc * m->config.dim : m->config.dim;
         x->off_h = h->file_bytes;
         h->file_bytes = x->off_h + sf_round((uint64_t)x->dim * sizeof(float));
     }
+    if (m->q4e && m->q4e->idx_kpool > 0 && m->n_kvs > 0) {
+        q4->kpool = m->q4e->idx_kpool;
+        q4->idx_dim = m->q4e->idx_head_dim;
+        q4->n_pools = s->len / q4->kpool;
+        if (q4->n_pools > 0) {
+            q4->off_pool = h->file_bytes;
+            uint64_t pbytes = (uint64_t)m->n_kvs * (uint64_t)q4->n_pools * (uint64_t)q4->idx_dim * sizeof(float);
+            h->file_bytes = q4->off_pool + sf_round(pbytes);
+        }
+    }
 }
 
-static int sf_check(const RqModel *m, const SeqFileHdr *h, const SeqFileExt *x, uint64_t size) {
-    // the header (and version 2's x) against the model (and itself): RQ_OK or RQ_ERR_MISMATCH. (Its length is bounded by
-    // the model's context, not the loaded ctx_len cap: a prefix of a longer save still loads into a shorter sequence)
+static int sf_check(const RqModel *m, const SeqFileHdr *h, const SeqFileExt *x, const SeqFileQ4e *q4, uint64_t size) {
+    // the header (and version 2/3 extensions) against the model (and itself): RQ_OK or RQ_ERR_MISMATCH.
     SeqFileHdr w;
-    int v2 = h->version == SF_VERSION_H && m->mtp_of; // (version 2: an MTP view's only)
-    if (memcmp(h->magic, sf_magic, 8) || (h->version != SF_VERSION && !v2) || h->endian != 0x01020304 || h->model_fp != m->fp ||
+    int v2 = h->version == SF_VERSION_H && m->mtp_of && !m->q4e;
+    int v3 = h->version == SF_VERSION_Q4E && m->q4e != NULL;
+    uint64_t exp_ssm = ((uint64_t)m->n_ssm * m->ssm_layer + sf_q4e_extra_floats(m)) * sizeof(float);
+    if (memcmp(h->magic, sf_magic, 8) || ((h->version != SF_VERSION || m->q4e) && !v2 && !v3) || h->endian != 0x01020304 || h->model_fp != m->fp ||
         h->n_attn != m->n_kvs || h->kv_dim != m->kv_dim || h->n_kv_heads != m->config.n_kv_heads ||
         h->head_dim != m->config.head_dim || h->att_p != ATT_P || h->att_t != ATT_T || !kv_type_fits(h->att, h->head_dim) ||
         h->kv_esz != sf_esz(h->att, h->head_dim) || h->n_lin != (m->n_ssm) ||
         h->len < 1 || h->len > (m->ctx_max > m->config.seq_len ? m->ctx_max : m->config.seq_len) || h->nblk != (h->len + ATT_P - 1) / ATT_P ||
         h->nck < 0 || h->nck > RQ_SEQ_CK_MAX || (!m->hy.on && h->nck) ||
-        h->ssm_bytes != (uint64_t)m->n_ssm * m->ssm_layer * sizeof(float))
+        h->ssm_bytes != exp_ssm)
         return RQ_ERR_MISMATCH;
     for (int i = 0; i < h->nck; i++)
         if (h->ck[i] < 0 || h->ck[i] > h->len || (i && h->ck[i] <= h->ck[i - 1])) return RQ_ERR_MISMATCH;
@@ -201,9 +230,20 @@ static int sf_check(const RqModel *m, const SeqFileHdr *h, const SeqFileExt *x, 
     w.off_kv = SF_ALIGN + sf_round((uint64_t)h->len * sizeof(int));
     w.off_ssm = w.off_kv + (uint64_t)h->n_attn * h->nblk * (w.blk_bytes + sf_blk_bytes(h->att, h->n_kv_heads, h->head_dim, 1));
     w.file_bytes = w.off_ssm + (m->hy.on ? (uint64_t)(1 + h->nck) * w.ssm_stride : 0);
-    if (v2) { // the state at the last row, after version 1's sections
-        if (x->hpos != h->len - 1 || x->dim != m->config.dim || x->off_h != w.file_bytes) return RQ_ERR_MISMATCH;
+    if (v2 || (v3 && x->dim > 0)) {
+        int exp_dim = m->q4e ? m->q4e->hc * m->config.dim : m->config.dim;
+        if (!m->mtp_of || x->hpos != h->len - 1 || x->dim != exp_dim || x->off_h != w.file_bytes) return RQ_ERR_MISMATCH;
         w.file_bytes = x->off_h + sf_round((uint64_t)x->dim * sizeof(float));
+    }
+    if (v3 && m->q4e->idx_kpool > 0 && m->n_kvs > 0) {
+        int exp_pools = h->len / m->q4e->idx_kpool;
+        if (q4->kpool != m->q4e->idx_kpool || q4->idx_dim != m->q4e->idx_head_dim || q4->n_pools != exp_pools)
+            return RQ_ERR_MISMATCH;
+        if (q4->n_pools > 0) {
+            if (q4->off_pool != w.file_bytes) return RQ_ERR_MISMATCH;
+            uint64_t pbytes = (uint64_t)m->n_kvs * (uint64_t)q4->n_pools * (uint64_t)q4->idx_dim * sizeof(float);
+            w.file_bytes = q4->off_pool + sf_round(pbytes);
+        }
     }
     if (h->ssm_stride != w.ssm_stride || h->blk_bytes != w.blk_bytes || h->off_kv != w.off_kv ||
         h->off_ssm != w.off_ssm || h->file_bytes != w.file_bytes || size != h->file_bytes)
@@ -211,10 +251,7 @@ static int sf_check(const RqModel *m, const SeqFileHdr *h, const SeqFileExt *x, 
     return RQ_OK;
 }
 
-static int sf_read_head(const RqModel *m, const char *path, int *fd, SeqFileHdr *h, SeqFileExt *x, char **buf, size_t *bufn) {
-    // open path, read and check its header and tokens (version 2: and the kept state): *buf = an alloc_big of *bufn
-    // bytes (the header, the tokens at SF_ALIGN; version 2: the state at h->off_kv), *fd open; RQ_OK, else nothing left
-    // open or allocated
+static int sf_read_head(const RqModel *m, const char *path, int *fd, SeqFileHdr *h, SeqFileExt *x, SeqFileQ4e *q4, char **buf, size_t *bufn) {
     struct stat st;
     size_t bn = SF_ALIGN, hn = 0;
     int e = RQ_ERR_IO;
@@ -225,16 +262,18 @@ static int sf_read_head(const RqModel *m, const char *path, int *fd, SeqFileHdr 
     if (fstat(*fd, &st) || (uint64_t)st.st_size < SF_ALIGN || sf_io(*fd, 0, b, SF_ALIGN, 0)) goto fail;
     memcpy(h, b, sizeof(*h));
     memcpy(x, b + sizeof(*h), sizeof(*x));
-    if ((e = sf_check(m, h, x, (uint64_t)st.st_size)) != RQ_OK) goto fail;
-    if (h->version == SF_VERSION_H) hn = sf_round((uint64_t)x->dim * sizeof(float));
+    memcpy(q4, b + sizeof(*h) + sizeof(*x), sizeof(*q4));
+    if ((e = sf_check(m, h, x, q4, (uint64_t)st.st_size)) != RQ_OK) goto fail;
+    if (h->version == SF_VERSION_H || (h->version == SF_VERSION_Q4E && x->dim > 0)) hn = sf_round((uint64_t)x->dim * sizeof(float));
     else memset(x, 0, sizeof(*x));
+    if (h->version != SF_VERSION_Q4E) memset(q4, 0, sizeof(*q4));
     free_big(b, bn);
     bn = h->off_kv + hn;
     if (!(b = alloc_big(bn))) { e = RQ_ERR_NOMEM; goto fail; }
     e = RQ_ERR_IO;
     if (sf_io(*fd, 0, b, h->off_kv, 0) || (hn && sf_io(*fd, 0, b + h->off_kv, hn, x->off_h))) goto fail;
     e = RQ_ERR_MISMATCH;
-    if (sf_hash(h, x, (const int *)(b + SF_ALIGN), (const float *)(b + h->off_kv)) != h->hash) goto fail;
+    if (sf_hash(h, x, q4, (const int *)(b + SF_ALIGN), hn ? (const float *)(b + h->off_kv) : NULL) != h->hash) goto fail;
     *buf = b;
     *bufn = bn;
     return RQ_OK;
@@ -250,12 +289,15 @@ int rq_seq_save(const RqSeq *s, const char *path) {
     if (s->m && s->m->ink) return RQ_ERR_STATE; // (no file format for Inkling's conv histories: see rq_seq_load)
     SeqFileHdr h;
     SeqFileExt x;
-    sf_header(s, &h, &x);
-    size_t pl = strlen(path), hn = h.version == SF_VERSION_H ? sf_round((uint64_t)x.dim * sizeof(float)) : 0;
+    SeqFileQ4e q4;
+    sf_header(s, &h, &x, &q4);
+    size_t pl = strlen(path), hn = x.dim > 0 ? sf_round((uint64_t)x.dim * sizeof(float)) : 0;
+    uint64_t pn = q4.n_pools > 0 ? sf_round((uint64_t)h.n_attn * (uint64_t)q4.n_pools * (uint64_t)q4.idx_dim * sizeof(float)) : 0;
     char *tmp = malloc(pl + 5);
-    char *b = alloc_big(h.off_kv + hn); // (version 2: the state at h.off_kv, its padding zeros)
+    char *b = alloc_big(h.off_kv + hn);
+    char *pb = pn ? alloc_big(pn) : NULL;
     int e = RQ_ERR_NOMEM, fd = -1;
-    if (!tmp || !b) goto done;
+    if (!tmp || !b || (pn && !pb)) goto done;
     memcpy(tmp, path, pl);
     memcpy(tmp + pl, ".tmp", 5);
     e = RQ_ERR_IO;
@@ -267,12 +309,20 @@ int rq_seq_save(const RqSeq *s, const char *path) {
     if (ftruncate(fd, (off_t)h.file_bytes)) goto fail;
 #endif
     memcpy(b + SF_ALIGN, s->tokens, (size_t)s->len * sizeof(int));
-    if (hn) {
-        memcpy(b + h.off_kv, s->hprev, (size_t)x.dim * sizeof(float));
+    if (hn) memcpy(b + h.off_kv, s->hprev, (size_t)x.dim * sizeof(float));
+    if (h.version == SF_VERSION_H || h.version == SF_VERSION_Q4E)
         memcpy(b + sizeof(h), &x, sizeof(x));
-    }
-    h.hash = sf_hash(&h, &x, s->tokens, s->hprev);
+    if (h.version == SF_VERSION_Q4E)
+        memcpy(b + sizeof(h) + sizeof(x), &q4, sizeof(q4));
+    h.hash = sf_hash(&h, &x, &q4, s->tokens, hn ? s->hprev : NULL);
     memcpy(b, &h, sizeof(h));
+    if (pn && s->q4e_idx_pool) {
+        size_t cap_pools = (size_t)(s->cap / q4.kpool + 1);
+        size_t row_bytes = (size_t)q4.n_pools * (size_t)q4.idx_dim * sizeof(float);
+        for (int ai = 0; ai < h.n_attn; ai++)
+            memcpy(pb + (size_t)ai * row_bytes,
+                   s->q4e_idx_pool + (size_t)ai * cap_pools * (size_t)q4.idx_dim, row_bytes);
+    }
     SfJob j = { fd, 1, h.nblk, 0, 0, 0, (RqSeq *)s, &h, { 0 }, { 0 } };
     if (s->m->hy.on) { // the state, then the checkpoints by their lengths
         j.st[0] = s->ssm;
@@ -285,7 +335,8 @@ int rq_seq_save(const RqSeq *s, const char *path) {
         }
         j.nst = 1 + h.nck;
     }
-    if (sf_io(fd, 1, b, h.off_kv, 0) || (hn && sf_io(fd, 1, b + h.off_kv, hn, x.off_h))) goto fail;
+    if (sf_io(fd, 1, b, h.off_kv, 0) || (hn && sf_io(fd, 1, b + h.off_kv, hn, x.off_h)) ||
+        (pn && sf_io(fd, 1, pb, pn, q4.off_pool))) goto fail;
     rq_parallel(sf_worker, &j);
     if (j.err || fdatasync(fd)) goto fail;
 #if defined POSIX_FADV_DONTNEED
@@ -304,14 +355,16 @@ done:
     if (fd >= 0) close(fd);
     free(tmp);
     free_big(b, h.off_kv + hn);
+    free_big(pb, pn);
     return e;
 }
 
 long long rq_seq_save_bytes(const RqSeq *s) {
     SeqFileHdr h;
     SeqFileExt x;
+    SeqFileQ4e q4;
     if (!s || s->len < 1) return 0;
-    sf_header(s, &h, &x);
+    sf_header(s, &h, &x, &q4);
     return (long long)h.file_bytes;
 }
 
@@ -319,9 +372,10 @@ int rq_seq_file_info(const RqModel *m, const char *path, RqSeqFile *info, int **
     if (!m || !path || !info) return RQ_ERR_ARG;
     SeqFileHdr h;
     SeqFileExt x;
+    SeqFileQ4e q4;
     char *b;
     size_t bn;
-    int fd, e = sf_read_head(m, path, &fd, &h, &x, &b, &bn);
+    int fd, e = sf_read_head(m, path, &fd, &h, &x, &q4, &b, &bn);
     if (e != RQ_OK) return e;
     close(fd);
     memset(info, 0, sizeof(*info));
@@ -342,15 +396,13 @@ int rq_seq_file_info(const RqModel *m, const char *path, RqSeqFile *info, int **
 int rq_seq_load(RqSeq *dst, const char *path, int n) {
     if (!dst || !path || n < 0 || n > dst->cap) return RQ_ERR_ARG;
     const RqModel *m = dst->m;
-    // Inkling's sequence state is its KV cache, its tokens *and* every application's four conv histories (s->ink_conv);
-    // the file keeps the first two only, so a reload would decode on a state it never had: refused (gwenedeg serve's
-    // --kv-disk / --admit chunk refuse it too; this closes the public API)
     if (m && m->ink) return RQ_ERR_STATE;
     SeqFileHdr h;
     SeqFileExt x;
+    SeqFileQ4e q4;
     char *b;
     size_t bn;
-    int fd, e = sf_read_head(m, path, &fd, &h, &x, &b, &bn);
+    int fd, e = sf_read_head(m, path, &fd, &h, &x, &q4, &b, &bn);
     if (e != RQ_OK) return e;
     RqSeqFile f = { h.len, h.att, h.n_lin > 0, h.nck, { 0 }, (long long)h.file_bytes };
     memcpy(f.ck, h.ck, (size_t)h.nck * sizeof(int));
@@ -388,9 +440,30 @@ int rq_seq_load(RqSeq *dst, const char *path, int n) {
     seq_grow(dst, L);
     dst->rng = h.rng;
     dst->hvalid = L; // (an MTP view's: every row taken as final, internal.h)
-    if (h.version == SF_VERSION_H && L == h.len && dst->hprev) { // (the whole file: the kept state too; else none)
+    if ((h.version == SF_VERSION_H || h.version == SF_VERSION_Q4E) && x.dim > 0 && L == h.len && dst->hprev) {
         memcpy(dst->hprev, b + h.off_kv, (size_t)x.dim * sizeof(float));
         dst->hpos = x.hpos;
+    }
+    if (h.version == SF_VERSION_Q4E && q4.n_pools > 0 && L >= q4.kpool) {
+        int load_pools = L / q4.kpool;
+        if (load_pools > q4.n_pools) load_pools = q4.n_pools;
+        size_t cap_pools = (size_t)(dst->cap / q4.kpool + 1);
+        size_t pneed = (size_t)h.n_attn * cap_pools * (size_t)q4.idx_dim;
+        if (!dst->q4e_idx_pool || dst->q4e_idx_pool_n < pneed) {
+            free(dst->q4e_idx_pool);
+            dst->q4e_idx_pool = calloc(pneed ? pneed : 1, sizeof(float));
+            dst->q4e_idx_pool_n = dst->q4e_idx_pool ? pneed : 0;
+        }
+        uint64_t pn = sf_round((uint64_t)h.n_attn * (uint64_t)q4.n_pools * (uint64_t)q4.idx_dim * sizeof(float));
+        char *pb = dst->q4e_idx_pool ? alloc_big(pn) : NULL;
+        if (!dst->q4e_idx_pool || !pb) { e = RQ_ERR_NOMEM; free_big(pb, pn); goto done; }
+        if (sf_io(fd, 0, pb, pn, q4.off_pool)) { e = RQ_ERR_IO; free_big(pb, pn); goto done; }
+        size_t src_stride = (size_t)q4.n_pools * (size_t)q4.idx_dim * sizeof(float);
+        size_t copy_bytes = (size_t)load_pools * (size_t)q4.idx_dim * sizeof(float);
+        for (int ai = 0; ai < h.n_attn; ai++)
+            memcpy(dst->q4e_idx_pool + (size_t)ai * cap_pools * (size_t)q4.idx_dim,
+                   pb + (size_t)ai * src_stride, copy_bytes);
+        free_big(pb, pn);
     }
 done:
     if (e == RQ_ERR_IO) rq_seq_reset(dst);

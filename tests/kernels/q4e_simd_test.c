@@ -10,7 +10,7 @@
 #include <immintrin.h>
 
 // Minimal definitions matching internal.h so we can include kquants.h, iquants.h, q4e_kern.h standalone
-enum { GGML_F32 = 0, GGML_F16 = 1, GGML_Q5_0 = 6, GGML_Q5_1 = 7, GGML_Q8_0 = 8, GGML_I32 = 26, GGML_BF16 = 30 };
+enum { GGML_F32 = 0, GGML_F16 = 1, GGML_Q4_0 = 2, GGML_Q4_1 = 3, GGML_Q5_0 = 6, GGML_Q5_1 = 7, GGML_Q8_0 = 8, GGML_I32 = 26, GGML_BF16 = 30 };
 #define Q8_0_BLOCK 34
 
 static inline float bf16_f32(uint16_t h) {
@@ -46,6 +46,8 @@ static uint16_t f32_to_f16_simple(float f) {
 static size_t type_row_bytes(int type, int k) {
     switch (type) {
     case GGML_Q8_0:    return (size_t)(k / 32) * 34;
+    case GGML_Q4_0:    return (size_t)(k / 32) * 18;
+    case GGML_Q4_1:    return (size_t)(k / 32) * 20;
     case GGML_Q5_0:    return (size_t)(k / 32) * 22;
     case GGML_Q5_1:    return (size_t)(k / 32) * 24;
     case GGML_IQ4_NL:  return (size_t)(k / 32) * 18;
@@ -72,6 +74,28 @@ static void ref_dequant_row(int type, const uint8_t *row, int k, float *y) {
             const uint8_t *b = row + (size_t)g * 34;
             float d = fp16_to_f32(kq_u16(b));
             for (int j = 0; j < 32; j++) y[32 * g + j] = (float)(int8_t)b[2 + j] * d;
+        }
+        return;
+    }
+    if (type == GGML_Q4_0) {
+        for (int g = 0; g < k / 32; g++) {
+            const uint8_t *b = row + (size_t)g * 18;
+            float d = fp16_to_f32(kq_u16(b));
+            for (int j = 0; j < 16; j++) {
+                y[32 * g + j]      = (float)((b[2 + j] & 0x0f) - 8) * d;
+                y[32 * g + 16 + j] = (float)((b[2 + j] >> 4) - 8) * d;
+            }
+        }
+        return;
+    }
+    if (type == GGML_Q4_1) {
+        for (int g = 0; g < k / 32; g++) {
+            const uint8_t *b = row + (size_t)g * 20;
+            float d = fp16_to_f32(kq_u16(b)), m = fp16_to_f32(kq_u16(b + 2));
+            for (int j = 0; j < 16; j++) {
+                y[32 * g + j]      = (float)(b[4 + j] & 0x0f) * d + m;
+                y[32 * g + 16 + j] = (float)(b[4 + j] >> 4) * d + m;
+            }
         }
         return;
     }
@@ -113,13 +137,13 @@ static void fill_valid_row(int type, uint8_t *row, int k) {
     size_t rb = type_row_bytes(type, k);
     for (size_t i = 0; i < rb; i++) row[i] = (uint8_t)(rng_u32() & 0xff);
     // Replace all fp16 scale slots with clean finite scales in [-0.25, 0.25] (or positive [0.02, 0.25])
-    if (type == GGML_Q8_0 || type == GGML_Q5_0 || type == GGML_Q5_1 || type == GGML_IQ4_NL) {
+    if (type == GGML_Q8_0 || type == GGML_Q4_0 || type == GGML_Q4_1 || type == GGML_Q5_0 || type == GGML_Q5_1 || type == GGML_IQ4_NL) {
         size_t bsz = rb / (size_t)(k / 32);
         for (int g = 0; g < k / 32; g++) {
             uint8_t *b = row + (size_t)g * bsz;
             uint16_t d = f32_to_f16_simple(0.02f + 0.1f * ((float)(rng_u32() & 255) / 255.0f));
             memcpy(b, &d, 2);
-            if (type == GGML_Q5_1) {
+            if (type == GGML_Q5_1 || type == GGML_Q4_1) {
                 uint16_t m = f32_to_f16_simple(-0.1f + 0.2f * ((float)(rng_u32() & 255) / 255.0f));
                 memcpy(b + 2, &m, 2);
             }
@@ -150,7 +174,7 @@ static void fill_valid_row(int type, uint8_t *row, int k) {
 
 int main(void) {
     const struct { int type; const char *name; } types[] = {
-        { GGML_Q8_0, "Q8_0" }, { GGML_Q5_0, "Q5_0" }, { GGML_Q5_1, "Q5_1" }, { GGML_IQ4_NL, "IQ4_NL" },
+        { GGML_Q8_0, "Q8_0" }, { GGML_Q4_0, "Q4_0" }, { GGML_Q4_1, "Q4_1" }, { GGML_Q5_0, "Q5_0" }, { GGML_Q5_1, "Q5_1" }, { GGML_IQ4_NL, "IQ4_NL" },
         { GGML_Q2_K, "Q2_K" }, { GGML_Q3_K, "Q3_K" }, { GGML_Q4_K, "Q4_K" }, { GGML_Q5_K, "Q5_K" }, { GGML_Q6_K, "Q6_K" },
         { GGML_IQ1_S, "IQ1_S" }, { GGML_IQ1_M, "IQ1_M" },
         { GGML_IQ2_XXS, "IQ2_XXS" }, { GGML_IQ2_XS, "IQ2_XS" }, { GGML_IQ2_S, "IQ2_S" },

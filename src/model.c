@@ -48,6 +48,40 @@ void free_big(void *p, size_t n) {
 #endif
 }
 
+static int q4_0_from_blocks(int8_t *q, float *s, const uint8_t *blk, size_t nblk) {
+    // nblk GGUF Q4_0 blocks (18 bytes each: fp16 d + 16 nibble bytes) -> 32 * nblk int8 in [-8..7] + fp32 scales (lossless)
+    int ok = 1;
+    for (size_t i = 0; i < nblk; i++, blk += 18) {
+        uint16_t h;
+        memcpy(&h, blk, 2);
+        ok &= (h & 0x7c00) != 0x7c00;
+        s[i] = fp16_to_f32(h);
+        int8_t *dst = q + 32 * i;
+        for (int j = 0; j < 16; j++) {
+            dst[j]      = (int8_t)((blk[2 + j] & 0x0f) - 8);
+            dst[16 + j] = (int8_t)((blk[2 + j] >> 4) - 8);
+        }
+    }
+    return ok;
+}
+
+static int q4_1_to_f32(float *dst, const uint8_t *blk, size_t nblk) {
+    int ok = 1;
+    for (size_t i = 0; i < nblk; i++, blk += 20) {
+        uint16_t hd, hm;
+        memcpy(&hd, blk, 2);
+        memcpy(&hm, blk + 2, 2);
+        ok &= (hd & 0x7c00) != 0x7c00 && (hm & 0x7c00) != 0x7c00;
+        float d = fp16_to_f32(hd), m = fp16_to_f32(hm);
+        float *y = dst + 32 * i;
+        for (int j = 0; j < 16; j++) {
+            y[j]      = (float)(blk[4 + j] & 0x0f) * d + m;
+            y[16 + j] = (float)(blk[4 + j] >> 4) * d + m;
+        }
+    }
+    return ok;
+}
+
 static int q8_from_blocks(int8_t *q, float *s, const uint8_t *blk, size_t nblk) {
     // nblk GGUF Q8_0 blocks -> 32 * nblk int8 values + nblk fp32 scales (exact); 0 if a scale is
     // inf / NaN (a corrupt file)
@@ -117,7 +151,7 @@ static void bin_map_weights(RqModel *m, const char *path, LoadErr *e) {
 
 // ---------------------------------------------------------------------------- GGUF weights
 
-static int fp_type(int type) { return type == GGML_F32 || type == GGML_BF16; } // (stored as F32 rows: QuantizedTensor.f)
+static int fp_type(int type) { return type == GGML_F32 || type == GGML_F16 || type == GGML_BF16; } // (stored as F32 rows: QuantizedTensor.f)
 
 typedef struct { QuantizedTensor *t; int n, d, k; } PrepMat; // a role of prepare_weights: n matrices (d, k)
 #define PREP_MAX 80 // roles of prep_mats at most (13 + a banded classifier's bands, <= 64)
@@ -315,18 +349,19 @@ static void gguf_matrix(RqModel *m, QuantizedTensor *res, const char *name, int 
         trl_matrix(m, res, name, d, k, 0);
         return;
     }
-    if (type != GGML_Q8_0 && type != GGML_Q3_K && type != GGML_Q4_K && type != GGML_Q5_K && type != GGML_Q6_K &&
+    if (type != GGML_Q8_0 && type != GGML_Q4_0 && type != GGML_Q4_1 &&
+        type != GGML_Q3_K && type != GGML_Q4_K && type != GGML_Q5_K && type != GGML_Q6_K &&
         !iq_type((int)type) && !(f32 && fp_type((int)type))) {
-        char msg[260];
-        snprintf(msg, sizeof(msg), "tensor %%s has ggml type %u, need Q8_0 (8), Q2_K .. Q6_K (10 .. 14), IQ2_XXS (16), IQ2_XS (17), "
+        char msg[280];
+        snprintf(msg, sizeof(msg), "tensor %%s has ggml type %u, need Q4_0 (2), Q4_1 (3), Q8_0 (8), Q2_K .. Q6_K (10 .. 14), IQ2_XXS (16), IQ2_XS (17), "
                  "IQ3_XXS (18), IQ1_S (19), IQ4_NL (20), IQ3_S (21), IQ2_S (22), IQ4_XS (23), IQ1_M (29)%s or Q2_0 (42)", type,
-                 f32 ? ", F32 (0), BF16 (30)" : "");
+                 f32 ? ", F32 (0), F16 (1), BF16 (30)" : "");
         gguf_fail(g, msg, name);
     }
     res->b = gguf_weight(g, name, type, k, d);
     res->type = (int)type;
     // the repacked layouts: 16-row blocks, 256-column super-blocks (IQ4_NL, Q2_0: 64; activation groups of 32)
-    if (type != GGML_Q8_0 && !fp_type((int)type) && (d % KQ_ROWS || k % lq_unit((int)type) || GS != 32))
+    if (type != GGML_Q8_0 && type != GGML_Q4_0 && type != GGML_Q4_1 && !fp_type((int)type) && (d % KQ_ROWS || k % lq_unit((int)type) || GS != 32))
         gguf_fail(g, "tensor %s: K-quant / i-quant shape not supported (rows % 16, columns % 256; IQ4_NL / Q2_0: % 64)", name);
 }
 
@@ -345,7 +380,7 @@ static void gguf_matrices(RqModel *m, QuantizedTensor **dst, int L, const int *s
         char name[96];
         snprintf(name, sizeof(name), fmt, l0);
         gguf_matrix(m, &res[l], name, d, k, f32);
-        if (res[l].type != GGML_Q8_0 && !fp_type(res[l].type))
+        if (res[l].type != GGML_Q8_0 && res[l].type != GGML_Q4_0 && res[l].type != GGML_Q4_1 && !fp_type(res[l].type))
             m->kq = 1;
     }
 }
@@ -804,7 +839,8 @@ static int q4e_mat_opt(RqModel *m, QuantizedTensor *dst, const char *name, int d
         gguf_fail(g, msg, name);
     }
     int fp = fp_type((int)t->type);
-    if (!fp && t->type != GGML_Q8_0 && t->type != GGML_Q5_0 && t->type != GGML_Q5_1 &&
+    if (!fp && t->type != GGML_Q8_0 && t->type != GGML_Q4_0 && t->type != GGML_Q4_1 &&
+        t->type != GGML_Q5_0 && t->type != GGML_Q5_1 &&
         (t->type < GGML_Q2_K || t->type > GGML_Q6_K) && !iq_type((int)t->type)) {
         char msg[200];
         snprintf(msg, sizeof(msg), "tensor %%s has unsupported ggml type %u for qwen4exp", t->type);
@@ -1764,9 +1800,9 @@ static size_t prep_bytes(const QuantizedTensor *t, int d, int k, int pack) {
     size_t sz = (size_t)d * k + (size_t)d * (k / GS) * sizeof(float); // (generic kernels on GGUF Q8_0: q / s arrays)
     if (t->trl) // NariQ: the codes as in the file, TRL_PAD readable bytes after
         sz = trl_code_bytes(t->trl->bits, d, k) + TRL_PAD;
-    else if (fp_type(t->type)) // (the rows as in the file; BF16 widened)
+    else if (fp_type(t->type) || t->type == GGML_Q4_1) // (the rows as in the file; F16/BF16/Q4_1 widened to F32)
         sz = (size_t)d * k * sizeof(float);
-    else if (t->type != GGML_Q8_0) // Q2_K .. Q6_K, the i-quants (GGUF; d % 16 == 0, k % 256 == 0 checked)
+    else if (t->type != GGML_Q8_0 && t->type != GGML_Q4_0) // Q2_K .. Q6_K, the i-quants (GGUF; d % 16 == 0, k % 256 == 0 checked)
         sz = lq_size(t->type, d, k);
 #ifdef GWENEDEG_Q8X
     else if (pack)
@@ -1796,7 +1832,9 @@ static void prep_item_done(PrepJob *P, int j) {
         drop_cached(P->fd, P->base, t->b, trl_code_bytes(t->trl->bits, it->d, it->k));
     else if (t->b) {
         drop_cached(P->fd, P->base, t->b, t->type == GGML_F32 ? (size_t)it->d * it->k * sizeof(float)
-                                          : t->type == GGML_BF16 ? (size_t)it->d * it->k * sizeof(uint16_t)
+                                          : (t->type == GGML_BF16 || t->type == GGML_F16) ? (size_t)it->d * it->k * sizeof(uint16_t)
+                                          : t->type == GGML_Q4_0 ? (size_t)it->d * (it->k / 32) * 18
+                                          : t->type == GGML_Q4_1 ? (size_t)it->d * (it->k / 32) * 20
                                           : t->type != GGML_Q8_0 ? (size_t)it->d * (it->k / lq_unit(t->type)) * lq_block_bytes(t->type)
                                                                  : (size_t)it->d * (it->k / 32) * Q8_0_BLOCK);
     } else {
@@ -1847,17 +1885,24 @@ static void prepare_worker(void *arg, int tid, int nt) {
             prep_item_done(P, jj);
             continue;
         }
-        if (t->f) { // F32: the rows as they are; a value inf / NaN is a corrupt file (as a Q8_0 scale)
+        if (t->f) { // F32 / F16 / BF16 / Q4_1: widened to F32 rows; inf / NaN is a corrupt file
             float *dst = t->f + r0 * k;
-            if (t->type == GGML_BF16) { // BF16: read into the upper half of dst, widened in place (u16 << 16: exact;
-                // value i is read before it is written at 4 i, and 4 i + 4 <= 2 nr k + 2 (i + 1) for i < nr k - 1)
+            if (t->type == GGML_BF16 || t->type == GGML_F16) {
                 size_t n = nr * k;
                 uint16_t *src = (uint16_t *)dst + n;
                 read_at(fd, P->base, src, n * sizeof(uint16_t), t->b + r0 * k * sizeof(uint16_t));
-                for (size_t i = 0; i < n; i++) {
-                    uint32_t u = (uint32_t)src[i] << 16;
-                    memcpy(dst + i, &u, 4);
+                if (t->type == GGML_BF16) {
+                    for (size_t i = 0; i < n; i++) {
+                        uint32_t u = (uint32_t)src[i] << 16;
+                        memcpy(dst + i, &u, 4);
+                    }
+                } else {
+                    for (size_t i = 0; i < n; i++)
+                        dst[i] = fp16_to_f32(src[i]);
                 }
+            } else if (t->type == GGML_Q4_1) {
+                read_at(fd, P->base, bb, nr * ng * 20, t->b + r0 * ng * 20);
+                bad |= !q4_1_to_f32(dst, bb, nr * ng);
             } else
                 read_at(fd, P->base, dst, nr * k * sizeof(float), t->b + r0 * k * sizeof(float));
             for (size_t i = 0; i < nr * k; i++) {
@@ -1886,8 +1931,13 @@ static void prepare_worker(void *arg, int tid, int nt) {
         int8_t *q = pack ? qb : t->q + r0 * k;
         float *s = pack ? sb : t->s + r0 * ng;
         if (t->b) { // GGUF (GS == 32: one block per group)
-            read_at(fd, P->base, bb, nr * ng * Q8_0_BLOCK, t->b + r0 * ng * Q8_0_BLOCK);
-            bad |= !q8_from_blocks(q, s, bb, nr * ng);
+            if (t->type == GGML_Q4_0) {
+                read_at(fd, P->base, bb, nr * ng * 18, t->b + r0 * ng * 18);
+                bad |= !q4_0_from_blocks(q, s, bb, nr * ng);
+            } else {
+                read_at(fd, P->base, bb, nr * ng * Q8_0_BLOCK, t->b + r0 * ng * Q8_0_BLOCK);
+                bad |= !q8_from_blocks(q, s, bb, nr * ng);
+            }
         } else {
             read_at(fd, P->base, q, nr * k, t->q + r0 * k);
             read_at(fd, P->base, s, nr * ng * sizeof(float), t->s + r0 * ng);
@@ -1971,9 +2021,9 @@ static int prepare_weights(RqModel *m, int fd, int drop, LoadErr *e, char *warni
         if (t->trl) {
             t->trl->codes = w->packed + job[j].off;
             memset(t->trl->codes + trl_code_bytes(t->trl->bits, job[j].d, job[j].k), 0, TRL_PAD); // (read, never used)
-        } else if (fp_type(t->type))
+        } else if (fp_type(t->type) || t->type == GGML_Q4_1)
             t->f = (float *)(w->packed + job[j].off);
-        else if (t->type != GGML_Q8_0)
+        else if (t->type != GGML_Q8_0 && t->type != GGML_Q4_0)
             t->kp = w->packed + job[j].off;
 #ifdef GWENEDEG_Q8X
         else if (pack)

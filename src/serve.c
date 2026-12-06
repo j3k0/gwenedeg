@@ -1203,7 +1203,7 @@ static void usage(void) {
             "  --kv-disk <dir>     a disk tier for the KV cache: slots saved to <dir> when their tokens would be discarded\n"
             "                      (and at shutdown), loaded back when a prompt continues them (also after a restart);\n"
             "                      an SSD; one server per model and KV type (docs/server.md, \"KV cache on disk\")\n"
-            "  --kv-disk-max <GiB> the disk tier's size at most, default half the free space at the start\n"
+            "  --kv-disk-max <GiB> total disk-tier cap across --kv-disk (including unused other-model caches), default half the free space\n"
             "  --kv-disk-free <GiB> free space kept on --kv-disk's file system, default 5: checked every minute, the unused\n"
             "                      directories there (no server, no activity for 2 h) removed first, then the oldest saved\n"
             "                      sequences; room for one full session is kept whatever the free space\n"

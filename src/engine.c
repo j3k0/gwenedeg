@@ -1197,23 +1197,164 @@ static int dk_find(const Engine *e, int id) {
     return -1;
 }
 
+// Total bytes of all sibling <fingerprint>-<kv-type> directories under kv_disk (those with a regular lock file).
+static double dk_siblings_bytes(const Engine *e) {
+    const char *own = strrchr(e->dk_dir, '/');
+    own = own ? own + 1 : e->dk_dir;
+    DIR *d = opendir(e->o.kv_disk);
+    if (!d) return 0;
+    double bytes = 0;
+    char p[4096];
+    struct dirent *de;
+    struct stat st;
+    while ((de = readdir(d))) {
+        const char *s = de->d_name;
+        if (!dk_name(s) || !strcmp(s, own)) continue;
+        snprintf(p, sizeof(p), "%s/%s/lock", e->o.kv_disk, s);
+        if (lstat(p, &st) || !S_ISREG(st.st_mode)) continue;
+        snprintf(p, sizeof(p), "%s/%s", e->o.kv_disk, s);
+        bytes += dir_scan(p, 0, NULL);
+    }
+    closedir(d);
+    return bytes;
+}
+
+// Find the oldest evictable entry across unlocked sibling <fingerprint>-<kv-type> directories.
+// If best_file[0] is non-empty, it is "<id>.rqseq" inside best_dir; if empty, best_dir has only leftover files
+// (e.g. swap/) and no .rqseq entries and can be removed as a whole.
+static int dk_oldest_sibling(const Engine *e, char *best_dir, size_t dlen, char *best_file, size_t flen, double *out_mtime) {
+    const char *own = strrchr(e->dk_dir, '/');
+    own = own ? own + 1 : e->dk_dir;
+    DIR *d = opendir(e->o.kv_disk);
+    if (!d) return 0;
+    best_dir[0] = 0;
+    best_file[0] = 0;
+    double bt = 0;
+    int found = 0;
+    char p[4096], q[4096];
+    struct dirent *de;
+    struct stat st;
+    while ((de = readdir(d))) {
+        const char *s = de->d_name;
+        if (!dk_name(s) || !strcmp(s, own) || strlen(s) >= dlen) continue;
+        snprintf(p, sizeof(p), "%s/%s/lock", e->o.kv_disk, s);
+        if (lstat(p, &st) || !S_ISREG(st.st_mode)) continue;
+        int lk = open(p, O_RDWR | O_CLOEXEC);
+        if (lk < 0 || flock(lk, LOCK_EX | LOCK_NB)) {
+            if (lk >= 0) close(lk);
+            continue;
+        }
+        snprintf(p, sizeof(p), "%s/%s", e->o.kv_disk, s);
+        DIR *sd = opendir(p);
+        int has_seq = 0;
+        if (sd) {
+            struct dirent *sde;
+            while ((sde = readdir(sd))) {
+                const char *fn = sde->d_name;
+                size_t l = strlen(fn);
+                if (l <= 6 || strcmp(fn + l - 6, ".rqseq") || (l > 12 && !strcmp(fn + l - 12, ".draft.rqseq"))) continue;
+                if (l >= flen) continue;
+                snprintf(q, sizeof(q), "%s/%s", p, fn);
+                if (lstat(q, &st) || !S_ISREG(st.st_mode)) continue;
+                has_seq = 1;
+                double mt = (double)st.st_mtime;
+                if (!found || mt < bt) {
+                    found = 1;
+                    bt = mt;
+                    snprintf(best_dir, dlen, "%s", s);
+                    snprintf(best_file, flen, "%s", fn);
+                }
+            }
+            closedir(sd);
+        }
+        if (!has_seq) {
+            double newest = 0;
+            double b = dir_scan(p, 0, &newest);
+            if (b > 0 && (!found || newest < bt)) {
+                found = 1;
+                bt = newest;
+                snprintf(best_dir, dlen, "%s", s);
+                best_file[0] = 0;
+            }
+        }
+        close(lk);
+    }
+    closedir(d);
+    if (found && out_mtime) *out_mtime = bt;
+    return found;
+}
+
+// Evict one entry (or leftover non-.rqseq directory) from an unlocked sibling cache directory.
+static double dk_evict_sibling(Engine *e, const char *sdir, const char *sfile) {
+    char p[4096], q[4096];
+    snprintf(p, sizeof(p), "%s/%s/lock", e->o.kv_disk, sdir);
+    int lk = open(p, O_RDWR | O_CLOEXEC);
+    if (lk < 0 || flock(lk, LOCK_EX | LOCK_NB)) {
+        if (lk >= 0) close(lk);
+        return 0;
+    }
+    double freed = 0;
+    if (sfile[0]) {
+        struct stat st;
+        snprintf(p, sizeof(p), "%s/%s/%s", e->o.kv_disk, sdir, sfile);
+        if (!lstat(p, &st) && !unlink(p)) freed += (double)st.st_size;
+        size_t l = strlen(sfile);
+        if (l > 6 && !strcmp(sfile + l - 6, ".rqseq")) {
+            snprintf(q, sizeof(q), "%s/%s/%.*s.draft.rqseq", e->o.kv_disk, sdir, (int)(l - 6), sfile);
+            if (!lstat(q, &st) && !unlink(q)) freed += (double)st.st_size;
+        }
+        if (freed > 0)
+            fprintf(stderr, "gwenedeg serve: --kv-disk: evicted %s/%s (%.1f MB) for --kv-disk-max %.2f GiB\n",
+                    sdir, sfile, freed / 1e6, e->dk_max / 1073741824.0);
+    } else {
+        snprintf(p, sizeof(p), "%s/%s", e->o.kv_disk, sdir);
+        freed = dir_scan(p, 1, NULL);
+        if (freed > 0)
+            fprintf(stderr, "gwenedeg serve: --kv-disk: removed %s (%.1f MB) for --kv-disk-max %.2f GiB\n",
+                    sdir, freed / 1e6, e->dk_max / 1073741824.0);
+    }
+    close(lk);
+    return freed;
+}
+
 static int dk_fit(Engine *e, double need, int keep_id) {
-    // room for need more bytes (the budget, the file system's reserve): the least recently used entries removed (not
-    // keep_id) until it fits; 0 if it cannot
+    // room for need more bytes (the global --kv-disk-max budget across kv_disk, and the file system's reserve):
+    // least recently used entries across ours and unlocked sibling model directories removed (not keep_id) until it fits;
+    // 0 if it cannot
     // (--admit chunk: the budget kept free beyond the reserve for the swap files, sw_open)
     // (--kv-disk-free: the unused directories next to ours go first, dk_purge; below it, our files fit one session's room)
     double sw = e->sw_dir && e->o.kv_mem * 1073741824.0 > e->sw_bytes ? e->o.kv_mem * 1073741824.0 - e->sw_bytes : 0;
     dk_purge(e, need + e->dk_res + sw);
+    double now = rq_now(), wall = (double)time(NULL);
+    double sib = dk_siblings_bytes(e);
     for (;;) {
         double fr = dk_free(e);
-        if (e->dk_bytes + need <= e->dk_max && (fr < 0 || fr - need >= e->dk_res + sw ||
-                                                (e->dk_bytes + need <= e->dk_floor && fr - need >= DK_RESERVE + sw))) {
+        double total = (double)e->dk_bytes + sib;
+        int over_max = total + need > e->dk_max;
+        int low_free = fr >= 0 && fr - need < e->dk_res + sw &&
+                       !(e->dk_bytes + need <= e->dk_floor && fr - need >= DK_RESERVE + sw);
+        if (!over_max && !low_free) {
             if (fr >= 0 && fr - need < e->dk_res + sw && need > 0) dk_low(e, fr, "the disk tier keeps one session's room");
             return 1;
         }
         int v = -1;
         for (int k = 0; k < e->ndk; k++)
             if (e->dk[k].id != keep_id && (v < 0 || e->dk[k].used < e->dk[v].used)) v = k;
+        if (over_max && sib > 0) {
+            char sdir[256], sfile[256];
+            double sib_mt = 0;
+            if (dk_oldest_sibling(e, sdir, sizeof(sdir), sfile, sizeof(sfile), &sib_mt)) {
+                double own_mt = v >= 0 ? wall - (now - e->dk[v].used) : 0;
+                if (v < 0 || sib_mt <= own_mt) {
+                    double freed = dk_evict_sibling(e, sdir, sfile);
+                    if (freed > 0) {
+                        sib = sib > freed ? sib - freed : 0;
+                        continue;
+                    }
+                    sib = dk_siblings_bytes(e);
+                }
+            }
+        }
         if (v < 0) {
             if (fr >= 0 && fr - need < DK_RESERVE + sw && need > 0) dk_low(e, fr, "nothing saved (not even one session's room)");
             return 0;
@@ -1359,8 +1500,8 @@ static int dk_open(Engine *e, char *err, size_t errlen) {
     }
     closedir(dir);
     if (e->o.admit == ADMIT_CHUNK && sw_open(e, err, errlen)) return -1;
-    double fr = dk_free(e);
-    e->dk_max = e->o.kv_disk_max > 0 ? e->o.kv_disk_max * 1073741824.0 : fr >= 0 ? 0.5 * (fr + (double)e->dk_bytes) : 16.0 * 1073741824.0;
+    double fr = dk_free(e), sib = dk_siblings_bytes(e);
+    e->dk_max = e->o.kv_disk_max > 0 ? e->o.kv_disk_max * 1073741824.0 : fr >= 0 ? 0.5 * (fr + (double)e->dk_bytes + sib) : 16.0 * 1073741824.0;
     if (e->o.kv_disk_max <= 0 && e->dk_max < e->dk_floor) e->dk_max = e->dk_floor;
     if (e->o.kv_disk_max > 0 && e->dk_max < e->dk_floor)
         fprintf(stderr, "gwenedeg serve: --kv-disk-max %.2f GiB holds less than one full session (%.2f GiB at %d positions)\n", e->o.kv_disk_max,

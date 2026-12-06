@@ -473,7 +473,8 @@ def run_disk(a, t):
         log = tempfile.NamedTemporaryFile(prefix="gwenedeg-serve-disk-", suffix=".log", delete=False)
         p = subprocess.Popen([a.gwenedeg, "serve", a.model] + (base if b is None else b) + args, stderr=log, stdout=subprocess.DEVNULL, env=env)
         live(1)
-        for _ in range(1200 if mtp else 600):
+        end = time.time() + (120 if mtp else 60)  # (a deadline, not a count: the full suite's load slows the loop too)
+        while time.time() < end:
             text = open(log.name).read()
             m = re.search(r"listening on http://127\.0\.0\.1:(\d+)", text)
             if m:
@@ -483,6 +484,17 @@ def run_disk(a, t):
                 break
             time.sleep(0.05)
         return p, None, log.name
+
+    def up(args):
+        """start() where the test needs the server: none (exited, or not listening by the deadline) raises with its log"""
+        p, port, lg = start(args)
+        if port is None:
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+                live(-1)
+            raise RuntimeError(f"no server (exit {p.returncode}), its log {lg}: {open(lg).read()[-800:]}")
+        return p, port, lg
 
     def stop(p, logname):
         p.send_signal(signal.SIGTERM)
@@ -563,7 +575,7 @@ def run_disk(a, t):
     if mtp:  # the saved pairs (at rest: the view as long as the target, its kept state in its version 2 file) == a fresh lockstep run
         disk_lockstep(a, t, d, fs)
     # restart: the conversations come back from the files
-    p, port, lg = start(disk)
+    p, port, lg = up(disk)
     desc = open(lg).read()
     m = re.search(r"disk tier [^:]+: (\d+) saved sequence", desc)
     x3 = ask(port, X2, temperature=0.8, seed=7)
@@ -594,7 +606,7 @@ def run_disk(a, t):
             fh.write(bytes([b[0] ^ 1]))
     sub = os.path.dirname(os.path.join(d, fs[0])) if fs else d
     open(os.path.join(sub, "99.rqseq.tmp"), "wb").write(b"x" * 100)
-    p, port, lg = start(disk)
+    p, port, lg = up(disk)
     x4 = ask(port, X2, temperature=0.8, seed=7)
     rc, log3 = stop(p, lg)
     rep(rc == 0 and log3.count("removed") >= len(fs) and not os.path.exists(os.path.join(sub, "99.rqseq.tmp")) and x4 and
@@ -602,7 +614,7 @@ def run_disk(a, t):
         f"{x4['cached'] if x4 else '?'} cached, == the reference: {bool(x4) and x4['lp'] == rx2['lp']}")
     # a budget too small for any save: none, the requests served as without the tier
     shutil.rmtree(d, ignore_errors=True)
-    p, port, lg = start(["--kv-disk", d, "--kv-disk-min", "64", "--kv-disk-max", "0.0001"])
+    p, port, lg = up(["--kv-disk", d, "--kv-disk-min", "64", "--kv-disk-max", "0.0001"])
     x5, y5 = ask(port, X), ask(port, Y)
     x6 = ask(port, X2, temperature=0.8, seed=7)
     rc, log4 = stop(p, lg)

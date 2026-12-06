@@ -36,7 +36,8 @@ builds). Checks:
              a full queue gives 503 (code overloaded; --queue 4 waiting beyond the 4 running); a client that disconnects cancels its generation
              (stream and non-stream: the next request is served at once, logged as 499)
   fuzz       ~150 mutated / random requests on raw sockets: the server stays up
-  shutdown   SIGTERM: a clean exit (status 0)
+  shutdown   SIGTERM: a clean exit (status 0); POST /shutdown drains active requests, accepts new ones by
+             default until idle (or rejects them with accept_new:false), and exits cleanly
 With --tools (a Qwen3.5 / Qwen3.8 model; tests/check.py's q35 group runs it on Qwen3.5-0.8B Q8_0), the tool call group
 only (src/tools.c):
   tools      the prompt of each request (tools, a round trip with assistant tool_calls, tool results and reasoning_content
@@ -2433,6 +2434,7 @@ def main_groups(a, t):
         spec_mtp_after(a, t, logtext, dump)
     if not a.tools and not a.spec:
         run_auth(a, t, env, base)
+        run_http_shutdown(a, t, env, base)
     if a.verbose:
         print(logtext[-3000:])
     os.unlink(log.name)
@@ -2483,6 +2485,55 @@ def run_auth(a, t, env, base):
     q = subprocess.run([a.gwenedeg, "serve", a.model] + base, capture_output=True, env=dict(env, GWENEDEG_API_KEY=""), timeout=60)
     rep(q.returncode == 1 and b"GWENEDEG_API_KEY is empty" in q.stderr and b"listening" not in q.stderr, "auth/env_empty",
         f"exit status {q.returncode}: {q.stderr.decode(errors='replace').strip()[-120:]!r}")
+
+
+def run_http_shutdown(a, t, env, base):
+    """POST /shutdown: the atomic idle transition, with admission open by default and closed on request."""
+    for accept_new in (True, False):
+        log = tempfile.NamedTemporaryFile(prefix="gwenedeg-serve-drain-", suffix=".log", delete=False)
+        p = subprocess.Popen([a.gwenedeg, "serve", a.model] + base, stderr=log, stdout=subprocess.DEVNULL, env=env)
+        live(1)
+        port = None
+        for _ in range(600):
+            m = re.search(r"listening on http://127\.0\.0\.1:(\d+)", open(log.name).read())
+            if m:
+                port = int(m.group(1))
+                break
+            if p.poll() is not None:
+                break
+            time.sleep(0.05)
+        first_status = second_status = health_status = None
+        shutdown_status = None
+        try:
+            if port:
+                with cf.ThreadPoolExecutor(max_workers=1) as pool:
+                    first = pool.submit(chat, port, {"messages": [{"role": "user", "content": "Count from 1 to 100."}],
+                                                     "temperature": 0, "max_tokens": 128})
+                    for _ in range(200):
+                        health_status, health, _ = req(port, "GET", "/health")
+                        if health.get("running", 0) > 0:
+                            break
+                        time.sleep(0.01)
+                    body = {} if accept_new else {"accept_new": False}
+                    shutdown_status, shutdown, _ = req(port, "POST", "/shutdown", body)
+                    second_status, second, _ = chat(port, {"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 4})
+                    first_status, first_body, _ = first.result(timeout=120)
+                rc = p.wait(timeout=60)
+            else:
+                rc = p.poll()
+        except Exception:
+            p.kill()
+            rc = p.wait()
+            raise
+        finally:
+            live(-1)
+        logtext = open(log.name).read()
+        os.unlink(log.name)
+        expected = 200 if accept_new else 503
+        t.report(port is not None and shutdown_status == 202 and health_status == 200 and
+                 first_status == 200 and second_status == expected and rc == 0 and "gwenedeg serve: stopped" in logtext,
+                 "shutdown/http_accept_new" if accept_new else "shutdown/http_reject_new",
+                 f"health={health_status} shutdown={shutdown_status} first={first_status} second={second_status} rc={rc}")
 
 
 def run_all(a, t, port, ref, slow, logname):

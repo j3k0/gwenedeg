@@ -7,6 +7,14 @@ and the README can be updated without re-measuring anything.
 Numbers live in [README.md](README.md#headline-numbers) (current, one set) and [BENCHMARKS.md](BENCHMARKS.md) (every
 table, labelled with its release). Measurements and setups behind a figure are linked from each.
 
+## Unreleased
+
+- **`gwenedeg-meta` single-model supervisor:** live model switching through an OpenAI-compatible Python/
+  `aiohttp` control plane, streamed-response pinning, bounded startup and process cleanup, and a backend-held
+  OS lock that prevents two managed models from loading even across supervisor failure. `gwenedeg serve`
+  adds `POST /shutdown` with atomic idle draining and optional `accept_new` (default true). See
+  [meta/README.md](meta/README.md).
+
 ## v0.5 — 2026-12-05
 
 Major **Qwen4 (`qwen4exp`)** prefill and decode speedup across **all 17 quantized GGUF formats** on both **AVX-512 VNNI**

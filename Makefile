@@ -322,6 +322,10 @@ test:
 test-models:
 	@bash tests/run_tests.sh --models
 
+# Standalone supervisor tests (install first: python3 -m venv meta/.venv && meta/.venv/bin/pip install -e ./meta)
+meta-test:
+	PYTHONPATH=meta meta/.venv/bin/python -m unittest discover -s meta/tests -v
+
 bench: gwenedeg
 	scripts/bench_qwen3c.sh
 

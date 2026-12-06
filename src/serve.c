@@ -4,6 +4,7 @@
  *   POST /v1/chat/completions   (also /chat/completions)
  *   GET  /v1/models, /v1/models/{id}   (also /models)
  *   GET  /health, /v1/health
+ *   POST /shutdown: drain requests and exit (accept_new defaults to true until the server is idle)
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,6 +46,10 @@ typedef struct {
     long long created;
     unsigned long long seq; // request counter (ids, seeds)
     pthread_mutex_t mu;
+    pthread_cond_t cv;
+    // HTTP drain: active includes chat handlers still parsing / writing, not just the engine's queued + running jobs.
+    // The monitor and post_chat hold mu around the idle transition and admission, closing the last-request race.
+    int active, draining, drain_accept_new, drain_exit;
     // speculative decoding: a draft model loaded, the defaults of requests (SPEC_*, model / lookup guesses, tau, min match)
     int has_draft, spec_mode, spec_k, spec_lookup, spec_lmin;
     float spec_tau;
@@ -132,11 +137,15 @@ static void get_models(App *a, HttpConn *c, HttpReq *r, const char *id) {
 
 static void get_health(App *a, HttpConn *c, HttpReq *r) {
     int running = 0, queued = engine_queued(a->eng, &running);
+    pthread_mutex_lock(&a->mu);
+    int draining = a->draining, accept_new = a->drain_accept_new;
+    pthread_mutex_unlock(&a->mu);
     JBuf b = { 0 };
-    int st = http_shutting_down() ? 503 : 200;
+    int st = http_shutting_down() || draining ? 503 : 200;
     jb_printf(&b, "{\"status\": \"%s\", \"model\": ", st == 200 ? "ok" : "shutting down");
     jb_strz(&b, a->model_id);
     jb_printf(&b, ", \"running\": %d, \"queued\": %d", running, queued);
+    if (draining) jb_printf(&b, ", \"accept_new\": %s", accept_new ? "true" : "false");
     EngineMem em;
     if (engine_mem(a->eng, &em)) { // (--admit bound / chunk, GiB)
         const double G = 1073741824.0;
@@ -952,7 +961,7 @@ int serve_render(RqModel *m, const Js *body, RqTokens *out, int *thinking, char 
     return rc;
 }
 
-static void post_chat(App *a, HttpConn *c, HttpReq *r) {
+static void post_chat_run(App *a, HttpConn *c, HttpReq *r) {
     char err[300];
     if (a->verbose) fprintf(stderr, "[request] %s %s %.*s\n", r->peer, r->target, (int)(r->body_len < 65536 ? r->body_len : 65536), r->body ? r->body : "");
     JsDoc *doc = json_parse(r->body ? r->body : "", r->body_len, err, sizeof(err));
@@ -1025,6 +1034,76 @@ static void post_chat(App *a, HttpConn *c, HttpReq *r) {
     job_release(j);
 }
 
+static void post_chat(App *a, HttpConn *c, HttpReq *r) {
+    // Admission and the drain monitor's idle transition use the same mutex. Thus a request either enters
+    // before the transition (and is counted), or observes the closed gate; no request can slip in at zero.
+    pthread_mutex_lock(&a->mu);
+    int reject = http_shutting_down() || (a->draining && !a->drain_accept_new);
+    if (!reject) a->active++;
+    pthread_mutex_unlock(&a->mu);
+    if (reject) {
+        send_err(a, c, r, 503, "the server is shutting down", NULL, "shutting_down");
+        return;
+    }
+    post_chat_run(a, c, r);
+    pthread_mutex_lock(&a->mu);
+    a->active--;
+    pthread_cond_broadcast(&a->cv);
+    pthread_mutex_unlock(&a->mu);
+}
+
+static void post_shutdown(App *a, HttpConn *c, HttpReq *r) {
+    int accept_new = 1;
+    if (r->body_len) {
+        char err[300];
+        JsDoc *doc = json_parse(r->body, r->body_len, err, sizeof(err));
+        if (!doc) {
+            char msg[400];
+            snprintf(msg, sizeof(msg), "invalid JSON in the request body: %s", err);
+            send_err(a, c, r, 400, msg, NULL, "invalid_json");
+            return;
+        }
+        const Js *v = json_get(json_root(doc), "accept_new");
+        if (v && v->t != JS_FALSE && v->t != JS_TRUE) {
+            json_free(doc);
+            send_err(a, c, r, 400, "'accept_new' must be a boolean", "accept_new", NULL);
+            return;
+        }
+        if (v) accept_new = v->t == JS_TRUE;
+        json_free(doc);
+    }
+    pthread_mutex_lock(&a->mu);
+    // Repeated calls are idempotent, except that accept_new=false may tighten an earlier drain. It cannot
+    // be reopened: a switch that has stopped admission must not hang on new direct traffic indefinitely.
+    if (a->draining && !a->drain_accept_new) accept_new = 0;
+    a->draining = 1;
+    a->drain_accept_new = accept_new;
+    pthread_cond_broadcast(&a->cv);
+    pthread_mutex_unlock(&a->mu);
+    JBuf b = { 0 };
+    jb_printf(&b, "{\"status\": \"shutting down\", \"accept_new\": %s}", accept_new ? "true" : "false");
+    http_respond(c, r, 202, "application/json", b.p, b.n, NULL);
+    if (a->verbose) logline(a, r, 202, NULL, NULL);
+    jb_free(&b);
+}
+
+static void *drain_main(void *arg) {
+    App *a = arg;
+    pthread_mutex_lock(&a->mu);
+    for (;;) {
+        while (!a->draining && !a->drain_exit) pthread_cond_wait(&a->cv, &a->mu);
+        if (a->drain_exit || http_shutting_down()) break;
+        if (a->draining && !a->active) {
+            // Set the HTTP gate while still holding mu, before waking any would-be chat admission.
+            http_shutdown();
+            break;
+        }
+        pthread_cond_wait(&a->cv, &a->mu);
+    }
+    pthread_mutex_unlock(&a->mu);
+    return NULL;
+}
+
 // ------------------------------------------------------------------------------------------ routes
 
 static int auth_ok(App *a, HttpReq *r) {
@@ -1046,6 +1125,7 @@ static void handle(void *app, HttpConn *c, HttpReq *r) {
     int is_models = !strcmp(p, "/v1/models") || !strcmp(p, "/models");
     const char *model_id = !strncmp(p, "/v1/models/", 11) ? p + 11 : !strncmp(p, "/models/", 8) ? p + 8 : NULL;
     int is_chat = !strcmp(p, "/v1/chat/completions") || !strcmp(p, "/chat/completions");
+    int is_shutdown = !strcmp(p, "/shutdown");
     if (!is_health && !auth_ok(a, r)) {
         send_err(a, c, r, 401, "invalid or missing API key (Authorization: Bearer ...)", NULL, "invalid_api_key");
         return;
@@ -1053,9 +1133,10 @@ static void handle(void *app, HttpConn *c, HttpReq *r) {
     if (is_health && get) get_health(a, c, r);
     else if ((is_models || model_id) && get) get_models(a, c, r, model_id);
     else if (is_chat && post) post_chat(a, c, r);
-    else if (is_health || is_models || model_id || is_chat) {
+    else if (is_shutdown && post) post_shutdown(a, c, r);
+    else if (is_health || is_models || model_id || is_chat || is_shutdown) {
         char msg[128];
-        snprintf(msg, sizeof(msg), "method %s not allowed here (use %s)", r->method, is_chat ? "POST" : "GET");
+        snprintf(msg, sizeof(msg), "method %s not allowed here (use %s)", r->method, is_chat || is_shutdown ? "POST" : "GET");
         send_err(a, c, r, 405, msg, NULL, "method_not_allowed");
     } else {
         char msg[300];
@@ -1079,7 +1160,7 @@ static int num_arg(const char *v, int lo, int hi) {
 static void usage(void) {
     fprintf(stderr,
             "Usage:   gwenedeg serve <checkpoint> [options]\n"
-            "An OpenAI-compatible HTTP server (POST /v1/chat/completions, GET /v1/models, GET /health).\n"
+            "An OpenAI-compatible HTTP server (POST /v1/chat/completions, GET /v1/models, GET /health, POST /shutdown).\n"
             "Options:\n"
             "  --host <addr>       address to bind, default 127.0.0.1 (no TLS, no auth unless --api-key)\n"
             "  --port <int>        port, default 8080 (0: any free port)\n"
@@ -1282,6 +1363,7 @@ int serve_main(int argc, char **argv) {
     App a;
     memset(&a, 0, sizeof(a));
     pthread_mutex_init(&a.mu, NULL);
+    pthread_cond_init(&a.cv, NULL);
     a.m = m;
     rq_model_info(m, &a.info);
     if (a.info.inkling && (kv_disk || admit == ADMIT_CHUNK)) {
@@ -1379,6 +1461,16 @@ int serve_main(int argc, char **argv) {
     int bound = 0;
     int lfd = http_listen(&ho, &bound, err, sizeof(err));
     if (lfd < 0) { fprintf(stderr, "gwenedeg serve: %s\n", err); return 1; }
+    pthread_t drain_th;
+    if (pthread_create(&drain_th, NULL, drain_main, &a)) {
+        fprintf(stderr, "gwenedeg serve: cannot start the shutdown monitor\n");
+        close(lfd);
+        engine_stop(a.eng, 0);
+        engine_free(a.eng);
+        rq_model_free(dm);
+        rq_model_free(m);
+        return 1;
+    }
     char desc[1024];
     engine_describe(a.eng, desc, sizeof(desc));
     fprintf(stderr, "gwenedeg serve: %s as '%s' (context %d of %d, KV %s, activations per %d%s, %d threads, chat template %s, "
@@ -1398,6 +1490,11 @@ int serve_main(int argc, char **argv) {
     fprintf(stderr, "gwenedeg serve: listening on http://%s%s%s:%d\n", strchr(host, ':') ? "[" : "", host, strchr(host, ':') ? "]" : "", bound);
     fflush(stderr);
     http_run(lfd, &ho, handle, &a);
+    pthread_mutex_lock(&a.mu);
+    a.drain_exit = 1;
+    pthread_cond_broadcast(&a.cv);
+    pthread_mutex_unlock(&a.mu);
+    pthread_join(drain_th, NULL);
     fprintf(stderr, "gwenedeg serve: shutting down\n");
     engine_stop(a.eng, 10.0);
     if (!http_wait_conns(5.0)) {
@@ -1407,6 +1504,7 @@ int serve_main(int argc, char **argv) {
     engine_free(a.eng);
     rq_model_free(dm);
     rq_model_free(m);
+    pthread_cond_destroy(&a.cv);
     pthread_mutex_destroy(&a.mu);
     fprintf(stderr, "gwenedeg serve: stopped\n");
     return 0;

@@ -1,0 +1,28 @@
+[server]
+host = "127.0.0.1"
+port = 8420
+state_dir = "../.gwenedeg-meta"
+working_directory = ".."
+default_model = "qwen3-0.6b"
+startup_timeout = 1800
+# 0: wait indefinitely for in-flight work. If positive, SIGTERM is sent after this many seconds.
+drain_timeout = 0
+terminate_timeout = 15
+max_waiting = 64
+client_max_size = 4194304
+
+# Use --port 0. The supervisor discovers the actual loopback URL from gwenedeg's listening line,
+# avoiding the race of reserving a port and passing it to another process.
+[models."qwen3-0.6b"]
+command = [
+  "./gwenedeg", "serve", "models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf",
+  "--name", "qwen3-0.6b", "--host", "127.0.0.1", "--port", "0",
+  "--ctx", "8192", "--parallel", "4",
+]
+
+[models."qwen3-1.7b"]
+command = [
+  "./gwenedeg", "serve", "models/Qwen3-1.7B-GGUF/Qwen3-1.7B-Q8_0.gguf",
+  "--name", "qwen3-1.7b", "--host", "127.0.0.1", "--port", "0",
+  "--ctx", "16384", "--parallel", "4",
+]

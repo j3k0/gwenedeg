@@ -90,6 +90,16 @@ has `code: context_length_exceeded`), 401, 404, 405, 411 (chunked uploads), 413,
 down), 504. Not supported: tools with Qwen3's templates (400), `tool_choice` required / a named function, the legacy
 `functions`, images, `n > 1`, `json_object`, penalties (ignored).
 
+`POST /shutdown` starts a graceful process drain and returns 202. Its optional JSON body has
+`accept_new` (default `true`): while true, chat requests are still admitted until every request has finished
+(including parsing and writing the response), then admission closes atomically and the process exits. With
+`false`, new chat requests get 503 immediately while the active ones finish. Repeating the call is
+idempotent; `false` tightens an earlier drain and cannot subsequently be changed back to `true`. `/health`
+returns 503 with `status: "shutting down"` and `accept_new` during the drain. The endpoint uses the usual
+API-key authentication. SIGINT / SIGTERM keep the behavior below (queued requests rejected, bounded grace);
+the HTTP drain instead finishes queued requests too. [meta/README.md](../meta/README.md) documents the
+single-model live-switching supervisor built on this endpoint.
+
 - **Conversation**: rendered with Qwen3's template (the model's variant: [usage.md](usage.md#chat-templates-and-thinking)) in the CLI chat's form (`gwenedeg -m chat`), so a greedy
   request gives the same text as the CLI for the same messages (tested bitwise, also with a seed: the RNG
   draws as the CLI's chat does for a first turn). Earlier assistant messages lose their `<think>` block.

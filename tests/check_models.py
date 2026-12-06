@@ -955,7 +955,7 @@ def q35_bf16_run(a, d, tmp, texts):
     if os.path.exists(bad):
         p = run([a.gwenedeg, bad, "-n", "1", "-i", "hi"], 1)
         err = p.stderr.decode(errors="replace").strip()
-        ok = p.returncode == 1 and "tensor blk.0.ffn_gate.weight has ggml type 30, need Q8_0 (8)" in err and "BF16" not in err
+        ok = p.returncode == 1 and "tensor blk.0.ffn_gate.weight has ggml type 30, need Q4_0 (2), Q4_1 (3), Q8_0 (8)" in err and "BF16" not in err
         out.append((ok, "q35/synth/bad_bf16_role", f"BF16 ffn_gate refused (BF16 only for ssm_alpha / ssm_beta): exit status "
                     f"{p.returncode}: {err[-200:]!r}"))
     return out

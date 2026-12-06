@@ -418,7 +418,8 @@ def run_disk_watch(a, t):
     x, y = ask(X), ask(Y)  # (X saved: evicted)
     time.sleep(1)
     s1 = saved()
-    rep(len(own) == 1 and beat0 >= t0 - 2 and x and y and len(s1) >= 1 and all(os.path.isdir(q) for q in (stale, fresh, held, nolock, other)),
+    # (x / y / z: None if the request failed; "" is a reply: the ISTA-shaped MTP file thinks through all 8 tokens)
+    rep(len(own) == 1 and beat0 >= t0 - 2 and x is not None and y is not None and len(s1) >= 1 and all(os.path.isdir(q) for q in (stale, fresh, held, nolock, other)),
         "disk/watch_above", f"our directory {own}, its heartbeat at the start ({beat0 - t0:+.1f} s), {len(s1)} file(s) saved; nothing removed "
         "above --kv-disk-free")
     open(free, "w").write(str(3 * G))  # (below --kv-disk-free 5, above the 1 GiB reserve)
@@ -430,7 +431,7 @@ def run_disk_watch(a, t):
     room = float(m.group(1)) * G if m else 0
     used = sum(os.path.getsize(os.path.join(ownd, f)) for f in os.listdir(ownd) if f.endswith(".rqseq"))
     rep(not os.path.exists(stale) and all(os.path.isdir(q) for q in (fresh, held, nolock, other)) and
-        re.search(r"--kv-disk: \S*aaaaaaaaaaaaaaaa-q8-dot removed \(unused for 3\.0 h", text) and z and set(s2) - set(s1) and
+        re.search(r"--kv-disk: \S*aaaaaaaaaaaaaaaa-q8-dot removed \(unused for 3\.0 h", text) and z is not None and set(s2) - set(s1) and
         used <= room + 0.01 * G and "below --kv-disk-free 5.00 GiB; the disk tier keeps one session's room" in text, "disk/watch_purge",
         f"3 GiB free: the unused directory removed ({not os.path.exists(stale)}), the fresh, locked, lock-less and other ones kept; "
         f"our files {s1} -> {s2}: Y saved, {used / 1e6:.1f} MB within one session's room ({room / 1e6:.1f} MB)")

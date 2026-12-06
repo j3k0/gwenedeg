@@ -24,9 +24,11 @@ LDLIBS  += -lm -lpthread
 
 # the library modules (gwenedeg.h) and the CLI; each module is its own translation unit, all numeric code
 # of the forward passes is in forward.c (docs/library.md)
-LIB = model gguf forward tokenizer sampler chat threads spec seqfile
+# (json: model.c reads the loop adapter's JSON config since qwen4exp; without it here, every test program that links
+# only $(LIB) fails to link and make test stops before its first check)
+LIB = model gguf forward tokenizer sampler chat threads spec seqfile json
 # gwenedeg serve (an OpenAI-compatible HTTP server; serve.h): linked into the gwenedeg binary, not part of the library
-SRV = json constrain http engine serve tools chat_ink
+SRV = constrain http engine serve tools chat_ink
 HDR = $(wildcard src/*.h)
 Q8  = models/Qwen3-0.6B-q8.bin
 B   = build
@@ -76,22 +78,22 @@ $(B)/api_test-generic: tests/api_test.c src/gwenedeg.h $(LIB:%=$(B)/generic/%.o)
 api-test: $(B)/api_test $(B)/api_test-generic
 
 # gwenedeg serve's tool call parser and Python-style JSON (tests/tools_test.c; no model; make test runs it, group server)
-$(B)/tools_test: tests/tools_test.c src/serve.h src/json.h $(LIB:%=$(B)/native/%.o) $(B)/native/json.o $(B)/native/tools.o
-	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB:%=$(B)/native/%.o) $(B)/native/json.o $(B)/native/tools.o $(LDLIBS) -o $@
+$(B)/tools_test: tests/tools_test.c src/serve.h src/json.h $(LIB:%=$(B)/native/%.o) $(B)/native/tools.o
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB:%=$(B)/native/%.o) $(B)/native/tools.o $(LDLIBS) -o $@
 
 tools-test: $(B)/tools_test
 
 # Inkling-2's chat template renderer vs the jinja2 goldens (tests/ink_chat_test.c, tests/golden/inkling/chat_golden.json; no model)
-$(B)/ink_chat_test: tests/ink_chat_test.c src/serve.h src/json.h $(B)/native/json.o $(B)/native/tools.o $(B)/native/chat_ink.o $(LIB:%=$(B)/native/%.o)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB:%=$(B)/native/%.o) $(B)/native/json.o $(B)/native/tools.o $(B)/native/chat_ink.o $(LDLIBS) -o $@
+$(B)/ink_chat_test: tests/ink_chat_test.c src/serve.h src/json.h $(B)/native/tools.o $(B)/native/chat_ink.o $(LIB:%=$(B)/native/%.o)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB:%=$(B)/native/%.o) $(B)/native/tools.o $(B)/native/chat_ink.o $(LDLIBS) -o $@
 
 ink-chat-test: $(B)/ink_chat_test
 	$(B)/ink_chat_test tests/golden/inkling/chat_golden.json
 
 # the inkling2_loop loader on report-np.md's tiny GGUFs (skipped if absent), with generated negative cases
 # Inkling-2's reply parser (tests/ink_parse_test.c; a tokenizer-only model with the real vocabulary)
-$(B)/ink_parse_test: tests/ink_parse_test.c src/serve.h src/json.h $(LIB:%=$(B)/native/%.o) $(B)/native/json.o $(B)/native/tools.o $(B)/native/chat_ink.o $(B)/native/engine.o
-	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB:%=$(B)/native/%.o) $(B)/native/json.o $(B)/native/tools.o $(B)/native/chat_ink.o $(B)/native/engine.o $(B)/native/constrain.o $(LDLIBS) -o $@
+$(B)/ink_parse_test: tests/ink_parse_test.c src/serve.h src/json.h $(LIB:%=$(B)/native/%.o) $(B)/native/tools.o $(B)/native/chat_ink.o $(B)/native/engine.o
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB:%=$(B)/native/%.o) $(B)/native/tools.o $(B)/native/chat_ink.o $(B)/native/engine.o $(B)/native/constrain.o $(LDLIBS) -o $@
 
 ink-parse-test: $(B)/ink_parse_test
 	$(B)/ink_parse_test /var/tmp/inkedeg-tok/synth/ink-tok.gguf

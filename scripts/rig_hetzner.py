@@ -2,7 +2,7 @@
 """Rent a Hetzner server-auction box for scripts/rig_bench.py, run it, fetch the results, cancel the box.
 
   scripts/rig_hetzner.py find [--cpu REGEX]                      auction offers (AMD by default), cheapest first
-  scripts/rig_hetzner.py order NAME PRODUCT --cpu TEXT --max-hourly EUR --key-fp FP
+  scripts/rig_hetzner.py order NAME PRODUCT --cpu TEXT --max-hourly EUR --max-monthly EUR --key-fp FP [--dry-run]
   scripts/rig_hetzner.py wait NAME                               the order's own transaction -> server number, IP, billing
   scripts/rig_hetzner.py install NAME                            rescue -> Debian (installimage), reboot, packages
   scripts/rig_hetzner.py run NAME --rev SHA [--steps ...]        clone at SHA, start rig_bench.py (detached), return
@@ -14,8 +14,10 @@ Credentials: the Robot web-service user and password from an env file (--env, de
 /etc/hetzner.env: HETZNER_FOVEA_WEB_SERVICE_USER / _PASSWORD). They are never printed, logged, or sent to the box: the
 box only gets the SSH key whose fingerprint (Robot -> Key management) is passed to order.
 
-Safety: one state file per NAME (--state-dir), an exclusive lock around order and cancel, the order intent written
-before the POST and the transaction id right after it. The server number comes only from that transaction's own
+Safety: one state file per NAME (--state-dir) and one order per NAME (a used NAME is refused: pick a fresh one), one box
+at a time (an order is refused while another NAME's box is not cancelled, unless --allow-second), the prices checked with
+the IPv4 add-on included (hourly and the monthly cap: what a box costs if it cannot be cancelled at once), an exclusive
+lock around order and cancel, the order intent written before the POST and the transaction id right after it. The server number comes only from that transaction's own
 response; cancel refuses unless the server's number and IP still match it (never from a list: the account holds other
 servers), and unless fetch has checked the results (or --abandon-results). Python stdlib only.
 """
@@ -37,7 +39,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 API = "https://robot-ws.your-server.de"
 PKGS = "build-essential git cmake python3 python3-venv python3-numpy fio dmidecode rsync numactl"
-NEEDED = ["hw", "models", "build", "test", "gwenedeg", "serve", "llamacpp", "ikllama", "recipes"]
+NEEDED = ["hw", "models", "build", "smoke", "test", "gwenedeg", "serve", "llamacpp", "ikllama", "recipes"]
 
 
 def now():
@@ -129,28 +131,41 @@ def cmd_find(a):
 def cmd_order(a):
     lock = locked(a)  # noqa: F841 (held until exit)
     st = State(a, a.name)
-    if st.d.get("transaction_id") and not st.d.get("cancelled"):
-        sys.exit(f"{a.name}: an order exists ({st.d['transaction_id']}), not cancelled: refusing a second one")
-    if st.d.get("stage") == "ordering":
-        sys.exit(f"{a.name}: an earlier order attempt left no transaction id: check Robot's transactions by hand first")
+    if st.path.exists() and not a.dry_run:  # (a reused NAME would mix two boxes' numbers, IPs and cancel flags)
+        sys.exit(f"{a.name} was used before ({st.path}, stage {st.d.get('stage')}): one order per NAME, pick a fresh one")
+    live = [f.stem for f in Path(a.state_dir).glob("*.json")
+            if f.stem != a.name and (lambda d: d.get("transaction_id") and not d.get("cancelled")
+                                     and d.get("stage") not in ("order-failed", "order-cancelled-by-hetzner"))(json.loads(f.read_text()))]
+    if live and not a.allow_second:
+        sys.exit(f"not cancelled yet: {', '.join(live)}: one box at a time (--allow-second to override)")
     s, d = robot(a, "GET", f"/order/server_market/product/{a.product}")
     if s != 200:
         sys.exit(f"product {a.product}: {s} {d} (sold or gone: run find again)")
     p = d["product"]
     if a.cpu not in p["cpu"]:
         sys.exit(f"product {a.product} is a {p['cpu']}, not a {a.cpu}")
-    if float(p["price_hourly"]) > a.max_hourly or float(p["price_setup"] or 0) > 0:
-        sys.exit(f"product {a.product}: {p['price_hourly']} EUR/h, setup {p['price_setup']}: above --max-hourly {a.max_hourly} or a setup fee")
+    loc = p["datacenter"].split("-")[0]
+    ip4 = [pr for ad in p.get("orderable_addons") or [] if ad.get("id") == "primary_ipv4"
+           for pr in ad.get("prices", []) if pr.get("location") == loc]
+    if not ip4:
+        sys.exit(f"product {a.product}: no primary_ipv4 price for {loc}: cannot check the total")
+    hourly = float(p["price_hourly"]) + float(ip4[0]["price"]["hourly_net"])
+    monthly = float(p["price"]) + float(ip4[0]["price"]["net"])
+    setup = float(p["price_setup"] or 0) + float(ip4[0]["price_setup"]["net"] or 0)
+    if hourly > a.max_hourly or monthly > a.max_monthly or setup > 0:
+        sys.exit(f"product {a.product} + IPv4: {hourly:.4f} EUR/h, cap {monthly:.2f} EUR/month, setup {setup:.2f}: "
+                 f"above --max-hourly {a.max_hourly} / --max-monthly {a.max_monthly}, or a setup fee")
     order = {"product_id": str(a.product), "authorized_key[]": [a.key_fp], "addon[]": ["primary_ipv4"]}
     s, dry = robot(a, "POST", "/order/server_market/transaction", dict(order, test="true"))
     if s != 201:
         sys.exit(f"dry run refused: {s} {dry}")
-    print(f"product {p['id']}: {p['cpu']}, {p['memory_size']} GB, {p['hdd_text']}, {p['datacenter']}; "
-          f"{p['price_hourly']} EUR/h, cap {p['price']} EUR/mo, setup {p['price_setup']}")
+    print(f"product {p['id']}: {p['cpu']}, {p['memory_size']} GB, {p['hdd_text']}, {p['datacenter']}; with IPv4 "
+          f"{hourly:.4f} EUR/h, cap {monthly:.2f} EUR/month (the worst case if it cannot be cancelled at once), no setup fee")
     if a.dry_run:
         print(f"dry run accepted (transaction status {dry['transaction']['status']}): nothing ordered")
         return
-    st.save(stage="ordering", product=p, product_id=p["id"], dry_run=dry["transaction"].get("product"))
+    st.save(stage="ordering", product=p, product_id=p["id"], hourly_with_ipv4=hourly, monthly_cap_with_ipv4=monthly,
+            dry_run=dry["transaction"].get("product"))
     s, d = robot(a, "POST", "/order/server_market/transaction", order)  # the real order
     if s != 201:
         st.save(stage="order-failed", order_error={"status": s, "body": d})
@@ -185,8 +200,14 @@ def cmd_wait(a):
             reservation_possible=canc.get("reservation_possible"))
     print(f"server {num} {ip}: paid_until {srv.get('paid_until')}, earliest cancellation "
           f"{canc.get('earliest_cancellation_date')}")
-    if canc.get("earliest_cancellation_date") and canc["earliest_cancellation_date"] > datetime.now().strftime("%Y-%m-%d"):
-        print("WARNING: it cannot be cancelled today: the cost is then not hourly. Decide before running.")
+    if not canc.get("earliest_cancellation_date"):
+        st.save(cancel_today=None)
+        sys.exit(f"WARNING: no earliest cancellation date ({s2}): the billing is unknown. No second box without JC's go.")
+    if canc["earliest_cancellation_date"] > datetime.now(timezone.utc).strftime("%Y-%m-%d"):
+        st.save(cancel_today=False)
+        sys.exit("WARNING: it cannot be cancelled today: the cost is then not hourly (up to the monthly cap). "
+                 "No second box without JC's go.")
+    st.save(cancel_today=True)
 
 
 def cmd_install(a):
@@ -312,7 +333,9 @@ def main():
     p.add_argument("name")
     p.add_argument("product", type=int)
     p.add_argument("--cpu", required=True, help="text the product's CPU must contain (e.g. 'Ryzen 7 7700')")
-    p.add_argument("--max-hourly", type=float, required=True)
+    p.add_argument("--max-hourly", type=float, required=True, help="EUR/h, the IPv4 add-on included")
+    p.add_argument("--max-monthly", type=float, required=True, help="EUR/month cap, the IPv4 add-on included")
+    p.add_argument("--allow-second", action="store_true", help="order while another box is not cancelled")
     p.add_argument("--key-fp", required=True, help="MD5 fingerprint of an SSH key stored in Robot")
     p.add_argument("--dry-run", action="store_true", help="the checks and Robot's test=true order only")
     p = sub.add_parser("wait")

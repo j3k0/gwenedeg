@@ -12,14 +12,17 @@ Steps (in this order; a step whose DIR/<step>.json exists is skipped unless --fo
             all threads; disk sequential 1 MiB and random 4 KiB reads (fio, direct I/O, a scratch file next to models/)
   models    scripts/download_models.py rig (~96 GB of pinned, checksummed files)
   build     make clean, make gwenedeg gwenedeg-generic (the warnings counted), make q4e-simd-test (every N/N line)
-  test      make test (needs models/Qwen3-0.6B-q8.bin, the qwen3.c export: copy it in), then tests/run_tests.sh --models
-            on the 3.5-4b-q8 and 3.8-27b-q4km tags
+  smoke     gwenedeg serve on Qwen4 IQ4_XS, thinking off, whole greedy outputs compared: API key (401 without it), two
+            requests in the same passes (the overlap checked: -v's "2 running", the decode intervals) == each alone, SSE,
+            a tool call, prefix reuse == the first answer, --kv-disk eviction and restore == the uninterrupted answer.
+            A failure is a finding: recorded, the sweep goes on
+  test      make test (models/Qwen3-0.6B-q8.bin: exported by the models step; missing = an error, never a skip), then
+            tests/run_tests.sh --models on the 3.5-4b-q8 and 3.8-27b-q4km tags
   gwenedeg  the CLI on every model: a ~512-token prompt + 128 tokens (the line next to llama-bench's pp512 / tg128), the
             model's prefill lengths, MTP decoding at long context; Qwen4 also cold (page cache dropped: weights and the
             SSD-paged Engram read from disk) before the warm runs. Greedy, chat template, thinking off, -b 512
-  serve     gwenedeg serve on Qwen4 IQ4_XS: API key (401 without it), 2 parallel requests, SSE streaming, a tool call,
-            prefix reuse (cache_n), --kv-disk eviction; then Qwen3.8-27B IQ3_S under scripts/s9c_bench.py --short
-            (1 client and 4 at once, thinking on and off) with the production server arguments
+  serve     Qwen3.8-27B IQ3_S under scripts/s9c_bench.py --short (1 client and 4 at once, thinking on and off) with the
+            production server arguments
   llamacpp  llama.cpp at a pinned commit (cmake, GGML_NATIVE): llama-bench -p 512 -n 128 on every model
   ikllama   ik_llama.cpp at a pinned commit: the same, with run-time repacking (-rtr 1)
   recipes   recipes.json (CPU family / RAM tier -> model, quant, context, measured tok/s, the commands) + summary.md
@@ -46,7 +49,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 MODELS = ROOT / "models"
-STEPS = ["hw", "models", "build", "test", "gwenedeg", "serve", "llamacpp", "ikllama", "recipes"]
+STEPS = ["hw", "models", "build", "smoke", "test", "gwenedeg", "serve", "llamacpp", "ikllama", "recipes"]
 
 # tag: (download set, file under models/, profile)
 RIG_MODELS = {
@@ -354,17 +357,33 @@ def http(port, path, body=None, key=None, stream=False, timeout=600):
         return e.code, None
 
 
+def full_output(r):
+    """A response's whole output (content, reasoning, tool calls): what the bit-for-bit comparisons compare."""
+    m = ((r or {}).get("choices") or [{}])[0].get("message") or {}
+    if not m:
+        return None
+    return json.dumps([m.get("content"), m.get("reasoning_content"), m.get("tool_calls")], sort_keys=True)
+
+
+RUNNING = re.compile(r"\[engine\] job -> slot \d+: .*?, (\d+) running")
+
+
 def serve_smoke(model, draft=("--draft", "mtp", "-G", "6", "--tau", "0.5")):
+    """gwenedeg serve's features on one file (qwen4exp: the nseg > 1 pass and --kv-disk format 3 on the real model).
+    Every comparison is of whole greedy outputs, thinking off (an empty thinking-only reply would compare as equal)."""
     port, key = 18193, "rig-" + os.urandom(6).hex()
     kvdisk = tempfile.mkdtemp(prefix="gw_rig_kvdisk_", dir="/var/tmp")
     cmd = [str(ROOT / "gwenedeg"), "serve", str(model), "--host", "127.0.0.1", "--port", str(port), "--ctx", "16384",
-           "-k", "q8-dot", *draft, "--parallel", "2", "--slots", "2",
+           "-k", "q8-dot", *draft, "--parallel", "2", "--slots", "2", "-v",
            "--admit", "bound", "--kv-disk", kvdisk, "--kv-disk-min", "16", "--page-cache", "keep"]
     env = dict(os.environ, OMP_NUM_THREADS=str(THREADS), GWENEDEG_API_KEY=key)
-    log = open(OUT / "logs" / "serve-smoke.log", "w")
+    log_path = OUT / "logs" / "serve-smoke.log"
+    log = open(log_path, "w")
     srv = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
     res = {"cmd": cmdline(cmd, {"OMP_NUM_THREADS": str(THREADS), "GWENEDEG_API_KEY": "..."})}
-    q = lambda c, n=24: {"messages": [{"role": "user", "content": c}], "max_tokens": n, "temperature": 0}
+    q = lambda c, n=24: {"messages": [{"role": "user", "content": c}], "max_tokens": n, "temperature": 0,
+                         "chat_template_kwargs": {"enable_thinking": False}}
+    chat = lambda body: http(port, "/v1/chat/completions", body, key)
     try:
         for _ in range(1200):
             if srv.poll() is not None:
@@ -376,21 +395,40 @@ def serve_smoke(model, draft=("--draft", "mtp", "-G", "6", "--tau", "0.5")):
                 pass
             time.sleep(0.5)
         res["no_key_status"] = http(port, "/v1/chat/completions", q("Hi"))[0]
+
+        # two requests in the same passes, then each alone: the same outputs (qwen4exp: nseg > 1 vs 1). Long answers,
+        # so that the second is admitted while the first decodes; the overlap is checked, not assumed: the server's -v
+        # admission line ("N running") and the two decode intervals (client receipt time - predicted_ms)
+        pq = [q("Explain in detail how a hash table works, with an example.", 64),
+              q("Explain in detail how a B-tree works, with an example.", 64)]
+        log.flush()
+        off = log_path.stat().st_size
+
+        def timed(body):
+            st, r = chat(body)
+            return st, r, time.time()
         with cf.ThreadPoolExecutor(2) as ex:
-            f1 = ex.submit(http, port, "/v1/chat/completions", q("Define a hash table in one sentence."), key)
-            f2 = ex.submit(http, port, "/v1/chat/completions", q("Define a B-tree in one sentence."), key)
-            (s1, r1), (s2, r2) = f1.result(), f2.result()
-        res["parallel2"] = s1 == 200 and s2 == 200 and bool(r1["choices"]) and bool(r2["choices"])
-        content = lambda r: (r or {}).get("choices", [{}])[0].get("message", {}).get("content")
-        # the same two requests alone (greedy): == their answers in the shared pass (qwen4exp: nseg > 1)
-        a1 = http(port, "/v1/chat/completions", q("Define a hash table in one sentence."), key)[1]
-        a2 = http(port, "/v1/chat/completions", q("Define a B-tree in one sentence."), key)[1]
-        res["parallel2_same_as_alone"] = content(r1) is not None and content(r1) == content(a1) and content(r2) == content(a2)
+            (s1, r1, e1), (s2, r2, e2) = [f.result() for f in [ex.submit(timed, b) for b in pq]]
+        time.sleep(0.5)
+        with open(log_path, errors="replace") as f:
+            f.seek(off)
+            running = [int(n) for n in RUNNING.findall(f.read())]
+        res["parallel2"] = s1 == 200 and s2 == 200 and bool(full_output(r1)) and bool(full_output(r2))
+        dec = [(e - r["timings"]["predicted_ms"] / 1e3, e) for r, e in ((r1, e1), (r2, e2)) if r and r.get("timings")]
+        overlap = max(0.0, min(d[1] for d in dec) - max(d[0] for d in dec)) if len(dec) == 2 else 0.0
+        res["parallel2_running_at_admission"] = running
+        res["parallel2_decode_overlap_s"] = round(overlap, 2)
+        res["parallel2_gen_tokens"] = [(r or {}).get("timings", {}).get("predicted_n") for r in (r1, r2)]
+        overlapped = max(running, default=0) >= 2 and overlap > 0
+        a1, a2 = chat(pq[0])[1], chat(pq[1])[1]
+        same = full_output(r1) is not None and full_output(r1) == full_output(a1) and full_output(r2) == full_output(a2)
+        res["parallel2_same_as_alone"] = same if overlapped else "not overlapped"
+
         long_q = q(prompt(3000) + "\nName one function above.", 16)
-        s, r0 = http(port, "/v1/chat/completions", long_q, key)
-        s, r = http(port, "/v1/chat/completions", long_q, key)
+        s, r0 = chat(long_q)
+        s, r = chat(long_q)
         res["prefix_reuse_cache_n"] = (r or {}).get("timings", {}).get("cache_n")
-        answer = lambda r: (r or {}).get("choices", [{}])[0].get("message", {}).get("content")
+        res["prefix_reuse_same_answer"] = full_output(r0) is not None and full_output(r) == full_output(r0)
         body = dict(q("Count from 1 to 10.", 32), stream=True)
         s, txt = http(port, "/v1/chat/completions", body, key, stream=True)
         res["stream_chunks"] = txt.count("data: {") if txt else 0
@@ -398,19 +436,19 @@ def serve_smoke(model, draft=("--draft", "mtp", "-G", "6", "--tau", "0.5")):
         tool = dict(q("What is the weather in Paris?", 96), tools=[{"type": "function", "function": {
             "name": "get_weather", "description": "Get the current weather for a city",
             "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}])
-        s, r = http(port, "/v1/chat/completions", tool, key)
+        s, r = chat(tool)
         res["tool_call"] = bool(r and r["choices"][0]["message"].get("tool_calls"))
         for i in range(3):  # more conversations than slots: evictions save to --kv-disk
-            http(port, "/v1/chat/completions", q(prompt(400 + 100 * i) + "\nOne word.", 4), key)
+            chat(q(prompt(400 + 100 * i) + "\nOne word.", 4))
         res["kv_disk_files"] = sum(len([f for f in fs if not f.endswith(".tmp")]) for _, _, fs in os.walk(kvdisk))
-        s, r = http(port, "/v1/chat/completions", long_q, key)  # evicted by now: its prefix comes back from --kv-disk
+        s, r = chat(long_q)  # evicted by now: its prefix comes back from --kv-disk, then the same decoding
         res["kv_disk_restore_cache_n"] = (r or {}).get("timings", {}).get("cache_n")
-        res["kv_disk_restore_same_answer"] = answer(r) is not None and answer(r) == answer(r0)
-        res["ok"] = (res["no_key_status"] == 401 and res["parallel2"] and res["parallel2_same_as_alone"]
-                     and (res["prefix_reuse_cache_n"] or 0) > 0
+        res["kv_disk_restore_same_answer"] = full_output(r0) is not None and full_output(r) == full_output(r0)
+        res["ok"] = (res["no_key_status"] == 401 and res["parallel2"] and res["parallel2_same_as_alone"] is True
+                     and (res["prefix_reuse_cache_n"] or 0) > 0 and res["prefix_reuse_same_answer"]
                      and res["stream_done"] and res["tool_call"] and res["kv_disk_files"] > 0
                      and (res["kv_disk_restore_cache_n"] or 0) > 0 and res["kv_disk_restore_same_answer"])
-    except Exception as e:  # noqa: BLE001 (record whatever broke)
+    except Exception as e:  # noqa: BLE001 (record whatever broke: a finding, the sweep goes on)
         res["error"] = str(e)[:500]
     finally:
         srv.terminate()
@@ -423,11 +461,16 @@ def serve_smoke(model, draft=("--draft", "mtp", "-G", "6", "--tau", "0.5")):
     return res
 
 
+def step_smoke(a):
+    pm = present_models(a.models)
+    if "qwen4-35b-iq4xs" not in pm:
+        return {"skipped": "qwen4-35b-iq4xs not selected or not downloaded"}
+    return {"qwen4_smoke": serve_smoke(MODELS / pm["qwen4-35b-iq4xs"][1])}
+
+
 def step_serve(a):
     res = {}
     pm = present_models(a.models)
-    if "qwen4-35b-iq4xs" in pm:
-        res["qwen4_smoke"] = serve_smoke(MODELS / pm["qwen4-35b-iq4xs"][1])
     if "qwen38-27b-iq3s" in pm:
         js = OUT / "serve-27b-short.json"
         rc, out, err, dt = run([sys.executable, "scripts/s9c_bench.py", "--model", str(MODELS / pm["qwen38-27b-iq3s"][1]),
@@ -520,7 +563,7 @@ def step_recipes(a):
     out = {"hw": {k: hw.get(k) for k in ["cpu_model", "cpu_family", "isa", "cores", "threads", "ram_gib", "dimms", "bw_gbs", "disk"]},
            "build": {k: build.get(k) for k in ["git_rev", "cc", "warnings", "q4e_simd"]},
            "tests": {k: v.get("rc", v.get("skipped")) for k, v in (load("test") or {}).items() if isinstance(v, dict)},
-           "serve": serve, "recipes": rec}
+           "smoke": load("smoke") or {}, "serve": serve, "recipes": rec}
     (OUT / "recipes.json").write_text(json.dumps(out, indent=1) + "\n")
     lines = [f"# {hw.get('cpu_model')} ({hw.get('cpu_family')}, {hw.get('isa')}), {hw.get('cores')} cores, "
              f"{hw.get('ram_gib')} GiB", "", f"gwenedeg `{build.get('git_rev')}`, {THREADS} threads, {now()}; read "
@@ -569,8 +612,8 @@ def main():
             continue
         print(f"[{s}] {now()} ...", flush=True)
         t0 = time.time()
-        fn = {"hw": step_hw, "models": step_models, "build": step_build, "test": step_test, "gwenedeg": step_gwenedeg,
-              "serve": step_serve, "recipes": step_recipes}.get(s)
+        fn = {"hw": step_hw, "models": step_models, "build": step_build, "smoke": step_smoke, "test": step_test,
+              "gwenedeg": step_gwenedeg, "serve": step_serve, "recipes": step_recipes}.get(s)
         data = fn(a) if fn else step_engine(a, s)
         data["step_seconds"] = round(time.time() - t0)
         save(s, data)

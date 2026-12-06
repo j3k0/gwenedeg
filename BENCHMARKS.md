@@ -812,6 +812,14 @@ logits`, mynah-slm `ppl` per window file; ~10 min, mostly mynah-slm).
 
 ## Methodology
 
+- **Rented rigs** (one CPU family per box, the recipe entries): `scripts/rig_bench.py --out bench/rigs/NAME` as root on
+  the box, from a clone at the measured commit. It records the hardware (DIMMs, read bandwidth at 1 / 4 / 8 / all
+  threads, disk sequential and 4 KiB random reads), the build (warnings, `make q4e-simd-test`), `make test`, the CLI on
+  every file of the `rig` download group (a ~512-token prompt + 128 tokens next to llama-bench's pp512 / tg128, the
+  prefill lengths above, MTP at 98K / 128K; Qwen4 also cold, the page cache dropped), the server checks, llama.cpp and
+  ik_llama.cpp at pinned commits on the same files, and `recipes.json` / `summary.md`. Every command and its output are
+  in `logs/`; warm cells are the best of 2 (all runs kept). gwenedeg has no ignore-EOS: the 128-token line asks for a
+  long answer and records what it generated.
 - **[timing] line** (gwenedeg and the qwen3.c build): `prompt: N tok in X s` = prefill, from after
   tokenization to the logits of the last prompt token and the first sampled token (time to first
   token without load and tokenization); `generated: M tok` = the following M decode steps. mynah-slm

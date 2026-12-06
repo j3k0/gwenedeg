@@ -158,6 +158,22 @@ SETS = {
     "3.8-27b-q3km": ("unsloth/Qwen3.8-27B-GGUF", "4a03c640833598c0fb5ddd11e846135e906eb764", "Qwen3.8-27B-GGUF", [
         ("Qwen3.8-27B-Q3_K_M.gguf", 13818690528, "sha256", "7f3b845b563888ec3abc269474cf744bf703a7ce8766dbb7f696c63975facfd7"),
     ]),
+    # ISTA-DASLab's GSQ-RCO IQ3_S mix of Qwen3.8-27B with its MTP block (blk.64): the file of the llama.cpp / ik_llama.cpp
+    # comparisons and the production server (BENCHMARKS.md), 12.1 GB, 11.29 GiB of weights
+    "3.8-27b-iq3s-mtp": ("ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF", "d562806dbafae37109975e970aae91b43e73b440",
+                         "Qwen3.8-27B-GSQ-RCO-GGUF", [
+        ("Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf", 12120016960, "sha256", "58fd826723939933dc86f45b7fe04545cbc2de1c70f6fe2cdd3858c87a98c12f"),
+    ]),
+    # Qwen4-35B-A3B (qwen4exp, docs/models.md), Unsloth's 2-shard GGUFs: shard 1 the trunk (RAM), shard 2 the 11.5 GB
+    # IQ4_NL Engram table (SSD-paged), the same file in both quants (download one, hard-link it into the other's directory)
+    "q4e-35b-iq4xs": ("unsloth/Qwen4-35B-A3B-GGUF", "85a51187d937d87d799be9a10fa30732ee31432c", "Qwen4-35B-A3B-GGUF", [
+        ("UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", 20516282464, "sha256", "513d029c8c267ee07c9d6742dd9958629bb73d4046604524ce3a6734b813120c"),
+        ("UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf", 11520258240, "sha256", "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
+    ]),
+    "q4e-35b-iq3xxs": ("unsloth/Qwen4-35B-A3B-GGUF", "85a51187d937d87d799be9a10fa30732ee31432c", "Qwen4-35B-A3B-GGUF", [
+        ("UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", 17214963808, "sha256", "5dd9d1b30830d9573649aa1d2d2e5a6533e2f6c8eba27bd6e042c6a2adb50ecb"),
+        ("UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf", 11520258240, "sha256", "419b93856e79a6f2338160d98d3b6b75042c57786af92c3010405b7b808dc4b4"),
+    ]),
     # Underdog Saluki 27B 1.0: Qwen3.8-27B (qwen35, 64 layers, no MTP block) as ISTA-DASLab's GSQ-RCO mix, retuned for
     # tool calling, 7.9 GB: Q2_K / IQ1_S / IQ1_M / IQ2_XXS / IQ2_XS / IQ2_S / IQ3_XXS / IQ3_S / IQ4_XS / Q4_K matrices
     # (IQ1_M token_embd, IQ3_S output), Q8_0 ssm_alpha / ssm_beta (src/iquants.h). Text only (the mmproj files: not used)
@@ -180,6 +196,9 @@ GROUPS = {
     "family": ["q5km", "1.7b-q8", "1.7b-q4km", "1.7b-hf", "4b-q4km", "4b-q8", "4b-2507i-q4km", "8b-q4km"],
     "qwen35": ["3.5-0.8b-hf", "3.5-0.8b-q8", "3.5-0.8b-q4km", "3.5-0.8b-q3km"],
     "qwen35-4b": ["3.5-4b-q8", "3.5-4b-hf"],
+    # scripts/rig_bench.py's models (~86 GB): make test's GGUFs, the small models, both 27B files, both Qwen4 quants
+    "rig": ["q8gguf", "q4km", "3.5-0.8b-q8", "3.5-4b-q8", "3.8-27b-q4km", "3.8-27b-iq3s-mtp", "q4e-35b-iq4xs",
+            "q4e-35b-iq3xxs"],
 }
 CHUNK = 1 << 20
 
@@ -233,6 +252,7 @@ def get_file(repo, rev, dest, path, size, kind, want, retries=3):
             return
         print(f"  BAD     {path}: checksum mismatch, re-downloading")
         target.unlink()
+    target.parent.mkdir(parents=True, exist_ok=True)  # paths in a subdirectory of the repo (Qwen4's UD-*/)
     part = target.with_name(target.name + ".part")
     url = f"https://huggingface.co/{repo}/resolve/{rev}/{path}"
     for attempt in range(1, retries + 1):
@@ -275,13 +295,20 @@ def main():
     if unknown:
         ap.error(f"unknown set(s): {', '.join(unknown)} (see --list)")
 
+    seen = {}  # digest -> a verified file: the same file in two sets (Qwen4's shard 2) is hard-linked, not fetched twice
     for name in names:
         repo, rev, sub, files = SETS[name]
         dest = Path(args.dest) / sub
         dest.mkdir(parents=True, exist_ok=True)
         print(f"[{name}] {repo} @ {rev} -> {dest}")
         for path, size, kind, want in files:
+            target = dest / path
+            if not target.exists() and want in seen:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.link(seen[want], target)
+                print(f"  link    {path} -> {seen[want]}")
             get_file(repo, rev, dest, path, size, kind, want)
+            seen[want] = target
     print("done")
 
 

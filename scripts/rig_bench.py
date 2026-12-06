@@ -1,18 +1,34 @@
 #!/usr/bin/env python3
-"""Standardized multi-rig verification and Recipe-DB generator for Gwenedeg v1.0.
+"""One rig's verification and benchmark sweep (the multi-CPU recipe runs): hardware, build, tests, gwenedeg, the
+server, llama.cpp and ik_llama.cpp on the same box, and the recipe entries.
 
-Run on any rented cloud or server-auction x86-64 rig (Zen 2/3/4/5, Intel AVX-512/AVX2) to:
-  1. Capture hardware fingerprint (CPU, SIMD flags, RAM, memory bandwidth via bench/bw.c).
-  2. Build gwenedeg and run make q4e-simd-test (38/38 AVX-512 VNNI + AVX2 INT8 checks).
-  3. Run standardized prefill, QSA long-prefill, plain decode, and MTP decode benchmarks.
-  4. Smoke-test gwenedeg serve (--parallel 2, streaming, tool calls, --kv-disk).
-  5. Emit a structured JSON recipe entry for the Gwenedeg Hardware & RAM Recipe Finder.
+Run as root on a dedicated machine, from a clone of this repository (root: drop_caches for the cold runs, dmidecode):
 
-Usage:
-  python3 scripts/rig_bench.py --model models/.../model.gguf --name qwen4-35b-ud-iq4-xs --out bench/rig.json
+  python3 scripts/rig_bench.py --out bench/rigs/NAME                 # every step
+  python3 scripts/rig_bench.py --out DIR --steps hw,build,gwenedeg --models qwen3-0.6b-q8   # a part (dry runs)
+
+Steps (in this order; a step whose DIR/<step>.json exists is skipped unless --force, so a rerun resumes):
+  hw        lscpu, the SIMD flags, the DIMMs (dmidecode), RAM, the disks; read bandwidth (bench/bw.c) at 1 / 4 / 8 / cores /
+            all threads; disk sequential 1 MiB and random 4 KiB reads (fio, direct I/O, a scratch file next to models/)
+  models    scripts/download_models.py rig (~96 GB of pinned, checksummed files)
+  build     make clean, make gwenedeg gwenedeg-generic (the warnings counted), make q4e-simd-test (every N/N line)
+  test      make test (needs models/Qwen3-0.6B-q8.bin, the qwen3.c export: copy it in), then tests/run_tests.sh --models
+            on the 3.5-4b-q8 and 3.8-27b-q4km tags
+  gwenedeg  the CLI on every model: a ~512-token prompt + 128 tokens (the line next to llama-bench's pp512 / tg128), the
+            model's prefill lengths, MTP decoding at long context; Qwen4 also cold (page cache dropped: weights and the
+            SSD-paged Engram read from disk) before the warm runs. Greedy, chat template, thinking off, -b 512
+  serve     gwenedeg serve on Qwen4 IQ4_XS: API key (401 without it), 2 parallel requests, SSE streaming, a tool call,
+            prefix reuse (cache_n), --kv-disk eviction; then Qwen3.8-27B IQ3_S under scripts/s9c_bench.py --short
+            (1 client and 4 at once, thinking on and off) with the production server arguments
+  llamacpp  llama.cpp at a pinned commit (cmake, GGML_NATIVE): llama-bench -p 512 -n 128 on every model
+  ikllama   ik_llama.cpp at a pinned commit: the same, with run-time repacking (-rtr 1)
+  recipes   recipes.json (CPU family / RAM tier -> model, quant, context, measured tok/s, the commands) + summary.md
+
+Threads: the physical cores (OMP_NUM_THREADS, llama-bench -t) unless --threads. Every command line and its output go to
+DIR/logs/; the numbers to DIR/<step>.json. Python stdlib only.
 """
 import argparse
-import concurrent.futures
+import concurrent.futures as cf
 import json
 import os
 import platform
@@ -23,250 +39,522 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+MODELS = ROOT / "models"
+STEPS = ["hw", "models", "build", "test", "gwenedeg", "serve", "llamacpp", "ikllama", "recipes"]
+
+# tag: (download set, file under models/, profile)
+RIG_MODELS = {
+    "qwen4-35b-iq4xs": ("q4e-35b-iq4xs", "Qwen4-35B-A3B-GGUF/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", "qwen4"),
+    "qwen4-35b-iq3xxs": ("q4e-35b-iq3xxs", "Qwen4-35B-A3B-GGUF/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", "qwen4"),
+    "qwen38-27b-iq3s": ("3.8-27b-iq3s-mtp", "Qwen3.8-27B-GSQ-RCO-GGUF/Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf", "qwen38"),
+    "qwen38-27b-q4km": ("3.8-27b-q4km", "Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_K_M.gguf", "qwen38"),
+    "qwen35-4b-q8": ("3.5-4b-q8", "Qwen3.5-4B-GGUF/Qwen3.5-4B-Q8_0.gguf", "small"),
+    "qwen35-0.8b-q8": ("3.5-0.8b-q8", "Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf", "small"),
+    "qwen3-0.6b-q8": ("q8gguf", "Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf", "small"),
+}
+# the other engines, pinned (2026-12-06 masters; both load qwen35 and qwen4exp)
+ENGINES = {
+    "llamacpp": ("https://github.com/ggml-org/llama.cpp", "527b67126edabbaec810786ef4ffa98046f6e7b0",
+                 ["-DGGML_NATIVE=ON", "-DLLAMA_CURL=OFF", "-DLLAMA_OPENSSL=OFF"], ["-fa", "on"]),
+    "ikllama": ("https://github.com/ikawrakow/ik_llama.cpp", "d6960b3b0d2e8eb8068ea9866d0069bf12aa2e2f",
+                ["-DGGML_NATIVE=ON", "-DLLAMA_CURL=OFF"], ["-fa", "1", "-rtr", "1"]),
+}
+SERVE_27B = ("--ctx 98304 --draft mtp -G 6 --tau 0.5 --repack -k q4-dot --slots 6 --parallel 4 --admit bound -v")
+
+OUT = None
+THREADS = 0
+LOG_N = 0
 
 
-def run(cmd, env=None, check=True, timeout=600):
-    r = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=timeout)
-    if check and r.returncode != 0:
-        raise RuntimeError(f"Command failed ({r.returncode}): {' '.join(cmd)}\n{r.stderr[-1000:]}")
-    return r
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def hw_fingerprint():
-    info = {
-        "hostname": socket.gethostname(),
-        "arch": platform.machine(),
-        "os": platform.platform(),
-        "cpu_model": "",
-        "cores": os.cpu_count() or 1,
-        "avx512_vnni": False,
-        "avx2": False,
-        "ram_gib": 0.0,
-        "bw_gbs": {},
-    }
+def run(cmd, env=None, timeout=3600, cwd=ROOT, label=None):
+    """Run cmd (a list), its output to DIR/logs/NN-label.log; returns (rc, stdout, stderr, seconds)."""
+    global LOG_N
+    LOG_N += 1
+    label = label or Path(cmd[0]).name
+    log = OUT / "logs" / f"{LOG_N:03d}-{re.sub(r'[^A-Za-z0-9_.-]+', '_', label)[:60]}.log"
+    full_env = dict(os.environ, **(env or {}))
+    t0 = time.time()
     try:
-        cpuinfo = Path("/proc/cpuinfo").read_text()
-        m = re.search(r"model name\s*:\s*(.+)", cpuinfo)
-        if m:
-            info["cpu_model"] = m.group(1).strip()
-        fm = re.search(r"flags\s*:\s*(.+)", cpuinfo)
-        if fm:
-            flags = set(fm.group(1).split())
-            info["avx512_vnni"] = "avx512_vnni" in flags and "avx512bw" in flags
-            info["avx2"] = "avx2" in flags and "fma" in flags and "f16c" in flags
-    except OSError:
-        pass
-    try:
-        meminfo = Path("/proc/meminfo").read_text()
-        m = re.search(r"MemTotal:\s+(\d+)\s+kB", meminfo)
-        if m:
-            info["ram_gib"] = round(int(m.group(1)) / (1024 * 1024), 1)
-    except OSError:
-        pass
+        r = subprocess.run(cmd, cwd=cwd, env=full_env, capture_output=True, text=True, timeout=timeout,
+                           errors="replace")
+        rc, out, err = r.returncode, r.stdout, r.stderr
+    except subprocess.TimeoutExpired as e:
+        rc, out, err = -9, (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or ""), \
+            f"TIMEOUT after {timeout} s"
+    except FileNotFoundError as e:
+        rc, out, err = 127, "", str(e)
+    dt = time.time() - t0
+    envs = " ".join(f"{k}={v}" for k, v in (env or {}).items())
+    log.write_text(f"# {now()} rc={rc} {dt:.1f} s\n# {envs} {' '.join(map(str, cmd))}\n--- stdout\n{out}\n--- stderr\n{err}\n")
+    return rc, out, err, dt
 
-    bw_src = ROOT / "bench" / "bw.c"
-    if bw_src.exists():
-        bw_bin = Path(tempfile.gettempdir()) / "gwenedeg_bw_check"
-        try:
-            run(["gcc", "-O3", "-march=native", str(bw_src), "-lpthread", "-o", str(bw_bin)])
-            for nt in sorted(set([1, 4, 8, min(12, info["cores"]), info["cores"]])):
-                r = run([str(bw_bin), str(nt)], check=False, timeout=60)
-                m = re.search(r"([0-9]+(?:\.[0-9]+)?)\s*G(?:i)?B/s", r.stdout + r.stderr)
-                if m:
-                    info["bw_gbs"][str(nt)] = float(m.group(1))
-        except Exception:
-            pass
-        finally:
-            bw_bin.unlink(missing_ok=True)
+
+def sh(cmd):
+    """A quick query (no log); '' on failure."""
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=120).stdout
+    except Exception:
+        return ""
+
+
+def save(step, data):
+    (OUT / f"{step}.json").write_text(json.dumps(data, indent=1) + "\n")
+
+
+def load(step):
+    p = OUT / f"{step}.json"
+    return json.loads(p.read_text()) if p.exists() else None
+
+
+def drop_caches():
+    subprocess.run(["sync"])
+    try:
+        Path("/proc/sys/vm/drop_caches").write_text("3\n")
+        return True
+    except OSError:
+        return False
+
+
+def present_models(selected):
+    return {t: m for t, m in RIG_MODELS.items() if t in selected and (MODELS / m[1]).exists()}
+
+
+# ---- hw
+
+def cpu_family(vendor, fam, model):
+    if vendor == "AuthenticAMD":
+        if fam == 23:
+            return "zen2" if model >= 0x30 else "zen1"
+        if fam == 25:
+            return "zen4" if (0x10 <= model <= 0x1f or 0x60 <= model <= 0x7f or 0xa0 <= model <= 0xaf) else "zen3"
+        if fam == 26:
+            return "zen5"
+        return f"amd-family{fam}"
+    return "intel" if vendor == "GenuineIntel" else vendor or "unknown"
+
+
+def step_hw(a):
+    info = {"date_utc": now(), "hostname": socket.gethostname(), "kernel": platform.release(), "arch": platform.machine()}
+    cpuinfo = Path("/proc/cpuinfo").read_text()
+    first = cpuinfo.split("\n\n")[0]
+    field = lambda k: (re.search(rf"^{k}\s*:\s*(.+)$", first, re.M) or [None, ""])[1].strip()
+    info["cpu_model"] = field("model name")
+    vendor, fam, mod = field("vendor_id"), int(field("cpu family") or 0), int(field("model") or 0)
+    info["cpu_family"] = cpu_family(vendor, fam, mod)
+    info["cpuid"] = {"vendor": vendor, "family": fam, "model": mod}
+    flags = set(field("flags").split())
+    info["simd"] = {f: f in flags for f in ["avx2", "fma", "f16c", "avx512f", "avx512bw", "avx512_vnni", "avx512_bf16",
+                                            "avx512_vbmi", "avx_vnni"]}
+    info["isa"] = "avx512-vnni" if info["simd"]["avx512_vnni"] and info["simd"]["avx512bw"] else \
+        "avx2" if info["simd"]["avx2"] and info["simd"]["fma"] else "generic"
+    cores = {tuple(l.split(",")) for l in sh(["lscpu", "-p=Core,Socket"]).splitlines() if l and not l.startswith("#")}
+    info["cores"], info["threads"] = len(cores) or os.cpu_count(), os.cpu_count()
+    info["lscpu"] = sh(["lscpu"])
+    mem = int(re.search(r"MemTotal:\s+(\d+)", Path("/proc/meminfo").read_text())[1]) * 1024
+    info["ram_gib"] = round(mem / 2**30, 1)
+    dmi = sh(["dmidecode", "-t", "memory"])
+    dimms = [d for d in dmi.split("\n\n") if "Memory Device" in d and re.search(r"Size:\s+\d", d)]
+    g = lambda d, k: (re.search(rf"^\s*{k}:\s*(.+)$", d, re.M) or [None, ""])[1].strip()
+    info["dimms"] = [{"size": g(d, "Size"), "type": g(d, "Type"), "speed": g(d, "Speed"),
+                      "configured_speed": g(d, "Configured Memory Speed"), "part": g(d, "Part Number")} for d in dimms]
+    info["disks"] = sh(["lsblk", "-d", "-o", "NAME,MODEL,SIZE,ROTA,TRAN"])
+    # memory read bandwidth: bench/bw.c (OpenMP threads, a 4 GiB array, best of its passes)
+    bw = Path(tempfile.gettempdir()) / "gwenedeg_rig_bw"
+    rc, _, err, _ = run(["gcc", "-O3", "-march=native", "-fopenmp", str(ROOT / "bench" / "bw.c"), "-o", str(bw)], label="bw-build")
+    info["bw_gbs"] = {}
+    if rc == 0:
+        for nt in sorted({1, 4, 8, info["cores"], info["threads"]}):
+            if nt > info["threads"]:
+                continue
+            rc, out, _, _ = run([str(bw), "4096"], env={"OMP_NUM_THREADS": str(nt), "OMP_PROC_BIND": "spread"},
+                                timeout=300, label=f"bw-{nt}")
+            m = re.search(r"read BW=([0-9.]+) GB/s", out)
+            if m:
+                info["bw_gbs"][str(nt)] = float(m[1])
+    # disk: fio on a scratch file in models/ (the disk the Engram pages come from)
+    info["disk"] = {}
+    if shutil.which("fio"):
+        MODELS.mkdir(exist_ok=True)
+        scratch = MODELS / ".rig-fio.tmp"
+        for name, rw, bs, depth in [("seq_read_1m", "read", "1M", 16), ("rand_read_4k_qd32", "randread", "4k", 32),
+                                    ("rand_read_4k_qd1", "randread", "4k", 1)]:
+            rc, out, _, _ = run(["fio", "--name=" + name, f"--filename={scratch}", "--size=8G", f"--rw={rw}", f"--bs={bs}",
+                                 f"--iodepth={depth}", "--direct=1", "--ioengine=libaio", "--runtime=20", "--time_based",
+                                 "--output-format=json"], timeout=900, label=f"fio-{name}")
+            try:
+                j = json.loads(out[out.index("{"):])["jobs"][0]["read"]
+                info["disk"][name] = {"mb_s": round(j["bw_bytes"] / 1e6, 1), "iops": round(j["iops"])}
+            except (ValueError, KeyError, IndexError):
+                info["disk"][name] = {"error": "see logs"}
+        scratch.unlink(missing_ok=True)
+    else:
+        info["disk"]["error"] = "fio not installed"
     return info
 
 
-def parse_timing(stderr_text):
-    out = {}
-    for line in stderr_text.splitlines():
-        m = re.search(
-            r"\[timing\] prompt:\s*(\d+)\s*tok in\s*([0-9.]+)\s*s\s*\(([0-9.]+)\s*tok/s\)\s*\|\s*generated:\s*(\d+)\s*tok in\s*([0-9.]+)\s*s\s*\(([0-9.]+)\s*tok/s\)",
-            line,
-        )
-        if m:
-            out.update({
-                "prompt_tok": int(m.group(1)),
-                "prompt_s": float(m.group(2)),
-                "prefill_tps": float(m.group(3)),
-                "gen_tok": int(m.group(4)),
-                "gen_s": float(m.group(5)),
-                "decode_tps": float(m.group(6)),
-            })
-        ms = re.search(r"(\d+)\s*accepted\s*\(([0-9.]+)%\)", line)
-        if ms:
-            out["mtp_accept_pct"] = float(ms.group(2))
-    return out
+# ---- models / build / test
+
+def step_models(a):
+    sets = sorted({RIG_MODELS[t][0] for t in a.models} | {"q4km"})
+    rc, out, err, dt = run([sys.executable, str(ROOT / "scripts" / "download_models.py"), *sets], timeout=6 * 3600,
+                           label="download")
+    return {"sets": sets, "rc": rc, "seconds": round(dt), "tail": (out + err)[-1500:]}
 
 
-def serve_smoke_test(exe, model, ctx, kv, extra_flags):
-    port = 18193
-    kvdisk = tempfile.mkdtemp(prefix="gw_rig_kvdisk_")
-    cmd = [
-        str(exe), "serve", str(model), "--port", str(port),
-        "--ctx", str(ctx), "-k", kv, "--parallel", "2", "--slots", "2",
-        "--kv-disk", kvdisk, "--kv-disk-min", "16", "--admit", "bound",
-    ] + extra_flags
-    srv = subprocess.Popen(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    result = {"ok": False, "parallel2": False, "kv_disk_files": 0, "tool_call": False}
+def step_build(a):
+    res = {"cc": sh(["gcc", "--version"]).splitlines()[0] if shutil.which("gcc") else "", "git_rev": git_rev()}
+    run(["make", "clean"], label="make-clean")
+    rc, out, err, dt = run(["make", f"-j{os.cpu_count()}", "gwenedeg", "gwenedeg-generic"], timeout=1800, label="make")
+    res["build_rc"], res["build_s"] = rc, round(dt)
+    res["warnings"] = len(re.findall(r"warning:", out + err))
+    rc, out, err, _ = run(["make", "q4e-simd-test"], timeout=1800, label="q4e-simd-test")
+    passes = re.findall(r"(\d+)/(\d+) passed", out + err)
+    res["q4e_simd"] = {"rc": rc, "results": [f"{p}/{t}" for p, t in passes],
+                       "ok": rc == 0 and len(passes) >= 1 and all(p == t for p, t in passes)}
+    return res
+
+
+def step_test(a):
+    res = {}
+    if not (MODELS / "Qwen3-0.6B-q8.bin").exists():
+        res["make_test"] = {"skipped": "models/Qwen3-0.6B-q8.bin missing (qwen3.c export: copy it in)"}
+    else:
+        rc, out, err, dt = run(["make", "test"], env={"TMPDIR": "/var/tmp"}, timeout=3 * 3600, label="make-test")
+        res["make_test"] = {"rc": rc, "seconds": round(dt), "tail": (out + err)[-2000:]}
+    tags = [t for t, f in [("3.5-4b-q8", "Qwen3.5-4B-GGUF/Qwen3.5-4B-Q8_0.gguf"),
+                           ("3.8-27b-q4km", "Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_K_M.gguf")] if (MODELS / f).exists()]
+    if tags and (MODELS / "Qwen3-0.6B-q8.bin").exists():
+        rc, out, err, dt = run(["bash", "tests/run_tests.sh", "--models", "--model-tags", ",".join(tags)],
+                               env={"TMPDIR": "/var/tmp"}, timeout=3 * 3600, label="test-models")
+        res["models_test"] = {"tags": tags, "rc": rc, "seconds": round(dt), "tail": (out + err)[-2000:]}
+    return res
+
+
+# ---- gwenedeg CLI
+
+TIMING = re.compile(r"\[timing\] prompt:\s*(\d+)\s*tok in\s*([0-9.]+)\s*s\s*\(([0-9.]+)\s*tok/s\)\s*\|\s*generated:\s*(\d+)"
+                    r"\s*tok in\s*([0-9.]+)\s*s\s*\(([0-9.]+)\s*tok/s\)")
+SPEC = re.compile(r"\[timing\] speculative: .*?(\d+) drafted, (\d+) accepted \(([0-9.]+)%\), ([0-9.]+) tok/pass")
+
+
+def prompt(chars, ask="Summarize the code above in one sentence."):
+    """A fixed prompt of about chars characters (~4 per token): bench/s9c's long file, then a question."""
+    src = (ROOT / "bench" / "s9c" / "long-32k.txt").read_text(encoding="utf-8")
+    while len(src) < chars:
+        src += src
+    cut = src[:chars]
+    return cut[:cut.rfind("\n") + 1] + "\n" + ask
+
+
+DECODE_PROMPT = "Explain how CPU caches work, in detail."
+# the line next to llama-bench's pp512 / tg128: ~512 prompt tokens, then an answer long enough for 128 tokens
+# (gwenedeg has no ignore-EOS: the question asks for a long one; gen_tok records what was generated)
+MICRO = (2050, "Explain the code above in detail, part by part.")
+
+
+def gw(model, label, p, ctx, n, extra=(), cold=False, timeout=7200):
+    env = {"OMP_NUM_THREADS": str(THREADS)}
+    if cold and not drop_caches():
+        return {"error": "cold run needs root (drop_caches)"}
+    cmd = [str(ROOT / "gwenedeg"), str(model), "-c", str(ctx), "-n", str(n), "-t", "0", "-r", "0", "-b", "512",
+           "--page-cache", "keep", *extra, "-i", p]
+    rc, out, err, dt = run(cmd, env=env, timeout=timeout, label=label)
+    m = TIMING.search(err)
+    if rc != 0 or not m:
+        return {"error": f"rc={rc}", "tail": err[-600:], "cmd": cmdline(cmd, env)}
+    r = {"prompt_tok": int(m[1]), "prefill_s": float(m[2]), "prefill_tps": float(m[3]), "gen_tok": int(m[4]),
+         "decode_s": float(m[5]), "decode_tps": float(m[6]), "wall_s": round(dt, 1), "cmd": cmdline(cmd, env)}
+    s = SPEC.search(err)
+    if s:
+        r.update({"drafted": int(s[1]), "accepted": int(s[2]), "accept_pct": float(s[3]), "tok_per_pass": float(s[4])})
+    mem = re.search(r"\[memory\][^\n]*", err)
+    if mem:
+        r["memory"] = mem[0]
+    return r
+
+
+def cmdline(cmd, env):
+    q = lambda x: x if re.fullmatch(r"[A-Za-z0-9_./=:,+-]+", x) else "'" + x.replace("'", "'\\''")[:60] + "...'"
+    return " ".join([f"{k}={v}" for k, v in env.items()] + [q(str(c)) for c in cmd])
+
+
+def best(runs):
+    ok = [r for r in runs if "error" not in r]
+    if not ok:
+        return runs[-1] if runs else {"error": "no run"}
+    b = dict(max(ok, key=lambda r: r["decode_tps"] if r["gen_tok"] > 16 else r["prefill_tps"]))
+    b["all_prefill_tps"] = [r["prefill_tps"] for r in ok]
+    b["all_decode_tps"] = [r["decode_tps"] for r in ok]
+    return b
+
+
+def step_gwenedeg(a):
+    res = {}
+    for tag, (_, rel, prof) in present_models(a.models).items():
+        model, r = MODELS / rel, {}
+        reps = lambda label, *args, **kw: best([gw(model, f"{tag}-{label}", *args, **kw) for _ in range(a.reps)])
+        rep = ["--repack"] if "iq3s" in tag else []
+        if prof == "qwen4":
+            # cold first (page cache dropped: the trunk and the Engram shard come from the disk), then warm
+            r["cold_micro"] = gw(model, f"{tag}-cold-micro", prompt(*MICRO), 4096, 128, cold=True)
+            r["micro"] = reps("micro", prompt(*MICRO), 4096, 128)
+            r["prefill_800"] = reps("p800", prompt(3200), 4096, 16)
+            r["prefill_2400_qsa"] = reps("p2400", prompt(9600), 8192, 16)
+            r["mtp_128k"] = reps("mtp128k", DECODE_PROMPT, 131072, 64, ["-k", "q8-dot", "-D", "mtp", "-G", "6", "--tau", "0.5"])
+        elif prof == "qwen38":
+            r["micro"] = reps("micro", prompt(*MICRO), 4096, 128, rep)
+            r["prefill_1500"] = reps("p1500", prompt(6000), 4096, 16, rep)
+            r["mtp_98k"] = reps("mtp98k", DECODE_PROMPT, 98304, 64, rep + ["-k", "q4-dot", "-D", "mtp", "-G", "6", "--tau", "0.5"])
+        else:
+            r["micro"] = reps("micro", prompt(*MICRO), 4096, 128)
+            r["prefill_1500"] = reps("p1500", prompt(6000), 4096, 16)
+        res[tag] = r
+        save("gwenedeg.partial", res)
+    return res
+
+
+# ---- serve
+
+def http(port, path, body=None, key=None, stream=False, timeout=600):
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=json.dumps(body).encode() if body else None,
+                                 headers={"Content-Type": "application/json"})
+    if key:
+        req.add_header("Authorization", "Bearer " + key)
     try:
-        for _ in range(240):
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = r.read().decode()
+            return r.status, (data if stream else json.loads(data))
+    except urllib.error.HTTPError as e:
+        return e.code, None
+
+
+def serve_smoke(model, draft=("--draft", "mtp", "-G", "6", "--tau", "0.5")):
+    port, key = 18193, "rig-" + os.urandom(6).hex()
+    kvdisk = tempfile.mkdtemp(prefix="gw_rig_kvdisk_", dir="/var/tmp")
+    cmd = [str(ROOT / "gwenedeg"), "serve", str(model), "--host", "127.0.0.1", "--port", str(port), "--ctx", "16384",
+           "-k", "q8-dot", *draft, "--parallel", "2", "--slots", "2",
+           "--admit", "bound", "--kv-disk", kvdisk, "--kv-disk-min", "16", "--page-cache", "keep"]
+    env = dict(os.environ, OMP_NUM_THREADS=str(THREADS), GWENEDEG_API_KEY=key)
+    log = open(OUT / "logs" / "serve-smoke.log", "w")
+    srv = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT)
+    res = {"cmd": cmdline(cmd, {"OMP_NUM_THREADS": str(THREADS), "GWENEDEG_API_KEY": "..."})}
+    q = lambda c, n=24: {"messages": [{"role": "user", "content": c}], "max_tokens": n, "temperature": 0}
+    try:
+        for _ in range(1200):
+            if srv.poll() is not None:
+                raise RuntimeError("serve exited early, see logs/serve-smoke.log")
             try:
-                with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as r:
-                    if r.status == 200:
-                        break
-            except Exception:
-                if srv.poll() is not None:
-                    raise RuntimeError("serve exited early: " + srv.stderr.read()[-800:])
-                time.sleep(0.25)
-
-        def chat(body):
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{port}/v1/chat/completions",
-                data=json.dumps(body).encode(),
-                headers={"Content-Type": "application/json"},
-            )
-            with urllib.request.urlopen(req, timeout=120) as r:
-                return json.loads(r.read().decode())
-
-        p1 = {"messages": [{"role": "user", "content": "Define a hash table in one sentence."}], "max_tokens": 24, "temperature": 0}
-        p2 = {"messages": [{"role": "user", "content": "Define a B-tree in one sentence."}], "max_tokens": 24, "temperature": 0}
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
-            r1, r2 = ex.submit(chat, p1).result(), ex.submit(chat, p2).result()
-        result["parallel2"] = bool(r1.get("choices") and r2.get("choices"))
-
-        # Evict one slot to trigger --kv-disk save
-        chat({"messages": [{"role": "user", "content": "Define virtual memory in one sentence."}], "max_tokens": 24, "temperature": 0})
-        saved = [f for _, _, fs in os.walk(kvdisk) for f in fs if not f.endswith(".tmp")]
-        result["kv_disk_files"] = len(saved)
-
-        # Tool call check
-        rt = chat({
-            "messages": [{"role": "user", "content": "What is the weather in Paris?"}],
-            "tools": [{
-                "type": "function",
-                "function": {
-                    "name": "get_weather",
-                    "description": "Get current weather for a city",
-                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]},
-                },
-            }],
-            "max_tokens": 64,
-            "temperature": 0,
-        })
-        msg = rt["choices"][0]["message"]
-        result["tool_call"] = bool(msg.get("tool_calls"))
-        result["ok"] = result["parallel2"] and result["kv_disk_files"] > 0
+                if http(port, "/health", timeout=2)[0] == 200:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.5)
+        res["no_key_status"] = http(port, "/v1/chat/completions", q("Hi"))[0]
+        with cf.ThreadPoolExecutor(2) as ex:
+            f1 = ex.submit(http, port, "/v1/chat/completions", q("Define a hash table in one sentence."), key)
+            f2 = ex.submit(http, port, "/v1/chat/completions", q("Define a B-tree in one sentence."), key)
+            (s1, r1), (s2, r2) = f1.result(), f2.result()
+        res["parallel2"] = s1 == 200 and s2 == 200 and bool(r1["choices"]) and bool(r2["choices"])
+        long_q = q(prompt(3000) + "\nName one function above.", 16)
+        s, r0 = http(port, "/v1/chat/completions", long_q, key)
+        s, r = http(port, "/v1/chat/completions", long_q, key)
+        res["prefix_reuse_cache_n"] = (r or {}).get("timings", {}).get("cache_n")
+        answer = lambda r: (r or {}).get("choices", [{}])[0].get("message", {}).get("content")
+        body = dict(q("Count from 1 to 10.", 32), stream=True)
+        s, txt = http(port, "/v1/chat/completions", body, key, stream=True)
+        res["stream_chunks"] = txt.count("data: {") if txt else 0
+        res["stream_done"] = bool(txt) and "data: [DONE]" in txt
+        tool = dict(q("What is the weather in Paris?", 96), tools=[{"type": "function", "function": {
+            "name": "get_weather", "description": "Get the current weather for a city",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}])
+        s, r = http(port, "/v1/chat/completions", tool, key)
+        res["tool_call"] = bool(r and r["choices"][0]["message"].get("tool_calls"))
+        for i in range(3):  # more conversations than slots: evictions save to --kv-disk
+            http(port, "/v1/chat/completions", q(prompt(400 + 100 * i) + "\nOne word.", 4), key)
+        res["kv_disk_files"] = sum(len([f for f in fs if not f.endswith(".tmp")]) for _, _, fs in os.walk(kvdisk))
+        s, r = http(port, "/v1/chat/completions", long_q, key)  # evicted by now: its prefix comes back from --kv-disk
+        res["kv_disk_restore_cache_n"] = (r or {}).get("timings", {}).get("cache_n")
+        res["kv_disk_restore_same_answer"] = answer(r) is not None and answer(r) == answer(r0)
+        res["ok"] = (res["no_key_status"] == 401 and res["parallel2"] and (res["prefix_reuse_cache_n"] or 0) > 0
+                     and res["stream_done"] and res["tool_call"] and res["kv_disk_files"] > 0
+                     and (res["kv_disk_restore_cache_n"] or 0) > 0 and res["kv_disk_restore_same_answer"])
+    except Exception as e:  # noqa: BLE001 (record whatever broke)
+        res["error"] = str(e)[:500]
     finally:
         srv.terminate()
         try:
-            srv.wait(timeout=5)
-        except Exception:
+            srv.wait(timeout=30)
+        except subprocess.TimeoutExpired:
             srv.kill()
+        log.close()
         shutil.rmtree(kvdisk, ignore_errors=True)
-    return result
+    return res
+
+
+def step_serve(a):
+    res = {}
+    pm = present_models(a.models)
+    if "qwen4-35b-iq4xs" in pm:
+        res["qwen4_smoke"] = serve_smoke(MODELS / pm["qwen4-35b-iq4xs"][1])
+    if "qwen38-27b-iq3s" in pm:
+        js = OUT / "serve-27b-short.json"
+        rc, out, err, dt = run([sys.executable, "scripts/s9c_bench.py", "--model", str(MODELS / pm["qwen38-27b-iq3s"][1]),
+                                "--serve-args", SERVE_27B, "--short", "--think", "1,0", "--label", "rig-27b",
+                                "--json", str(js)], env={"OMP_NUM_THREADS": str(THREADS)}, timeout=6 * 3600,
+                               label="s9c-27b-short")
+        res["qwen38_27b_short"] = {"rc": rc, "seconds": round(dt), "summary": out[-2500:], "json": js.name,
+                                   "serve_args": SERVE_27B}
+    return res
+
+
+# ---- llama.cpp / ik_llama.cpp
+
+def step_engine(a, name):
+    url, sha, cmake, flags = ENGINES[name]
+    src = Path(a.engines_dir) / name
+    res = {"url": url, "commit": sha}
+    if not (src / ".git").exists():
+        run(["git", "clone", "-q", url, str(src)], timeout=1800, label=f"{name}-clone")
+    rc, _, err, _ = run(["git", "-C", str(src), "checkout", "-q", sha], label=f"{name}-checkout")
+    if rc != 0:
+        return dict(res, error="checkout failed: " + err[-300:])
+    build = src / "build"
+    rc, _, err, _ = run(["cmake", "-S", str(src), "-B", str(build), "-DCMAKE_BUILD_TYPE=Release", *cmake], timeout=1800,
+                        label=f"{name}-cmake")
+    if rc == 0:
+        rc, _, err, dt = run(["cmake", "--build", str(build), f"-j{os.cpu_count()}", "--target", "llama-bench",
+                              "llama-server"], timeout=3600, label=f"{name}-build")
+    if rc != 0:
+        return dict(res, error="build failed: " + err[-500:])
+    res["cmake"] = cmake
+    bench = build / "bin" / "llama-bench"
+    for tag, (_, rel, _) in present_models(a.models).items():
+        cmd = [str(bench), "-m", str(MODELS / rel), "-t", str(THREADS), "-p", "512", "-n", "128", "-r", "2", *flags,
+               "-o", "json"]
+        rc, out, err, dt = run(cmd, timeout=7200, label=f"{name}-{tag}")
+        try:
+            rows = json.loads(out[out.index("["):])
+            res[tag] = {"cmd": " ".join(map(str, cmd)), "rows": [
+                {"n_prompt": x.get("n_prompt"), "n_gen": x.get("n_gen"), "avg_ts": round(x.get("avg_ts", 0), 2),
+                 "stddev_ts": round(x.get("stddev_ts", 0), 2)} for x in rows]}
+        except (ValueError, KeyError):
+            res[tag] = {"cmd": " ".join(map(str, cmd)), "error": f"rc={rc}", "tail": err[-500:]}
+        save(f"{name}.partial", res)
+    return res
+
+
+# ---- recipes
+
+def ram_tier(gib):
+    for t in [8, 16, 32, 64, 96, 128, 192, 256, 384, 512]:
+        if gib <= t * 1.02:
+            return t
+    return int(gib)
+
+
+def step_recipes(a):
+    hw, gwr = load("hw") or {}, load("gwenedeg") or {}
+    build, serve = load("build") or {}, load("serve") or {}
+    lc, ik = load("llamacpp") or {}, load("ikllama") or {}
+    rec = []
+    for tag, r in gwr.items():
+        if tag not in RIG_MODELS:
+            continue
+        dset, rel, prof = RIG_MODELS[tag]
+        long = r.get("mtp_128k") or r.get("mtp_98k")
+        micro = r.get("micro", {})
+        e = {"cpu_model": hw.get("cpu_model"), "cpu_family": hw.get("cpu_family"), "isa": hw.get("isa"),
+             "cores": hw.get("cores"), "ram_gib": hw.get("ram_gib"), "ram_tier_gb": ram_tier(hw.get("ram_gib", 0)),
+             "bw_gbs_all": max(hw.get("bw_gbs", {}).values(), default=None), "threads": THREADS,
+             "model": tag, "file": Path(rel).name, "git_rev": build.get("git_rev"), "date_utc": now(),
+             "prefill_tps_512": micro.get("prefill_tps"), "decode_tps": micro.get("decode_tps"),
+             "download_cmd": f"scripts/download_models.py {dset}", "build_cmd": "make gwenedeg"}
+        if long and "error" not in long:
+            ctx = 131072 if prof == "qwen4" else 98304
+            e.update({"max_context_tested": ctx, "mtp_decode_tps": long["decode_tps"], "mtp_accept_pct": long.get("accept_pct"),
+                      "run_cmd": long["cmd"].replace(str(ROOT) + "/", "./")})
+        for k in ["prefill_800", "prefill_2400_qsa", "prefill_1500"]:
+            if k in r and "error" not in r[k]:
+                e[k + "_tps"] = r[k]["prefill_tps"]
+        if "cold_micro" in r and "error" not in r["cold_micro"]:
+            e["cold_prefill_tps_512"], e["cold_decode_tps"] = r["cold_micro"]["prefill_tps"], r["cold_micro"]["decode_tps"]
+        for name, eng in [("llamacpp", lc), ("ikllama", ik)]:
+            rows = (eng.get(tag) or {}).get("rows") or []
+            pp = [x["avg_ts"] for x in rows if x["n_prompt"] and not x["n_gen"]]
+            tg = [x["avg_ts"] for x in rows if x["n_gen"] and not x["n_prompt"]]
+            if pp or tg:
+                e[name] = {"commit": eng.get("commit", "")[:10], "pp512_tps": pp[0] if pp else None, "tg128_tps": tg[0] if tg else None}
+        rec.append(e)
+    out = {"hw": {k: hw.get(k) for k in ["cpu_model", "cpu_family", "isa", "cores", "threads", "ram_gib", "dimms", "bw_gbs", "disk"]},
+           "build": {k: build.get(k) for k in ["git_rev", "cc", "warnings", "q4e_simd"]},
+           "tests": {k: v.get("rc", v.get("skipped")) for k, v in (load("test") or {}).items() if isinstance(v, dict)},
+           "serve": serve, "recipes": rec}
+    (OUT / "recipes.json").write_text(json.dumps(out, indent=1) + "\n")
+    lines = [f"# {hw.get('cpu_model')} ({hw.get('cpu_family')}, {hw.get('isa')}), {hw.get('cores')} cores, "
+             f"{hw.get('ram_gib')} GiB", "", f"gwenedeg `{build.get('git_rev')}`, {THREADS} threads, {now()}; read "
+             f"bandwidth {hw.get('bw_gbs')} GB/s; disk {hw.get('disk')}", "",
+             "| model | prefill ~512 | decode | MTP long ctx | llama.cpp pp512 / tg128 | ik_llama.cpp pp512 / tg128 | cold prefill / decode |",
+             "|---|---:|---:|---:|---:|---:|---:|"]
+    f = lambda x: "—" if x is None else f"{x:.1f}"
+    for e in rec:
+        l, i = e.get("llamacpp", {}), e.get("ikllama", {})
+        lines.append(f"| {e['model']} | {f(e['prefill_tps_512'])} | {f(e['decode_tps'])} | {f(e.get('mtp_decode_tps'))} | "
+                     f"{f(l.get('pp512_tps'))} / {f(l.get('tg128_tps'))} | {f(i.get('pp512_tps'))} / {f(i.get('tg128_tps'))} | "
+                     f"{f(e.get('cold_prefill_tps_512'))} / {f(e.get('cold_decode_tps'))} |")
+    (OUT / "summary.md").write_text("\n".join(lines) + "\n")
+    return {"n": len(rec)}
+
+
+def git_rev():
+    return sh(["git", "-C", str(ROOT), "rev-parse", "--short=12", "HEAD"]).strip()
 
 
 def main():
-    ap = argparse.ArgumentParser(description="Gwenedeg multi-rig verification and recipe generator")
-    ap.add_argument("--model", required=True, help="Path to GGUF model (shard 1 for split GGUFs)")
-    ap.add_argument("--name", required=True, help="Short recipe name (e.g. qwen4-35b-ud-iq4-xs)")
-    ap.add_argument("--ctx", type=int, default=4096, help="Context length for plain benchmarks")
-    ap.add_argument("--mtp-ctx", type=int, default=131072, help="Context length for MTP benchmark")
-    ap.add_argument("--kv", default="q8-dot", help="KV cache type for long-context / serve")
-    ap.add_argument("--no-mtp", action="store_true", help="Skip MTP benchmark")
-    ap.add_argument("--no-serve", action="store_true", help="Skip gwenedeg serve smoke test")
-    ap.add_argument("--mem", default="0", help="--mem flag passed to gwenedeg")
-    ap.add_argument("--out", help="Optional output JSON path")
-    args = ap.parse_args()
-
-    model = Path(args.model).resolve()
-    if not model.exists():
-        sys.exit(f"Model not found: {model}")
-
-    print("[1/5] Capturing hardware fingerprint...")
-    hw = hw_fingerprint()
-    print(f"  CPU: {hw['cpu_model']} ({hw['cores']} cores, avx512_vnni={hw['avx512_vnni']}, avx2={hw['avx2']}, RAM={hw['ram_gib']} GiB)")
-
-    print("[2/5] Building gwenedeg and running q4e-simd-test...")
-    run(["make", f"-j{hw['cores']}", "gwenedeg"])
-    simd_r = run(["make", "q4e-simd-test"])
-    simd_ok = "19/19 passed" in simd_r.stdout
-    print(f"  q4e-simd-test: {'PASS (38/38)' if simd_ok else 'CHECK OUTPUT'}")
-
-    exe = ROOT / "gwenedeg"
-    extra = ["--mem", str(args.mem), "--page-cache", "keep"]
-    readme = (ROOT / "README.md").read_text()
-    p800 = readme[:2500] + "\n\nSummarize in one sentence:"
-    p2400 = (readme[:2500] + "\n\n") * 3 + "Summarize in one sentence:"
-    pdec = "Explain how CPU caches work in detail:"
-
-    metrics = {}
-    print("[3/5] Running warm prefill & decode benchmarks...")
-    # Warmup + measure 800-tok prefill
-    run([str(exe), str(model), *extra, "-c", str(args.ctx), "-n", "16", "-t", "0", "-r", "0", "-i", p800])
-    r_p800 = run([str(exe), str(model), *extra, "-c", str(args.ctx), "-n", "16", "-t", "0", "-r", "0", "-i", p800])
-    metrics["prefill_800"] = parse_timing(r_p800.stderr)
-    print("  prefill_800:", metrics["prefill_800"])
-
-    r_p2400 = run([str(exe), str(model), *extra, "-c", str(max(args.ctx, 4096)), "-n", "16", "-t", "0", "-r", "0", "-i", p2400])
-    metrics["prefill_2400"] = parse_timing(r_p2400.stderr)
-    print("  prefill_2400:", metrics["prefill_2400"])
-
-    r_dec = run([str(exe), str(model), *extra, "-c", str(args.ctx), "-n", "64", "-t", "0", "-r", "0", "-i", pdec])
-    metrics["decode_64"] = parse_timing(r_dec.stderr)
-    print("  decode_64:", metrics["decode_64"])
-
-    if not args.no_mtp:
-        r_mtp = run(
-            [str(exe), str(model), *extra, "-c", str(args.mtp_ctx), "-k", args.kv, "-n", "64", "-t", "0", "-r", "0", "-D", "mtp", "-G", "6", "--tau", "0.5", "-i", pdec],
-            check=False,
-        )
-        if r_mtp.returncode == 0:
-            metrics["mtp_long"] = parse_timing(r_mtp.stderr)
-            print("  mtp_long:", metrics["mtp_long"])
-        else:
-            print("  mtp_long: skipped (model has no MTP block or OOM)")
-
-    serve_res = None
-    if not args.no_serve:
-        print("[4/5] Running gwenedeg serve smoke test (--parallel 2, --kv-disk, tool calls)...")
-        serve_res = serve_smoke_test(exe, model, args.ctx, args.kv, extra)
-        print("  serve:", serve_res)
-
-    git_rev = run(["git", "rev-parse", "--short", "HEAD"], check=False).stdout.strip()
-    recipe = {
-        "name": args.name,
-        "date_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "git_rev": git_rev,
-        "model_file": model.name,
-        "hardware": hw,
-        "simd_test_ok": simd_ok,
-        "metrics": metrics,
-        "serve_smoke": serve_res,
-        "build_cmd": "make -j gwenedeg",
-        "run_cmd": f"./gwenedeg {model.name} -c {args.mtp_ctx} -k {args.kv} -D mtp -G 6 --tau 0.5",
-        "serve_cmd": f"./gwenedeg serve {model.name} --ctx {args.mtp_ctx} -k {args.kv} --draft mtp -G 6 --tau 0.5 --parallel 2 --admit bound",
-    }
-
-    print("[5/5] Summary JSON:")
-    blob = json.dumps(recipe, indent=2)
-    if args.out:
-        out_path = Path(args.out)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(blob + "\n")
-        print(f"  Wrote {out_path}")
-    else:
-        print(blob)
+    global OUT, THREADS
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--out", required=True, help="the results directory (e.g. bench/rigs/zen3-5950x)")
+    ap.add_argument("--steps", default=",".join(STEPS))
+    ap.add_argument("--models", default=",".join(RIG_MODELS), help="model tags (default all): " + ", ".join(RIG_MODELS))
+    ap.add_argument("--threads", type=int, default=0, help="default: the physical cores")
+    ap.add_argument("--reps", type=int, default=2, help="warm runs per measurement (the best is kept, all recorded)")
+    ap.add_argument("--engines-dir", default="/var/tmp/rig-engines")
+    ap.add_argument("--force", action="store_true", help="rerun steps whose results exist")
+    a = ap.parse_args()
+    a.models = [m for m in a.models.split(",") if m]
+    bad = [m for m in a.models if m not in RIG_MODELS] + [s for s in a.steps.split(",") if s not in STEPS]
+    if bad:
+        ap.error("unknown: " + ", ".join(bad))
+    OUT = Path(a.out).resolve()
+    (OUT / "logs").mkdir(parents=True, exist_ok=True)
+    cores = {tuple(l.split(",")) for l in sh(["lscpu", "-p=Core,Socket"]).splitlines() if l and not l.startswith("#")}
+    THREADS = a.threads or len(cores) or os.cpu_count()
+    if os.geteuid() != 0:
+        print("note: not root: no cold runs (drop_caches), no DIMM details (dmidecode)", file=sys.stderr)
+    steps = [s for s in STEPS if s in a.steps.split(",")]
+    for s in steps:
+        if load(s) is not None and not a.force and s != "recipes":
+            print(f"[{s}] done before ({OUT / (s + '.json')}), skipped")
+            continue
+        print(f"[{s}] {now()} ...", flush=True)
+        t0 = time.time()
+        fn = {"hw": step_hw, "models": step_models, "build": step_build, "test": step_test, "gwenedeg": step_gwenedeg,
+              "serve": step_serve, "recipes": step_recipes}.get(s)
+        data = fn(a) if fn else step_engine(a, s)
+        data["step_seconds"] = round(time.time() - t0)
+        save(s, data)
+        (OUT / f"{s}.partial.json").unlink(missing_ok=True)
+        print(f"[{s}] {round(time.time() - t0)} s: {json.dumps(data)[:300]}", flush=True)
+    print(f"done: {OUT}")
 
 
 if __name__ == "__main__":

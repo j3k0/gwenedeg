@@ -73,6 +73,7 @@ class MetaApplication:
         }
         if model.context_length is not None:
             obj["context_length"] = model.context_length
+            obj["max_model_len"] = model.context_length
         return obj
 
     async def models(self, request: web.Request) -> web.Response:

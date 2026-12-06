@@ -112,7 +112,7 @@ static int model_named(const char *req, size_t n, const char *id) {
 static void model_obj(App *a, JBuf *b) {
     jb_cstr(b, "{\"id\": ");
     jb_strz(b, a->model_id);
-    jb_printf(b, ", \"object\": \"model\", \"created\": %lld, \"owned_by\": \"gwenedeg\", \"context_length\": %d}", a->created, a->ctx);
+    jb_printf(b, ", \"object\": \"model\", \"created\": %lld, \"owned_by\": \"gwenedeg\", \"context_length\": %d, \"max_model_len\": %d}", a->created, a->ctx, a->ctx);
 }
 
 static void get_models(App *a, HttpConn *c, HttpReq *r, const char *id) {

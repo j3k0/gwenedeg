@@ -305,11 +305,23 @@ class SupervisorIntegrationTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(response.status, 200)
 
     async def test_models_health_and_validation(self) -> None:
-        await self.start_service()
+        models = {
+            "alpha": ModelConfig(name="alpha", command=self.command("alpha"), cwd=self.root, startup_timeout=5, context_length=131072),
+            "beta": ModelConfig(name="beta", command=self.command("beta"), cwd=self.root, startup_timeout=5),
+        }
+        await self.start_service(models=models)
         assert self.client
         async with self.client.get(self.base_url + "/v1/models") as response:
             data = await response.json()
             self.assertEqual([item["id"] for item in data["data"]], ["alpha", "beta"])
+            self.assertEqual(data["data"][0]["context_length"], 131072)
+            self.assertEqual(data["data"][0]["max_model_len"], 131072)
+            self.assertNotIn("context_length", data["data"][1])
+            self.assertNotIn("max_model_len", data["data"][1])
+        async with self.client.get(self.base_url + "/v1/models/alpha") as response:
+            item = await response.json()
+            self.assertEqual(item["context_length"], 131072)
+            self.assertEqual(item["max_model_len"], 131072)
         self.assertEqual((await self.chat("missing"))[0], 404)
         async with self.client.post(self.base_url + "/v1/chat/completions", data=b"not-json") as response:
             self.assertEqual(response.status, 400)

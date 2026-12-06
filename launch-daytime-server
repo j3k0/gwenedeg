@@ -1,12 +1,14 @@
 #!/bin/bash
-# The daytime server: the one place that says which gwenedeg config our dev machine serves by day.
-# Started as the systemd user unit runq-day (the nightly benchmark restores it after its run;
-# by hand: systemd-run --user --unit=runq-day --working-directory=$PWD --property=Restart=on-failure ./launch-daytime-server).
-#   ./launch-daytime-server          start it (exec launch-server with the settings below)
-#   ./launch-daytime-server --print  print "<config> <kv>" (for scripts)
-# History: saluki (q8-dot) until 2026-11-10; ista-iq3s q8-dot 2026-11-10; ista-iq3s q4-dot since 2026-11-11.
-DAY_CONFIG=ista-iq3s   # a launch-server config
-DAY_KV=q4-dot          # KV cache type ("" = the config's default)
+# The daytime server: the one place that says what our dev machine serves by day.
+# Since 2026-12-06: gwenedeg-meta (meta/README.md), several models live-switched behind one port (8417);
+# its models and default are in meta/local.toml (local, untracked: copy meta/example.toml).
+# Started as the systemd user unit runq-day (Restart=always, TimeoutStopSec=60).
+#   ./launch-daytime-server          start it (exec gwenedeg-meta)
+#   ./launch-daytime-server --print  print "<config> <kv>" of the default model, as a launch-server config (for scripts)
+# History: saluki (q8-dot) until 2026-11-10; ista-iq3s q8-dot 2026-11-10; ista-iq3s q4-dot 2026-11-11 to 2026-12-06;
+# gwenedeg-meta (default qwen3.8-27b-iq3s = ista-iq3s q4-dot) since 2026-12-06.
+DAY_CONFIG=ista-iq3s   # the launch-server config matching meta/local.toml's default_model
+DAY_KV=q4-dot          # its KV cache type ("" = the config's default)
 
 case "${1:-}" in
   --print) echo "$DAY_CONFIG ${DAY_KV:--}"; exit 0 ;;
@@ -14,4 +16,4 @@ case "${1:-}" in
   *) echo "usage: $0 [--print]" >&2; exit 2 ;;
 esac
 cd "$(dirname "$0")" || exit 1
-KV="$DAY_KV" exec ./launch-server "$DAY_CONFIG"
+exec meta/.venv/bin/gwenedeg-meta --config meta/local.toml

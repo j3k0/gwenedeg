@@ -170,6 +170,37 @@ static int test_kq_type(int type, int d, int k) {
         }
         free(xq); free(xs); free(xf); free(y0); free(y1);
     }
+    {   // kq2_rows (the GEMM's entry, per-32 activations): rows wider than k (ldx > k, as the prefill's xq_b rows), their
+        // sums xf k / 32 apart (act_prep_row), nb past KQ2_NCW; == the reference one activation row at a time
+        int nb = KQ2_NCW + 5, ldx = k + 64;
+        int8_t *xq = malloc((size_t)nb * k), *xqp = calloc((size_t)nb * ldx, 1);
+        float *xs = malloc(sizeof(float) * nb * k / 32), *xsp = calloc((size_t)nb * ldx / 32, sizeof(float));
+        float *xf = malloc(sizeof(float) * nb * k / 32);
+        float *y0 = malloc(sizeof(float) * nb * d), *y1 = malloc(sizeof(float) * nb * d);
+        rand_act(xq, xs, xf, nb, k, 1);
+        for (int b = 0; b < nb; b++) {
+            memcpy(xqp + (size_t)b * ldx, xq + (size_t)b * k, k);
+            memcpy(xsp + (size_t)b * ldx / 32, xs + (size_t)b * k / 32, sizeof(float) * k / 32);
+        }
+        kq2_rows(type, y0, d, xqp, ldx, xsp, xf, nb, kp, k, 0, d / KQ_ROWS);
+        for (int rb = 0; rb < d / KQ_ROWS; rb++) {
+            const uint8_t *wb = kp + (size_t)rb * nsb * kq_sb_bytes(type);
+            for (int b = 0; b < nb; b++) {
+                float *o = y1 + (size_t)b * d + rb * KQ_ROWS;
+                const int8_t *x = xq + (size_t)b * k;
+                const float *s = xs + (size_t)b * k / 32, *f = xf + (size_t)b * k / 32;
+                if (type == GGML_Q4_K) q4p_dot(o, d, wb, k, 1, x, k, s, k / 32, f, k / 32);
+                else if (type == GGML_Q5_K) q5p_dot(o, d, wb, k, 1, x, k, s, k / 32, f, k / 32);
+                else if (type == GGML_Q6_K) q6p_dot(o, d, wb, k, 1, x, k, s, k / 32);
+                else q3p_dot(o, d, wb, k, 1, x, k, s, k / 32);
+            }
+        }
+        if (memcmp(y0, y1, sizeof(float) * nb * d)) {
+            printf("FAIL kq2_rows %-6s d=%d k=%d nb=%d ldx=%d\n", kq_name(type), d, k, nb, ldx);
+            fail = 1;
+        }
+        free(xq); free(xqp); free(xs); free(xsp); free(xf); free(y0); free(y1);
+    }
     if (!fail) printf("ok   kq  %-9s d %3d k %4d\n", kq_name(type), d, k);
     free(kp);
     return fail;

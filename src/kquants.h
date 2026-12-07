@@ -959,17 +959,18 @@ typedef void (*Kq2fFn)(float *, size_t, const uint8_t *, int, int, const int8_t 
 
 static inline void kq2_rows(int type, float *out, size_t ldo, const int8_t *xq, size_t ldx, const float *xs, const float *xf,
                             int nb, const uint8_t *kp, int k, int rb0, int rb1) {
-    size_t bstride = (size_t)(k / QK_K) * kq_sb_bytes(type), ldxs = ldx / 32;
+    // (xf: k / 32 sums per activation row (act_prep_row, matvec_prep), not the row stride of xq / xs: ldx can be larger)
+    size_t bstride = (size_t)(k / QK_K) * kq_sb_bytes(type), ldxs = ldx / 32, ldxf = (size_t)k / 32;
     Kq2Fn f1 = type == GGML_Q4_K ? kq2_q4_1 : type == GGML_Q5_K ? kq2_q5_1 : type == GGML_Q3_K ? kq2_q3_1 : kq2_q6_1;
     Kq2Fn f8 = type == GGML_Q4_K ? kq2_q4_8 : type == GGML_Q5_K ? kq2_q5_8 : type == GGML_Q3_K ? kq2_q3_8 : kq2_q6_8;
     Kq2Fn fw = type == GGML_Q4_K ? kq2_q4_w : type == GGML_Q5_K ? kq2_q5_w : type == GGML_Q3_K ? kq2_q3_w : kq2_q6_w;
     for (int rb = rb0; rb < rb1; rb++) {
         const uint8_t *wb = kp + (size_t)rb * bstride;
-        if (nb == 1) { f1(out + (size_t)rb * KQ_ROWS, ldo, wb, k, 1, xq, ldx, xs, ldxs, xf, ldxs); continue; }
+        if (nb == 1) { f1(out + (size_t)rb * KQ_ROWS, ldo, wb, k, 1, xq, ldx, xs, ldxs, xf, ldxf); continue; }
         for (int b = 0, n; b < nb; b += n) {
             n = nb - b < KQ2_NCW ? nb - b : KQ2_NCW;
             (n <= KQ2_NC ? f8 : fw)(out + (size_t)b * ldo + (size_t)rb * KQ_ROWS, ldo, wb, k, n, xq + (size_t)b * ldx, ldx,
-                                    xs + (size_t)b * ldxs, ldxs, xf ? xf + (size_t)b * ldxs : NULL, ldxs);
+                                    xs + (size_t)b * ldxs, ldxs, xf ? xf + (size_t)b * ldxf : NULL, ldxf);
         }
     }
 }

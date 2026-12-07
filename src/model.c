@@ -8,6 +8,10 @@
 #include "q4e_model.h"     // Qwen3.8-Flash-Next (arch qwen4exp): the q4e_* loader below
 #include "safetensors.h"   // Looped-Qwen3.8-Flash-Next FP32 adapter overlay
 
+#ifndef Q8X_BLOCK_STRIDE
+#define Q8X_BLOCK_STRIDE Q8X_GROUP // (Q8P / Q8N: one 16-row block; Q8A defines two 8-row groups)
+#endif
+
 int GS = 0;
 int rq_actq_sim = 0; // (forward.c quantize(): a diagnostic activation format, GWENEDEG_ACTQ_SIM; docs/v4h.md)
 int rq_iq_gather = 0; // (iquants.h: the AVX-512 i-quant decode by gathers instead of VBMI, GWENEDEG_IQ_GATHER; a test switch)
@@ -1944,7 +1948,7 @@ static void prepare_worker(void *arg, int tid, int nt) {
         }
 #ifdef GWENEDEG_Q8X
         if (pack)
-            q8x_pack_blocks(t->p + (size_t)rb0 * ng * Q8X_GROUP(GS), qb, sb, nb, k, GS);
+            q8x_pack_blocks(t->p + (size_t)rb0 * ng * Q8X_BLOCK_STRIDE(GS), qb, sb, nb, k, GS);
 #endif
         prep_item_done(P, jj);
     }
@@ -2654,7 +2658,7 @@ static QuantizedTensor rows_from(const QuantizedTensor *t, int r0, int k) {
         s.kp = t->kp + rb * (k / lq_unit(t->type)) * lq_sb_bytes(t->type);
 #ifdef GWENEDEG_Q8X
     else if (t->p)
-        s.p = t->p + rb * (k / GS) * Q8X_GROUP(GS);
+        s.p = t->p + rb * (k / GS) * Q8X_BLOCK_STRIDE(GS);
 #endif
     else {
         s.q = t->q + (size_t)r0 * k;

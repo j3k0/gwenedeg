@@ -843,16 +843,19 @@ def test_kernels(a, res, tmp):
                 detail += f" (max abs diff {d.max():.3g} at pos {int(d.max(axis=1).argmax())})"
         res.report(same, f"kernels/{name}_b{chunk}", detail)
     # the AVX2 + F16C kernels (built with -march=znver2, so AVX-512 hosts run them too) == their definitions, bitwise
-    avx2 = os.path.join(ROOT, "build", "iq3s_avx2_test")
-    if os.path.exists(avx2):
-        p = subprocess.run([avx2], capture_output=True)
+    # both AVX2 kernel suites: K-quants / i-quants / Inkling, and the Q8A Q8_0 kernels
+    avx2 = [os.path.join(ROOT, "build", x) for x in ("iq3s_avx2_test", "q8_0_avx2_test")]
+    for path in avx2:
+        if not os.path.exists(path):
+            continue
+        p = subprocess.run([path], capture_output=True)
         out = p.stdout.decode(errors="replace")
         bad = [l for l in out.splitlines() if l.startswith("FAIL ")]
         ok = sum(l.startswith("ok ") for l in out.splitlines())
-        res.report(p.returncode == 0 and not bad, "kernels/avx2", f"build/iq3s_avx2_test: {ok} ok"
+        res.report(p.returncode == 0 and not bad, f"kernels/{os.path.basename(path)}", f"{ok} ok"
                    + (f"; exit {p.returncode}: " + "; ".join(bad)[:300] if p.returncode or bad else ""))
-    else:
-        print("      (kernels/avx2 skipped: no build/iq3s_avx2_test; make iq3s-avx2-test, x86-64)")
+    if not any(os.path.exists(path) for path in avx2):
+        print("      (AVX2 kernels skipped: no build/iq3s_avx2_test; make iq3s-avx2-test q8-avx2-test, x86-64)")
 
 
 # ----------------------------------------------------------------------------- greedy

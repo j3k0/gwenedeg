@@ -33,6 +33,8 @@
 #include "kvtype.h"   // the KV cache types (RQ_KV_*): element formats, tile sizes
 // AVX-512 VNNI kernels (defines GWENEDEG_VNNI when built for AVX-512 VNNI without -DGWENEDEG_GENERIC)
 #include "kernels_avx512.h"
+// AVX2 Q8_0 kernels (x86-64 without AVX-512 VNNI: defines GWENEDEG_Q8X there)
+#include "kernels_avx2.h"
 // NEON K-quant kernels (AArch64 with the dot product extension; defines GWENEDEG_NEON, GWENEDEG_KQX)
 #include "kernels_neon.h"
 // K-quants (GGUF Q3_K / Q4_K / Q5_K / Q6_K): block formats, repacked layouts, arithmetic, generic kernels

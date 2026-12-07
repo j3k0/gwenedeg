@@ -9,6 +9,15 @@ table, labelled with its release). Measurements and setups behind a figure are l
 
 ## Unreleased
 
+- **AVX2 Q8_0 kernels (`src/kernels_avx2.h`, `q8-avx2-test`):** Q8_0 GEMV / batched GEMM on
+  AVX2 + FMA hosts (Zen 2 / Zen 3), the same packed bytes as q / s, interleaved 8 rows per YMM.
+  On a 4-thread znver3 build, `Qwen3-0.6B Q8_0` prefill improves from ~119 to ~213 tok/s
+  (~1.8×) and decode from ~38 to ~71 tok/s. Bit-identical to the generic kernels, including
+  activations of -128; the model's packed stride is Q8X_BLOCK_STRIDE (two 8-row groups per
+  16-row loader block).
+- **AVX2 K-quant fix (`e74adbc`):** `kq2_rows` read the activation group sums at the row stride
+  under `--no-act256`; Q4_K / Q5_K logits were wrong on AVX2 hosts. Fixed, with a regression
+  test in `make iq3s-avx2-test`.
 - **`gwenedeg-meta` single-model supervisor:** live model switching through an OpenAI-compatible Python/
   `aiohttp` control plane, streamed-response pinning, bounded startup and process cleanup, and a backend-held
   OS lock that prevents two managed models from loading even across supervisor failure. `gwenedeg serve`

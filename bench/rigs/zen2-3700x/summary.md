@@ -1,5 +1,7 @@
 # AMD Ryzen 7 3700X 8-Core Processor (zen2, avx2), 8 cores, 125.7 GiB
 
+*Q8_0 on AVX2: measured before `cfbf0ca`; re-measure before quoting as current.*
+
 gwenedeg `4c951671f938`, 8 threads, 2026-12-07T08:12:13Z; read bandwidth {'1': 23.3, '4': 36.8, '8': 34.7, '16': 32.9} GB/s; disk {'seq_read_1m': {'mb_s': 6485.7, 'iops': 6185}, 'rand_read_4k_qd32': {'mb_s': 798.9, 'iops': 195036}, 'rand_read_4k_qd1': {'mb_s': 61.6, 'iops': 15044}}
 
 | model | prefill ~512 | decode | MTP long ctx | llama.cpp pp512 / tg128 | ik_llama.cpp pp512 / tg128 | cold prefill / decode |

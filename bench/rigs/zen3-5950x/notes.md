@@ -1,5 +1,9 @@
 # Notes: zen3-5950x (2026-12-06 / 07)
 
+**Q8_0 on AVX2 (2026-12-07):** these are pre-`cfbf0ca` measurements. The new AVX2 Q8_0 kernel was
+not measured on this box; the small-model numbers below must be re-measured before being quoted as current.
+
+
 Rented auction box, Ryzen 9 5950X (Zen 3, 16 cores, AVX2, no AVX-512), 128 GiB DDR4 ECC, datacenter NVMe;
 Debian 13, gcc 14. `scripts/rig_bench.py`, 16 threads. Read bandwidth 36-40 GB/s (`hw.json`, rerun at `a64f367`:
 `bench/bw.c` did not compile without AVX-512 before; the first `hw` run is `hw-45883a4.json`).

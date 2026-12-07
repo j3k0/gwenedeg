@@ -1,5 +1,9 @@
 # Notes: zen2-3700x (2026-12-07)
 
+**Q8_0 on AVX2 (2026-12-07):** these are pre-`cfbf0ca` measurements. The new AVX2 Q8_0 kernel was
+not measured on this box; the small-model numbers below must be re-measured before being quoted as current.
+
+
 Rented auction box: Ryzen 7 3700X (Zen 2, 8 cores, AVX2, no AVX-512), 128 GiB DDR4-2666 ECC (4 DIMMs) and a
 datacenter NVMe for the system and `models/` (the box's ten HDDs were not used). Debian 13, gcc 14. The whole run used
 `scripts/rig_bench.py` at `4c95167`, which includes the AVX2 K-quant fix (`e74adbc`) and the server_test deadlines

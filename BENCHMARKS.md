@@ -180,6 +180,9 @@ QSA sparse attention needs more than 2K tokens. MTP decode is 64 tokens at a 128
 (`-k q8-dot -D mtp -G 6 --tau 0.5`). Cold means the page cache was dropped first. The Engram table stays on the NVMe drive.
 Raw data, every command and its output: `bench/rigs/NAME/` (`summary.md`, `recipes.json`, `logs/`, `notes.md`).
 The prefill columns are close but not identical workloads: llama-bench times a bare 512-token batch.
+**Q8_0 on AVX2:** the Zen 2 and Zen 3 Q8_0 rows below were measured **before `cfbf0ca`** (the new AVX2 Q8_0 kernel).
+They are historical, not the current performance: do not use them for a current comparison or for the website without a
+re-measure on a quiet AVX2 box. The local shared-box A/B numbers for that kernel are not a substitute.
 
 ### AMD Ryzen 7 7700 8-Core (`zen4-7700`)
 

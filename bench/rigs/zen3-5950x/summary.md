@@ -1,5 +1,7 @@
 # AMD Ryzen 9 5950X 16-Core Processor (zen3, avx2), 16 cores, 125.7 GiB
 
+*Q8_0 on AVX2: measured before `cfbf0ca`; re-measure before quoting as current.*
+
 gwenedeg `45883a4aa2b1`, 16 threads, 2026-12-07T04:32:11Z; read bandwidth {'1': 36.3, '4': 40.4, '8': 39.3, '16': 38.3, '32': 36.9} GB/s; disk {'seq_read_1m': {'mb_s': 6877.5, 'iops': 6559}, 'rand_read_4k_qd32': {'mb_s': 993.0, 'iops': 242439}, 'rand_read_4k_qd1': {'mb_s': 61.1, 'iops': 14915}}
 
 | model | prefill ~512 | decode | MTP long ctx | llama.cpp pp512 / tg128 | ik_llama.cpp pp512 / tg128 | cold prefill / decode |

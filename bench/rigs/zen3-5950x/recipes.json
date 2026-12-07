@@ -343,5 +343,6 @@
   }
  ],
  "n": 7,
- "step_seconds": 0
+ "step_seconds": 0,
+ "note": "Small-model Q8_0 on AVX2: measured before cfbf0ca; re-measure before quoting as current."
 }

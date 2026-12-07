@@ -612,6 +612,7 @@ static void q4e_gemv_q5(int is_q5_1, const uint8_t *wb, size_t rb, int k, const 
 #endif
 
 #include "q4e_kern.h"
+#include "q4e_repack.h"
 
 static inline void q4e_mat_raw(int type, const uint8_t *wb, size_t rb, int k, const float *x, int ldx,
                                float *out, int ldo, int nb, int i0, int i1, float *tmp) {
@@ -641,6 +642,7 @@ static inline void q4e_mat_raw(int type, const uint8_t *wb, size_t rb, int k, co
 
 static inline void q4e_mat(const QuantizedTensor *w, int k, const float *x, int ldx, float *out, int ldo,
                            int nb, int i0, int i1, float *tmp) {
+    if (w->kp && q4e_rp_dispatch(w->type, w->kp, k, x, ldx, out, ldo, nb, i0, i1)) return;
     q4e_mat_raw(w->type, w->b, q4e_row_bytes(w->type, k), k, x, ldx, out, ldo, nb, i0, i1, tmp);
 }
 
@@ -674,6 +676,13 @@ static inline Q4eQxView q4e_moe_qx_view(const Q4eScratch *Sc, int k, int goff) {
 static inline void q4e_mat_qx(const QuantizedTensor *w, int k, const float *x, int ldx,
                               const Q4eQxView *V, int vmode, float *out, int ldo,
                               int nb, int i0, int i1, float *tmp) {
+    if (w->kp) {
+        if (V && vmode > 0 && q4e_k_qx_mode(w->type, k) == vmode &&
+            q4e_rp_dispatch_qx(w->type, w->kp, k, V, out, ldo, nb, i0, i1))
+            return;
+        if (q4e_rp_dispatch(w->type, w->kp, k, x, ldx, out, ldo, nb, i0, i1))
+            return;
+    }
     size_t rb = q4e_row_bytes(w->type, k);
     if (V && vmode > 0 && q4e_k_qx_mode(w->type, k) == vmode &&
         q4e_k_dispatch_qx(w->type, w->b, rb, k, V, out, ldo, nb, i0, i1))
@@ -2008,17 +2017,29 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                         const float *xb = Sc->cur;
                         float gbuf[16], ubuf[16];
                         if (L->exps_fused) {
-                            const uint8_t *eb = q4e_expert_rows(&L->gate_up_exps, 2 * I, D, e);
-                            size_t rb = q4e_row_bytes(L->gate_up_exps.type, D);
-                            q4e_mat_raw(L->gate_up_exps.type, eb, rb, D, xb, 0, gbuf - i0, 0, 1, i0, i1, tmp);
-                            q4e_mat_raw(L->gate_up_exps.type, eb, rb, D, xb, 0, ubuf - (I + i0), 0, 1, I + i0, I + i1, tmp);
+                            const uint8_t *ekp = L->gate_up_exps.kp ? q4e_rp_expert_ptr(L->gate_up_exps.kp, L->gate_up_exps.type, 2 * I, D, e) : NULL;
+                            if (ekp && q4e_rp_dispatch(L->gate_up_exps.type, ekp, D, xb, 0, gbuf - i0, 0, 1, i0, i1) &&
+                                       q4e_rp_dispatch(L->gate_up_exps.type, ekp, D, xb, 0, ubuf - (I + i0), 0, 1, I + i0, I + i1)) {
+                                // done via repacked tiles
+                            } else {
+                                const uint8_t *eb = q4e_expert_rows(&L->gate_up_exps, 2 * I, D, e);
+                                size_t rb = q4e_row_bytes(L->gate_up_exps.type, D);
+                                q4e_mat_raw(L->gate_up_exps.type, eb, rb, D, xb, 0, gbuf - i0, 0, 1, i0, i1, tmp);
+                                q4e_mat_raw(L->gate_up_exps.type, eb, rb, D, xb, 0, ubuf - (I + i0), 0, 1, I + i0, I + i1, tmp);
+                            }
                         } else {
-                            const uint8_t *gb = q4e_expert_rows(&L->gate_exps, I, D, e);
-                            const uint8_t *ub = q4e_expert_rows(&L->up_exps, I, D, e);
-                            q4e_mat_raw(L->gate_exps.type, gb, q4e_row_bytes(L->gate_exps.type, D), D,
-                                        xb, 0, gbuf - i0, 0, 1, i0, i1, tmp);
-                            q4e_mat_raw(L->up_exps.type, ub, q4e_row_bytes(L->up_exps.type, D), D,
-                                        xb, 0, ubuf - i0, 0, 1, i0, i1, tmp);
+                            const uint8_t *gkp = L->gate_exps.kp ? q4e_rp_expert_ptr(L->gate_exps.kp, L->gate_exps.type, I, D, e) : NULL;
+                            const uint8_t *ukp = L->up_exps.kp   ? q4e_rp_expert_ptr(L->up_exps.kp,   L->up_exps.type,   I, D, e) : NULL;
+                            if (!gkp || !q4e_rp_dispatch(L->gate_exps.type, gkp, D, xb, 0, gbuf - i0, 0, 1, i0, i1)) {
+                                const uint8_t *gb = q4e_expert_rows(&L->gate_exps, I, D, e);
+                                q4e_mat_raw(L->gate_exps.type, gb, q4e_row_bytes(L->gate_exps.type, D), D,
+                                            xb, 0, gbuf - i0, 0, 1, i0, i1, tmp);
+                            }
+                            if (!ukp || !q4e_rp_dispatch(L->up_exps.type, ukp, D, xb, 0, ubuf - i0, 0, 1, i0, i1)) {
+                                const uint8_t *ub = q4e_expert_rows(&L->up_exps, I, D, e);
+                                q4e_mat_raw(L->up_exps.type, ub, q4e_row_bytes(L->up_exps.type, D), D,
+                                            xb, 0, ubuf - i0, 0, 1, i0, i1, tmp);
+                            }
                         }
                         float *ho = Sc->moe_h + (size_t)slot * I + i0;
                         q4e_silu_mul_row(gbuf, ubuf, ho, i1 - i0);
@@ -2057,10 +2078,12 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                     int e = Sc->topk_id[slot];
                     float w = Sc->topk_w[slot];
                     const uint8_t *db = q4e_expert_rows(&L->down_exps, D, I, e);
+                    const uint8_t *dkp = L->down_exps.kp ? q4e_rp_expert_ptr(L->down_exps.kp, L->down_exps.type, D, I, e) : NULL;
                     const float *hb = Sc->moe_h + (size_t)slot * I;
                     for (int j0 = i0; j0 < i1; j0 += 16) {
                         int j1 = j0 + 16 < i1 ? j0 + 16 : i1;
-                        q4e_mat_raw(L->down_exps.type, db, drb, I, hb, 0, obuf - j0, 0, 1, j0, j1, tmp);
+                        if (!dkp || !q4e_rp_dispatch(L->down_exps.type, dkp, I, hb, 0, obuf - j0, 0, 1, j0, j1))
+                            q4e_mat_raw(L->down_exps.type, db, drb, I, hb, 0, obuf - j0, 0, 1, j0, j1, tmp);
                         for (int j = j0; j < j1; j++) out[j] += w * obuf[j - j0];
                     }
                 }
@@ -2091,16 +2114,26 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                         int ut = L->exps_fused ? L->gate_up_exps.type : L->up_exps.type;
                         size_t grb = q4e_row_bytes(gt, D), urb = q4e_row_bytes(ut, D);
                         int uoff = L->exps_fused ? I : 0;
+                        const uint8_t *gkp = L->exps_fused
+                            ? (L->gate_up_exps.kp ? q4e_rp_expert_ptr(L->gate_up_exps.kp, gt, 2 * I, D, e) : NULL)
+                            : (L->gate_exps.kp    ? q4e_rp_expert_ptr(L->gate_exps.kp,    gt, I, D, e) : NULL);
+                        const uint8_t *ukp = L->exps_fused
+                            ? gkp
+                            : (L->up_exps.kp      ? q4e_rp_expert_ptr(L->up_exps.kp,      ut, I, D, e) : NULL);
                         for (int g0 = 0; g0 < m_cnt; g0 += 64) {
                             int gn = m_cnt - g0 < 64 ? m_cnt - g0 : 64;
                             if (gu_qmode) {
                                 Q4eQxView Vg = q4e_moe_qx_view(Sc, D, goff + g0);
-                                q4e_k_dispatch_qx(gt, gb, grb, D, &Vg, gbuf - i0, 32, gn, i0, i1);
-                                q4e_k_dispatch_qx(ut, ub, urb, D, &Vg, ubuf - (uoff + i0), 32, gn, uoff + i0, uoff + i1);
+                                if (!gkp || !q4e_rp_dispatch_qx(gt, gkp, D, &Vg, gbuf - i0, 32, gn, i0, i1))
+                                    q4e_k_dispatch_qx(gt, gb, grb, D, &Vg, gbuf - i0, 32, gn, i0, i1);
+                                if (!ukp || !q4e_rp_dispatch_qx(ut, ukp, D, &Vg, ubuf - (uoff + i0), 32, gn, uoff + i0, uoff + i1))
+                                    q4e_k_dispatch_qx(ut, ub, urb, D, &Vg, ubuf - (uoff + i0), 32, gn, uoff + i0, uoff + i1);
                             } else {
                                 const float *xg = Sc->moe_xin + (size_t)(goff + g0) * D;
-                                q4e_mat_raw(gt, gb, grb, D, xg, D, gbuf - i0, 32, gn, i0, i1, tmp);
-                                q4e_mat_raw(ut, ub, urb, D, xg, D, ubuf - (uoff + i0), 32, gn, uoff + i0, uoff + i1, tmp);
+                                if (!gkp || !q4e_rp_dispatch(gt, gkp, D, xg, D, gbuf - i0, 32, gn, i0, i1))
+                                    q4e_mat_raw(gt, gb, grb, D, xg, D, gbuf - i0, 32, gn, i0, i1, tmp);
+                                if (!ukp || !q4e_rp_dispatch(ut, ukp, D, xg, D, ubuf - (uoff + i0), 32, gn, uoff + i0, uoff + i1))
+                                    q4e_mat_raw(ut, ub, urb, D, xg, D, ubuf - (uoff + i0), 32, gn, uoff + i0, uoff + i1, tmp);
                             }
                             for (int gg = 0; gg < gn; gg++) {
                                 float *ho = Sc->moe_h + (size_t)(goff + g0 + gg) * I + i0;
@@ -2160,14 +2193,20 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                         int m_cnt = Sc->exp_cnt[e];
                         int i0 = blk * 64, i1 = i0 + 64; if (i1 > D) i1 = D;
                         const uint8_t *db = q4e_expert_rows(&L->down_exps, D, I, e);
+                        const uint8_t *dkp = L->down_exps.kp ? q4e_rp_expert_ptr(L->down_exps.kp, L->down_exps.type, D, I, e) : NULL;
                         if (dn_qmode) {
                             Q4eQxView Vd = q4e_moe_qx_view(Sc, I, goff);
-                            q4e_k_dispatch_qx(L->down_exps.type, db, drb, I, &Vd,
-                                              Sc->moe_yout + (size_t)goff * D, D, m_cnt, i0, i1);
+                            if (!dkp || !q4e_rp_dispatch_qx(L->down_exps.type, dkp, I, &Vd,
+                                                            Sc->moe_yout + (size_t)goff * D, D, m_cnt, i0, i1))
+                                q4e_k_dispatch_qx(L->down_exps.type, db, drb, I, &Vd,
+                                                  Sc->moe_yout + (size_t)goff * D, D, m_cnt, i0, i1);
                         } else {
-                            q4e_mat_raw(L->down_exps.type, db, drb, I,
-                                        Sc->moe_h + (size_t)goff * I, I,
-                                        Sc->moe_yout + (size_t)goff * D, D, m_cnt, i0, i1, tmp);
+                            if (!dkp || !q4e_rp_dispatch(L->down_exps.type, dkp, I,
+                                                         Sc->moe_h + (size_t)goff * I, I,
+                                                         Sc->moe_yout + (size_t)goff * D, D, m_cnt, i0, i1))
+                                q4e_mat_raw(L->down_exps.type, db, drb, I,
+                                            Sc->moe_h + (size_t)goff * I, I,
+                                            Sc->moe_yout + (size_t)goff * D, D, m_cnt, i0, i1, tmp);
                         }
                     } else {
                         int blk = it - d_items;

@@ -6,6 +6,9 @@
 #include "internal.h"
 #include "inkling_model.h" // Inkling-2 (arch inkling2_loop): the ink_* loader below
 #include "q4e_model.h"     // Qwen3.8-Flash-Next (arch qwen4exp): the q4e_* loader below
+#define Q4E_REPACK_PACK_ONLY
+#include "q4e_repack.h"    // lossless 16-row VNNI-tiled repackers for qwen4exp (--repack)
+#undef Q4E_REPACK_PACK_ONLY
 #include "safetensors.h"   // Looped-Qwen3.8-Flash-Next FP32 adapter overlay
 
 #ifndef Q8X_BLOCK_STRIDE
@@ -1461,11 +1464,185 @@ static void q4e_free(RqModel *m) {
     if (!m->q4e) return;
     if (!m->borrowed) {
         q4e_loop_free(m->q4e->loop);
+        free_big(m->q4e->repack_buf, m->q4e->repack_bytes);
         free(m->q4e->buf);
         free(m->q4e->layer);
     }
     free(m->q4e);
     m->q4e = NULL;
+}
+
+typedef struct {
+    QuantizedTensor *qt;
+    int d, k, n_exp;
+    size_t dst_off;
+} Q4eRpItem;
+
+typedef struct {
+    const Q4eRpItem *it;
+    uint8_t *dst_base;
+    size_t rb;
+    size_t exp_src_bytes;
+    size_t exp_dst_bytes;
+    int ntiles;
+    long nwork;
+    long next;
+} Q4eRpJob;
+
+static size_t q4e_rp_raw_row_bytes(int type, int k) {
+    switch (type) {
+    case GGML_Q8_0:    return (size_t)(k >> 5) * 34;
+    case GGML_Q4_K:    return (size_t)(k >> 8) * 144;
+    case GGML_Q5_K:    return (size_t)(k >> 8) * 176;
+    case GGML_Q6_K:    return (size_t)(k >> 8) * 210;
+    case GGML_IQ3_XXS: return (size_t)(k >> 8) * 98;
+    case GGML_IQ4_XS:  return (size_t)(k >> 8) * 136;
+    default:           return 0;
+    }
+}
+
+static void q4e_rp_worker(void *arg, int tid, int nt) {
+    (void)tid; (void)nt;
+    Q4eRpJob *J = (Q4eRpJob *)arg;
+    const Q4eRpItem *it = J->it;
+    int type = it->qt->type;
+    for (;;) {
+        long idx = __atomic_fetch_add(&J->next, 1, __ATOMIC_RELAXED);
+        if (idx >= J->nwork) break;
+        if (it->n_exp > 1) {
+            int e = (int)idx;
+            q4e_rp_pack_tiles(type, J->dst_base + (size_t)e * J->exp_dst_bytes,
+                              it->qt->b + (size_t)e * J->exp_src_bytes, J->rb, it->d, it->k, 0, J->ntiles);
+        } else {
+            int t = (int)idx;
+            q4e_rp_pack_tiles(type, J->dst_base, it->qt->b, J->rb, it->d, it->k, t, t + 1);
+        }
+    }
+}
+
+static int q4e_rp_want(int mask, int type, int k) {
+    if (mask <= 0 || !q4e_rp_supported(type, k)) return 0;
+    if (mask & RQ_REPACK_ALL) return 1;
+    if (type == GGML_IQ3_XXS && (mask & RQ_REPACK_IQ3_XXS)) return 1;
+    return 0;
+}
+
+static void q4e_rp_add(Q4eRpItem *items, int *n, int cap, size_t *off, int mask,
+                       QuantizedTensor *qt, int d, int k, int n_exp) {
+    if (!qt || !qt->b || !q4e_rp_want(mask, qt->type, k)) return;
+    if (*n >= cap) return;
+    int ne = n_exp > 0 ? n_exp : 1;
+    size_t sz = (size_t)ne * q4e_rp_mat_bytes(qt->type, d, k);
+    if (!sz) return;
+    *off = (*off + 63) & ~(size_t)63;
+    items[*n] = (Q4eRpItem){ qt, d, k, ne, *off };
+    (*n)++;
+    *off += sz;
+}
+
+static void drop_cached(int fd, const void *base, const void *mapped, size_t n);
+static void q4e_repack_all(RqModel *m, int fd, int drop, LoadErr *e) {
+    Q4eModel *q = m->q4e;
+    if (!q || m->repack <= 0) return;
+    const Config *p = &m->config;
+    const Hybrid *hy = &m->hy;
+    int D = p->dim, H = p->n_heads, KV = p->n_kv_heads, hd = p->head_dim;
+    int hc_dim = q->hc * D, hc_lr = q->hc_lr;
+    int cap = p->n_layers * 24 + 8;
+    Q4eRpItem *items = malloc((size_t)cap * sizeof(*items));
+    if (!items) load_fail(e, "malloc failed!");
+    int n = 0;
+    size_t off = 0;
+    int mask = m->repack;
+
+    for (int l = 0; l < p->n_layers; l++) {
+        Q4eLayer *L = &q->layer[l];
+        if (L->hc_attn.down_inject.b)
+            q4e_rp_add(items, &n, cap, &off, mask, &L->hc_attn.down_inject, hc_lr + q->hc, hc_dim, 0);
+        else {
+            q4e_rp_add(items, &n, cap, &off, mask, &L->hc_attn.down, hc_lr, hc_dim, 0);
+            q4e_rp_add(items, &n, cap, &off, mask, &L->hc_attn.inject, q->hc, hc_dim, 0);
+        }
+        q4e_rp_add(items, &n, cap, &off, mask, &L->hc_attn.up, hc_dim, hc_lr, 0);
+
+        if (L->hc_ffn.down_inject.b)
+            q4e_rp_add(items, &n, cap, &off, mask, &L->hc_ffn.down_inject, hc_lr + q->hc, hc_dim, 0);
+        else {
+            q4e_rp_add(items, &n, cap, &off, mask, &L->hc_ffn.down, hc_lr, hc_dim, 0);
+            q4e_rp_add(items, &n, cap, &off, mask, &L->hc_ffn.inject, q->hc, hc_dim, 0);
+        }
+        q4e_rp_add(items, &n, cap, &off, mask, &L->hc_ffn.up, hc_dim, hc_lr, 0);
+
+        if (L->is_recr) {
+            if (L->wqkv_z.b) q4e_rp_add(items, &n, cap, &off, mask, &L->wqkv_z, hy->conv_dim + hy->vdim, D, 0);
+            else {
+                q4e_rp_add(items, &n, cap, &off, mask, &L->wqkv, hy->conv_dim, D, 0);
+                q4e_rp_add(items, &n, cap, &off, mask, &L->wz, hy->vdim, D, 0);
+            }
+            if (L->wba.b) q4e_rp_add(items, &n, cap, &off, mask, &L->wba, 2 * hy->nv, D, 0);
+            else {
+                q4e_rp_add(items, &n, cap, &off, mask, &L->wa, hy->nv, D, 0);
+                q4e_rp_add(items, &n, cap, &off, mask, &L->wb, hy->nv, D, 0);
+            }
+            q4e_rp_add(items, &n, cap, &off, mask, &L->wso, D, hy->vdim, 0);
+        } else {
+            q4e_rp_add(items, &n, cap, &off, mask, &L->wq, 2 * H * hd, D, 0);
+            q4e_rp_add(items, &n, cap, &off, mask, &L->wk, KV * hd, D, 0);
+            q4e_rp_add(items, &n, cap, &off, mask, &L->wv, KV * hd, D, 0);
+            q4e_rp_add(items, &n, cap, &off, mask, &L->wo, D, H * hd, 0);
+            if (L->compress_ratio > 0) {
+                q4e_rp_add(items, &n, cap, &off, mask, &L->idx_q, q->idx_n_head * q->idx_head_dim, D, 0);
+                q4e_rp_add(items, &n, cap, &off, mask, &L->idx_k, q->idx_head_dim, D, 0);
+            }
+        }
+        if (L->is_ple) {
+            q4e_rp_add(items, &n, cap, &off, mask, &L->ple_key, hc_dim, q->ple_dim, 0);
+            q4e_rp_add(items, &n, cap, &off, mask, &L->ple_value, D, q->ple_dim, 0);
+        }
+        if (L->exps_fused) {
+            q4e_rp_add(items, &n, cap, &off, mask, &L->gate_up_exps, 2 * q->exp_ffn, D, q->n_experts);
+        } else {
+            q4e_rp_add(items, &n, cap, &off, mask, &L->gate_exps, q->exp_ffn, D, q->n_experts);
+            q4e_rp_add(items, &n, cap, &off, mask, &L->up_exps, q->exp_ffn, D, q->n_experts);
+        }
+        q4e_rp_add(items, &n, cap, &off, mask, &L->down_exps, D, q->exp_ffn, q->n_experts);
+        q4e_rp_add(items, &n, cap, &off, mask, &L->sh_gate, q->shexp_ffn, D, 0);
+        q4e_rp_add(items, &n, cap, &off, mask, &L->sh_up, q->shexp_ffn, D, 0);
+        q4e_rp_add(items, &n, cap, &off, mask, &L->sh_down, D, q->shexp_ffn, 0);
+    }
+    q4e_rp_add(items, &n, cap, &off, mask, &q->hc_head.down, hc_lr, hc_dim, 0);
+    q4e_rp_add(items, &n, cap, &off, mask, &q->hc_head.up, hc_dim, hc_lr, 0);
+
+    if (n == 0 || off == 0) { free(items); return; }
+    off = (off + 4095) & ~(size_t)4095;
+    q->repack_buf = alloc_big(off);
+    if (!q->repack_buf) { free(items); load_fail(e, "q4e repack alloc_big failed!"); }
+    q->repack_bytes = off;
+
+    for (int i = 0; i < n; i++) {
+        Q4eRpItem *it = &items[i];
+        size_t rb = q4e_rp_raw_row_bytes(it->qt->type, it->k);
+        size_t exp_src = (size_t)it->d * rb;
+        size_t exp_dst = q4e_rp_mat_bytes(it->qt->type, it->d, it->k);
+        int ntiles = (it->d + 15) / 16;
+        long nwork = it->n_exp > 1 ? (long)it->n_exp : (long)ntiles;
+        Q4eRpJob job = { it, q->repack_buf + it->dst_off, rb, exp_src, exp_dst, ntiles, nwork, 0 };
+        rq_parallel(q4e_rp_worker, &job);
+        it->qt->kp = q->repack_buf + it->dst_off;
+        size_t src_tot = (size_t)it->n_exp * exp_src;
+        if (drop || src_tot >= (16u << 20)) {
+#if !defined(_WIN32) && defined(MADV_DONTNEED)
+            uintptr_t p0 = ((uintptr_t)it->qt->b + 4095u) & ~(uintptr_t)4095u;
+            uintptr_t p1 = ((uintptr_t)it->qt->b + src_tot) & ~(uintptr_t)4095u;
+            if (p1 > p0) madvise((void *)p0, (size_t)(p1 - p0), MADV_DONTNEED);
+#endif
+            if (fd >= 0 && it->qt->b >= m->gguf.map && it->qt->b < m->gguf.map + m->gguf.size)
+                drop_cached(fd, m->gguf.map, it->qt->b, src_tot);
+        }
+    }
+    if (drop && fd >= 0)
+        drop_cached(fd, m->gguf.map, m->gguf.map, 0);
+    free(items);
 }
 
 static void gguf_map_mtp(RqModel *m) {
@@ -2525,6 +2702,8 @@ static void load_model(RqModel *m, const char *path, const RqModelOpts *o, Loade
         }
     }
     int drop = drop_page_cache(m, o);
+    if (m->is_gguf && m->q4e && m->repack > 0)
+        q4e_repack_all(m, fileno(file), drop, e);
     if (prepare_weights(m, fileno(file), drop, e, warning, wlen) && drop)
         drop_cached(fileno(file), map, map, 0); // (the rest: partial pages, readahead; mapped pages stay)
     mem_warn(m);
@@ -2977,7 +3156,7 @@ int rq_dequant_rows(const RqModel *m, const char *name, size_t nlen, long r0, lo
 int rq_repack_info(const RqModel *m, RqRepackInfo *ri) {
     memset(ri, 0, sizeof(*ri));
     if (!m || !m->has_weights) return RQ_ERR_STATE;
-    if (m->ink) return RQ_ERR_ARG; // (no forward passes to time yet; its weights are not prep_mats roles)
+    if (m->ink || m->q4e) return RQ_ERR_ARG; // (not prep_mats roles)
     ri->available = iq_repack_type(GGML_IQ3_S) != GGML_IQ3_S;
     ri->weights = m->mem.weights;
     static const int types[RQ_REPACK_TYPES] = { GGML_IQ3_S, GGML_IQ3_XXS, GGML_IQ1_S, GGML_IQ1_M };

@@ -23,6 +23,7 @@ static inline float bf16_f32(uint16_t h) {
 #include "../../src/kquants.h"
 #include "../../src/iquants.h"
 #include "../../src/q4e_kern.h"
+#include "../../src/q4e_repack.h"
 
 static uint64_t rng_s = 0x123456789abcdef0ULL;
 static uint32_t rng_u32(void) {
@@ -252,5 +253,69 @@ int main(void) {
         free(w);
     }
     printf("Result (%s): %d/%d passed\n", backend, n_types - fail, n_types);
+
+    // Also test VNNI-tiled repacked kernels (including partial 16-row tile nrows=20 and batch-size bit-exactness)
+    const struct { int type; const char *name; } rp_types[] = {
+        { GGML_Q8_0, "Q8_0/rp" }, { GGML_Q4_K, "Q4_K/rp" }, { GGML_Q5_K, "Q5_K/rp" },
+        { GGML_Q6_K, "Q6_K/rp" }, { GGML_IQ3_XXS, "IQ3_XXS/rp" }, { GGML_IQ4_XS, "IQ4_XS/rp" },
+    };
+    const int n_rp = (int)(sizeof(rp_types) / sizeof(rp_types[0]));
+    const int rp_rows = 20;
+    printf("Testing %d repacked VNNI-tiled types on %s (nrows=%d, k=%d)...\n", n_rp, backend, rp_rows, k);
+    for (int ti = 0; ti < n_rp; ti++) {
+        int type = rp_types[ti].type;
+        size_t rb = type_row_bytes(type, k);
+        uint8_t *w = malloc((size_t)rp_rows * rb);
+        for (int r = 0; r < rp_rows; r++) fill_valid_row(type, w + (size_t)r * rb, k);
+        size_t rpb = q4e_rp_mat_bytes(type, rp_rows, k);
+        uint8_t *kp = aligned_alloc(64, (rpb + 63) & ~(size_t)63);
+        q4e_rp_pack_matrix(type, kp, w, rb, rp_rows, k);
+
+        float ref_w[20 * 512];
+        for (int r = 0; r < rp_rows; r++) ref_dequant_row(type, w + (size_t)r * rb, k, ref_w + (size_t)r * k);
+
+        double worst_cos = 1.0, worst_rel = 0.0;
+        float out_nb1[20], out_nb12[12 * 20];
+        int det_ok = 1;
+        for (int ni = 0; ni < 4; ni++) {
+            int nb = nbs[ni];
+            float out_simd[12 * 20], out_ref[12 * 20];
+            Q4E_QINV();
+            int ok = q4e_rp_dispatch(type, kp, k, x, k, out_simd, rp_rows, nb, 0, rp_rows);
+            if (!ok) {
+                printf("  FAIL %-10s nb=%d: q4e_rp_dispatch returned 0!\n", rp_types[ti].name, nb);
+                fail++;
+                continue;
+            }
+            if (nb == 1) memcpy(out_nb1, out_simd, sizeof(out_nb1));
+            if (nb == 12) {
+                memcpy(out_nb12, out_simd, sizeof(out_nb12));
+                if (memcmp(out_nb1, out_nb12, sizeof(out_nb1)) != 0) det_ok = 0;
+            }
+            for (int b = 0; b < nb; b++) {
+                for (int r = 0; r < rp_rows; r++) {
+                    double s = 0.0;
+                    for (int c = 0; c < k; c++) s += (double)ref_w[(size_t)r * k + c] * (double)x[(size_t)b * k + c];
+                    out_ref[(size_t)b * rp_rows + r] = (float)s;
+                }
+            }
+            double dot = 0, na = 0, nb2 = 0, err2 = 0;
+            for (int i = 0; i < nb * rp_rows; i++) {
+                double a = out_ref[i], bb = out_simd[i];
+                dot += a * bb; na += a * a; nb2 += bb * bb;
+                err2 += (a - bb) * (a - bb);
+            }
+            double cos = dot / (sqrt(na * nb2) + 1e-12);
+            double rel = sqrt(err2 / (na + 1e-12));
+            if (cos < worst_cos) worst_cos = cos;
+            if (rel > worst_rel) worst_rel = rel;
+        }
+        int ok_t = (worst_cos > 0.999 && worst_rel < 0.03 && det_ok);
+        printf("  %-4s %-10s min_cos=%.6f  max_rel_l2=%.5f  det=%s\n",
+               ok_t ? "PASS" : "FAIL", rp_types[ti].name, worst_cos, worst_rel, det_ok ? "bit-exact" : "DIFF");
+        if (!ok_t) fail++;
+        free(kp);
+        free(w);
+    }
     return fail ? 1 : 0;
 }

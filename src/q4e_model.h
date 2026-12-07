@@ -96,6 +96,8 @@ typedef struct Q4eModel {
     Q4eLayer *layer;                  // [n_layers]
     uint8_t *buf;                     // one allocation for copied F32 norms/convs/routers
     size_t buf_bytes;
+    uint8_t *repack_buf;              // 64-byte aligned 16-row VNNI-tiled repacked weights (--repack)
+    size_t repack_bytes;
 
     // MTP block (blk.<n_layers> when nextn_predict_layers == 1)
     int has_mtp;

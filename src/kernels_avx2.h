@@ -3,9 +3,10 @@
  * Weights are repacked once at load ("Q8A"): a group of 8 rows (one YMM lane per row), per activation group:
  *   gs/4 steps of 32 bytes: lane r, byte j = W[8*rg + r][gs*g + 4*st + j] (signed int8)
  *   then 8 fp32 scales, one per row
- * No horizontal sums, and no weight offset / activation correction. AVX2 has no vpdpbusd: each 4-column step uses
- * abs(w) * sign(x, w) with vpmaddubsw, whose int16 pair sums stay in range (|w| <= 128, |x| <= 128, the pair at most
- * 32,512; -128 * -128 twice = -32,768 exactly), then vpmaddwd -> exact int32 group sums.
+ * No horizontal sums, and no weight offset / activation correction. AVX2 has no vpdpbusd: each 4-column step sign-extends
+ * w and x to int16 and uses vpmaddwd, so the pair products and their sums are exact (|w*x| <= 16,384; -128 * -128
+ * included). Do not replace that with vpmaddubsw's abs(w) / sign(x, w) trick: negating an x of -128 wraps it, and
+ * vpmaddubsw saturates its int16 pair sums.
  *
  * The float fold is q8p_fold's (and dot_q8's compiled form), group by group in order, each operation explicitly rounded:
  * val = val + ((ws * xs) * (float) isum), so decode and batched passes agree bit for bit.

@@ -380,10 +380,15 @@ difference is the empty `<think>\n\n</think>\n\n` that gwenedeg keeps before eac
 far (`pos0 + 1`): max |diff| 6-25 on all three cases, and the turn-2 reply forgets the name; the
 `\n` after `<|im_end|>` dropped from the history: the template-rendering check on all three.
 
-Builds without AVX-512 (e.g. `-march=x86-64-v3`) use the generic kernels and pass the logits,
-batched and thread tests, but not the greedy goldens: the rest of the float code (rmsnorm,
-softmax, attention) is vectorized at a different width and rounds differently. The greedy
-goldens belong to AVX-512 (`-march=native` here) builds.
+Builds without AVX-512 (e.g. `-march=x86-64-v3`) use the AVX2 kernels (K-quants, i-quants, the Inkling
+MoE formats; Q8_0 the generic one) and pass the logits, batched and thread tests, but not the greedy
+goldens: the rest of the float code (rmsnorm, softmax, attention) is vectorized at a different width and
+rounds differently. The greedy goldens belong to AVX-512 (`-march=native` here) builds. On the AVX2 rigs
+(Zen 2 / Zen 3, 2026-12-07, `bench/rigs/*/notes.md`) the same 17 `make test` checks fail for that reason: `greedy/*` (10),
+`chat/thinking` (turn 1's reasoning does not end within `-n`), `kv_q4_logits/en` (cos mean 0.9876 < 0.99),
+`admit_chunk_qwen35/*` (5: every reply == alone, but /health sees fewer requests parked at once and the greedy
+`thinking` reply runs to its limit: other replies, other timing); in `make test-models` the `greedy` goldens. Reproduce a rig's
+failure with run_tests.sh's environment (`GWENEDEG_ACT256=0`, `OMP_NUM_THREADS=8`), not a plain CLI run.
 
 Attention blocks (Step 7a): the attention is defined over blocks of 256 positions (per block the max,
 exponentials, sum and weighted V, then a fixed-order combination; `src/kernels_avx512.h` header). Up

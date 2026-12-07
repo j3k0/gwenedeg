@@ -12,7 +12,6 @@ import argparse
 import os
 import subprocess
 import sys
-import tempfile
 
 import numpy as np
 
@@ -21,6 +20,7 @@ sys.path.insert(0, HERE)
 import ggufmini as G  # noqa: E402
 import make_synth_nl as MK  # noqa: E402
 import ref_forward as R  # noqa: E402
+import tmpdir  # noqa: E402  (removed at exit and on a kill too, tests/tmpdir.py)
 
 ROOT = os.path.dirname(HERE)
 TEXT = ("The quick brown fox jumps over the lazy dog, and then it kept running through the forest for a very long time "
@@ -54,7 +54,7 @@ def main():
                 return 2
             MK.build(G.GgufFile(a.src), a.model)
     res = []
-    tmp = tempfile.mkdtemp(prefix="nl-")
+    tmp = tmpdir.mkdtemp(prefix="nl-")
 
     def logits(binary, b, th, tag):
         path = os.path.join(tmp, tag + ".bin")

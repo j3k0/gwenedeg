@@ -241,6 +241,11 @@ def main():
     lh = engine(a.gwenedeg, tiny, lids, 64, os.path.join(a.work, "long-f16.bin"), ("-k", "f16"))
     cc = cos(lh[256:, :VU], lf[256:, :VU])
     check(float(cc.mean()) >= 0.6, f"tiny -k f16 vs -k f32, positions 256-399: cos mean {cc.mean():.4f} >= 0.6")
+    # the same with -k q4-dot (gwenedeg-meta's setting for Inkling): 4-bit V on hd 32 flips more routers, so a
+    # lower bar: measured 0.4085 (without the rotation: 0.1982)
+    lq = engine(a.gwenedeg, tiny, lids, 64, os.path.join(a.work, "long-q4-dot.bin"), ("-k", "q4-dot"))
+    cc = cos(lq[256:, :VU], lf[256:, :VU])
+    check(float(cc.mean()) >= 0.3, f"tiny -k q4-dot vs -k f32, positions 256-399: cos mean {cc.mean():.4f} >= 0.3")
 
     print(f"ink_fwd_check: {'PASS' if ok else 'FAIL (' + '; '.join(fails) + ')'}")
     return 0 if ok else 1

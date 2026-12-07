@@ -18,6 +18,7 @@ that is not rewritten when the code moves on.
 | document | kind | contents |
 |---|---|---|
 | [server.md](server.md) | reference | `gwenedeg serve`: flags, endpoints and request fields, tool calls, prefix reuse, constrained decoding, speculation, agent sessions with pi, the Qwen3.8-27B setup, LiteLLM judge, limitations |
+| [docker.md](docker.md) | reference | portable multi-ISA Docker images (`gwenedeg` and `gwenedeg-meta`): building, running, volumes (`/models`, `/kv-cache`), `meta.toml`, Docker Compose, environment variables |
 | [memory-admission.md](memory-admission.md) | design + reference | `--admit worst / bound / chunk`: leases, the live budget, parking, swapping to disk, yielding; options, tests; the measurements still open |
 | [kv-disk.md](kv-disk.md) | reference | the KV cache's disk tier (`--kv-disk`): what is saved and when, file layout and locking, the MTP view's files, measured save and load times |
 

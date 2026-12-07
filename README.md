@@ -117,7 +117,7 @@ chat templates and what is not supported (legacy `qwen3moe` / `qwen35moe`, image
 | | |
 |---|---|
 | **Users** | [docs/usage.md](docs/usage.md): command line, memory check, chat, speculative decoding, KV cache types · [docs/models.md](docs/models.md): model sets and files |
-| **Operators** | [docs/server.md](docs/server.md): `gwenedeg serve` flags, endpoints, tool calls, speculation, pi / LiteLLM setups · [docs/memory-admission.md](docs/memory-admission.md): `--admit` · [docs/kv-disk.md](docs/kv-disk.md): the disk tier |
+| **Operators** | [docs/server.md](docs/server.md): `gwenedeg serve` flags, endpoints, tool calls, speculation, pi / LiteLLM setups · [docs/docker.md](docs/docker.md): portable multi-ISA Docker images (`gwenedeg` & `gwenedeg-meta`), volumes, TOML config · [docs/memory-admission.md](docs/memory-admission.md): `--admit` · [docs/kv-disk.md](docs/kv-disk.md): the disk tier |
 | **Internals** | [docs/library.md](docs/library.md): the C API and source map · [docs/iquants.md](docs/iquants.md) · [docs/kv-quant.md](docs/kv-quant.md) · [docs/qwen35.md](docs/qwen35.md) · [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): changes from qwen3.c, rejected experiments, CI |
 | **Measurements** | [BENCHMARKS.md](BENCHMARKS.md), [bench/](bench/) (raw logs), [CHANGELOG.md](CHANGELOG.md) (what moved per release) |
 | **Open work** | [TODO.md](TODO.md), [IDEAS.md](IDEAS.md) |

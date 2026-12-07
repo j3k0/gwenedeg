@@ -9,6 +9,10 @@ measurements are only in [History](#history-earlier-measurements) and are labell
 generic paths, nothing measured was changed.) The binary was called `runq` until 2026-11-22 (after qwen3.c's
 `runq.c`, where it started); older raw data and logs use that name, and the commands below use `gwenedeg`.
 
+The [rented rigs section](#rented-rigs-zen-2-zen-3-zen-4-vs-llamacpp-and-ik_llamacpp-2026-12-06--07) is three
+other machines (Zen 2 / Zen 3 / Zen 4 auction boxes, 2026-12-06 / 07), each against llama.cpp and ik_llama.cpp on
+the same box.
+
 The [Qwen3.8-27B on AVX2 section](#qwen38-27b-iq3_s-on-avx2-without-avx-512-2026-12-01) is on a different machine
 (32-core AMD EPYC 7502P Zen 2, AVX2/FMA/F16C, no AVX-512) and measures the AVX2 kernels (commit `3a24e26`) against
 the generic C baseline (`5541225`).
@@ -164,6 +168,75 @@ VNNI weights (~630 MB, ~55 ms to pack). mynah-slm reports a 0.14-0.15 s model lo
   23.6), 1 run Q4_K_M; ~65-90 s per run, so not repeated more.
 - mynah-slm decode is flat from 4 threads; its Q4_K_M (0.40 GB) is no faster than Q8_0 here, so it
   is compute-bound (~13 GB/s), not bandwidth-bound.
+
+## Rented rigs: Zen 2, Zen 3, Zen 4 vs llama.cpp and ik_llama.cpp (2026-12-06 / 07)
+
+Three auction boxes, billed by the hour, each set up from scratch (Debian 13, gcc 14.2) and measured by
+`scripts/rig_bench.py` (see [Methodology](#methodology)). All three runs ran the same sweep on the same files.
+llama.cpp (`527b671`) and ik_llama.cpp (`d6960b3`) were built with `-DGGML_NATIVE=ON` and measured with
+`llama-bench -p 512 -n 128 -r 2 -fa on`. gwenedeg ran on all physical cores with `-t 0 -r 0 --page-cache keep`,
+timed by its `[timing]` lines: about 504 chat-template prompt tokens and 128 generated tokens, best of 2 warm runs. The longer prefill is 1,500 tokens, or 2,389 for Qwen4, whose
+QSA sparse attention needs more than 2K tokens. MTP decode is 64 tokens at a 128K context for Qwen4 and 98K for the 27B
+(`-k q8-dot -D mtp -G 6 --tau 0.5`). Cold means the page cache was dropped first. The Engram table stays on the NVMe drive.
+Raw data, every command and its output: `bench/rigs/NAME/` (`summary.md`, `recipes.json`, `logs/`, `notes.md`).
+The prefill columns are close but not identical workloads: llama-bench times a bare 512-token batch.
+
+### AMD Ryzen 7 7700 8-Core (`zen4-7700`)
+
+8 cores, avx512-vnni, 62.5 GiB (2x DDR5-4800), read bandwidth 56.1 GB/s; gwenedeg `d8b2e25`, 8 threads.
+
+| model | prefill ~512 | decode | longer prefill | MTP decode (accepted) | llama.cpp pp512 / tg128 | ik_llama.cpp pp512 / tg128 | cold prefill / decode |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Qwen4-35B-A3B UD-IQ4_XS | 90.2 | 17.3 | 63.0 (2,389 QSA) | 23.1 (84%) | 174.7 / 17.7 | 332.0 / 18.5 | 71.9 / 16.7 |
+| Qwen4-35B-A3B UD-IQ3_XXS | 84.2 | 16.0 | 60.0 (2,389 QSA) | 21.4 (79%) | 165.2 / 16.6 | 308.0 / 17.4 | 70.4 / 15.4 |
+| Qwen3.8-27B IQ3_S (ISTA, MTP) | 70.2 | 4.0 | 69.5 (1,500) | 6.9 (58%) | 49.0 / 3.9 | 76.1 / 3.7 | — |
+| Qwen3.8-27B Q4_K_M | 66.7 | 3.2 | 66.3 (1,500) | 7.3 (58%) | 33.9 / 3.2 | 74.7 / 3.2 | — |
+| Qwen3.5-4B Q8_0 | 428.8 | 11.0 | 427.6 (1,500) | — | 149.3 / 11.5 | 409.1 / 11.5 | — |
+| Qwen3.5-0.8B Q8_0 | 2,449 | 59.2 | 2,404 (1,500) | — | 906.5 / 60.5 | 2,311 / 61.3 | — |
+| Qwen3-0.6B Q8_0 | 2,826 | 72.4 | 2,169 (1,500) | — | 1,090 / 79.9 | 2,369 / 78.7 | — |
+
+### AMD Ryzen 9 5950X 16-Core (`zen3-5950x`)
+
+16 cores, avx2, 125.7 GiB (4x DDR4-2666), read bandwidth 40.4 GB/s; gwenedeg `45883a4`, 16 threads.
+
+| model | prefill ~512 | decode | longer prefill | MTP decode (accepted) | llama.cpp pp512 / tg128 | ik_llama.cpp pp512 / tg128 | cold prefill / decode |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Qwen4-35B-A3B UD-IQ4_XS | 92.0 | 12.0 | 67.9 (2,389 QSA) | 16.0 (88%) | 128.8 / 11.5 | 225.6 / 12.2 | 68.5 / 11.5 |
+| Qwen4-35B-A3B UD-IQ3_XXS | 80.2 | 11.7 | 59.7 (2,389 QSA) | 15.5 (79%) | 125.6 / 11.3 | 212.5 / 12.1 | 63.0 / 11.5 |
+| Qwen3.8-27B IQ3_S (ISTA, MTP) | 31.0 | 2.7 | 30.4 (1,500) | 4.7 (60%) | 32.6 / 3.0 | 39.3 / 3.1 | — |
+| Qwen3.8-27B Q4_K_M | 30.9 | 2.2 | 29.7 (1,500) | 5.0 (59%) | 29.1 / 2.2 | 39.2 / 2.3 | — |
+| Qwen3.5-4B Q8_0 | 53.5 | 7.3 | 52.0 (1,500) | — | 137.1 / 7.7 | 228.7 / 8.0 | — |
+| Qwen3.5-0.8B Q8_0 | 346.2 | 38.1 | 304.7 (1,500) | — | 780.6 / 41.3 | 1,306 / 42.4 | — |
+| Qwen3-0.6B Q8_0 | 348.9 | 47.9 | 293.3 (1,500) | — | 982.8 / 54.9 | 1,460 / 56.0 | — |
+
+### AMD Ryzen 7 3700X 8-Core (`zen2-3700x`)
+
+8 cores, avx2, 125.7 GiB (4x DDR4-2666), read bandwidth 36.8 GB/s; gwenedeg `4c95167`, 8 threads.
+
+| model | prefill ~512 | decode | longer prefill | MTP decode (accepted) | llama.cpp pp512 / tg128 | ik_llama.cpp pp512 / tg128 | cold prefill / decode |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Qwen4-35B-A3B UD-IQ4_XS | 48.1 | 10.5 | 33.3 (2,389 QSA) | 14.5 (88%) | 71.7 / 10.4 | 107.9 / 11.3 | 39.0 / 10.2 |
+| Qwen4-35B-A3B UD-IQ3_XXS | 46.8 | 9.6 | 32.8 (2,389 QSA) | 13.1 (79%) | 70.0 / 9.9 | 101.7 / 11.0 | 40.8 / 9.4 |
+| Qwen3.8-27B IQ3_S (ISTA, MTP) | 14.4 | 2.4 | 14.0 (1,500) | 4.3 (60%) | 14.8 / 2.1 | 16.6 / 2.6 | — |
+| Qwen3.8-27B Q4_K_M | 15.6 | 2.0 | 15.2 (1,500) | 4.7 (59%) | 14.7 / 2.0 | 16.5 / 2.1 | — |
+| Qwen3.5-4B Q8_0 | 24.6 | 6.8 | 24.3 (1,500) | — | 67.9 / 7.0 | 102.8 / 7.3 | — |
+| Qwen3.5-0.8B Q8_0 | 167.6 | 34.7 | 161.3 (1,500) | — | 402.3 / 35.8 | 604.0 / 37.9 | — |
+| Qwen3-0.6B Q8_0 | 178.6 | 42.2 | 148.3 (1,500) | — | 472.1 / 50.4 | 679.4 / 47.4 | — |
+
+What the three boxes show (one session per box; differences under ~10% are within run-to-run noise):
+
+- **Qwen4-35B-A3B:** on decode, llama.cpp is within 4% and ik_llama.cpp 2-15% ahead. Prefill trails: 1.4-2.0x behind
+  llama.cpp and 2.2-3.7x behind ik_llama.cpp (the most on Zen 4). MTP adds 32-38% to decode at a 128K context.
+- **Qwen3.8-27B:** decode is within ~15% of both engines. Prefill is ahead of llama.cpp on Zen 4 (1.4x on IQ3_S,
+  2.0x on Q4_K_M) and level with it on AVX2. ik_llama.cpp's prefill is 6-27% ahead, the most on Zen 3. MTP gives
+  1.7-2.4x the plain decode at 98K.
+- **Small Q8_0 models:** on Zen 4, prefill is 2.6-2.9x llama.cpp's and 5-19% ahead of ik_llama.cpp's. On AVX2
+  (Zen 2 / Zen 3) it is 2.3-2.8x behind llama.cpp, because gwenedeg has no AVX2 Q8_0 kernel and runs the generic C one.
+- **Server:** the 27B server ran with `--draft mtp --parallel 4 --admit bound` (`serve.json`, `s9c_bench.py --short`)
+  and finished with exit 0 and 0 errors on every box.
+- **Tests:** each box's results are in its `notes.md`. The AVX2 boxes found a K-quant kernel bug, fixed in `e74adbc`.
+  With the fix, the only remaining AVX2 failures are the AVX-512-specific goldens ([tests/README](tests/README.md)) and
+  timing checks under the full suite's load.
 
 ## Qwen4-35B-A3B (`qwen4exp`) on AVX-512 VNNI (2026-12-04; updated v0.5 2026-12-05)
 

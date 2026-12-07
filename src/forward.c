@@ -4,6 +4,7 @@
  * All of it is one translation unit: the exact arithmetic (dot_q8, the attention, the quantizer)
  * depends on gcc -Ofast's code generation in this context (inlining; Steps 3-7 of the development log). */
 #include "internal.h"
+#include "q4f16_kern.h"
 
 #ifndef ATT_ROWS
 #define ATT_ROWS 10 // query rows per prefill attention work item (x kv_mul query heads; at most ATT_NV_MAX / kv_mul)
@@ -1211,6 +1212,10 @@ static inline void matvec_rows(float *xout, QuantizedTensor *x, const int32_t *c
                                QuantizedTensor *w, int n, int i0, int i1) {
     // xout[i] = W (d,n) row i . x (n,) for i0 <= i < i1 (multiples of 16, as the VNNI blocks)
     if (w->trl) return; // (NariQ: computed whole before the phase, trl_pass)
+    if (w->raw) {
+        q4f16_matvec_rows(w->type, xout, x->q, x->s, w->raw, n, i0, i1);
+        return;
+    }
     if (w->kp && iq_type(w->type)) { // Q2_K, i-quants (iquants.h: AVX-512 or generic; c16 read by the AVX-512 kernels)
         (w->act256 ? iqf_rows : iq_rows)(w->type, xout, 0, x->q, 0, x->s, c16, 1, w->kp, n, i0 / KQ_ROWS, i1 / KQ_ROWS);
         return;
@@ -1425,6 +1430,11 @@ NO_FP_CONTRACT static void gemm_item(const Gemm *g, int it, uint8_t *scr, const 
     QuantizedTensor *w = jb->w, *x = g->x;
     int i = it - g->it0[j], k = g->k, ldx = g->ldx, nb = g->nb;
     if (w->trl) return; // (NariQ: trl_pass)
+    if (w->raw) {
+        int i0 = i * MB_ROWS, i1 = i0 + MB_ROWS < jb->d ? i0 + MB_ROWS : jb->d;
+        q4f16_gemm_rows(w->type, jb->out, jb->ldo, x->q, x->s, ldx, w->raw, k, nb, i0, i1);
+        return;
+    }
     if (w->f) { // F32: MB_ROWS rows over all activation rows, on the fp32 rows
         int i0 = i * MB_ROWS, i1 = i0 + MB_ROWS < jb->d ? i0 + MB_ROWS : jb->d;
         for (int b = 0; b < nb; b++)
@@ -3607,6 +3617,10 @@ static void rows_mm(const RqCtx *c, QuantizedTensor *w, float *out, int ldo, Qua
     // b * ldx; the activation prep of act_prep_row): the small-batch kernel (c: its prefetch distance), else the
     // decode GEMV per row. Either way each output is the GEMV's (bit-identical). Q2_K, i-quants: iq_rows
     if (w->trl) return; // (NariQ: trl_pass)
+    if (w->raw) {
+        q4f16_gemm_rows(w->type, out, ldo, x->q, x->s, ldx, w->raw, k, nb, i0, i1);
+        return;
+    }
     if (w->kp && iq_type(w->type)) {
         (w->act256 ? iqf_rows : iq_rows)(w->type, out, ldo, x->q, ldx, x->s, c16, nb, w->kp, k, i0 / 16, i1 / 16);
         return;

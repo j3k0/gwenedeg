@@ -128,6 +128,7 @@ typedef struct {
     uint8_t *kp;  // K-quant weights: repacked (Q3P / Q4P / Q5P / Q6P layout, kquants.h; Q2_K and the i-quants: iquants.h), else NULL
     float *f;     // F32 / BF16 weights (ssm_alpha / ssm_beta only: Qwen3.8-27B's): the rows copied at load (prepare_weights;
                   // BF16 widened to F32, exact), applied to the fp32 activations (forward.c, f32_rows), else NULL
+    uint8_t *raw; // compact native weights in packed buffer (Q4_0: 18 B/32, Q4_1: 20 B/32, F16: 2 B/elem; q4f16_kern.h), else NULL
     TrlMat *trl;  // NariQ coded weights (type TRL1 .. TRL6, trellis.h): the matrix (ntrl 1) or a banded classifier's ntrl bands
     int ntrl;     // (consecutive in RqModel.trl_mats), else NULL / 0. Run as whole coded linears (forward.c, trl_pass), never
                   // by matvec_rows / the GEMMs

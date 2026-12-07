@@ -45,6 +45,7 @@ static uint16_t f32_to_f16_simple(float f) {
 
 static size_t type_row_bytes(int type, int k) {
     switch (type) {
+    case GGML_F16:     return (size_t)k * 2;
     case GGML_Q8_0:    return (size_t)(k / 32) * 34;
     case GGML_Q4_0:    return (size_t)(k / 32) * 18;
     case GGML_Q4_1:    return (size_t)(k / 32) * 20;
@@ -69,6 +70,10 @@ static size_t type_row_bytes(int type, int k) {
 }
 
 static void ref_dequant_row(int type, const uint8_t *row, int k, float *y) {
+    if (type == GGML_F16) {
+        for (int j = 0; j < k; j++) y[j] = fp16_to_f32(kq_u16(row + (size_t)j * 2));
+        return;
+    }
     if (type == GGML_Q8_0) {
         for (int g = 0; g < k / 32; g++) {
             const uint8_t *b = row + (size_t)g * 34;
@@ -137,7 +142,12 @@ static void fill_valid_row(int type, uint8_t *row, int k) {
     size_t rb = type_row_bytes(type, k);
     for (size_t i = 0; i < rb; i++) row[i] = (uint8_t)(rng_u32() & 0xff);
     // Replace all fp16 scale slots with clean finite scales in [-0.25, 0.25] (or positive [0.02, 0.25])
-    if (type == GGML_Q8_0 || type == GGML_Q4_0 || type == GGML_Q4_1 || type == GGML_Q5_0 || type == GGML_Q5_1 || type == GGML_IQ4_NL) {
+    if (type == GGML_F16) {
+        for (int j = 0; j < k; j++) {
+            uint16_t h = f32_to_f16_simple(-0.5f + ((float)(rng_u32() & 1023) / 1023.0f));
+            memcpy(row + (size_t)j * 2, &h, 2);
+        }
+    } else if (type == GGML_Q8_0 || type == GGML_Q4_0 || type == GGML_Q4_1 || type == GGML_Q5_0 || type == GGML_Q5_1 || type == GGML_IQ4_NL) {
         size_t bsz = rb / (size_t)(k / 32);
         for (int g = 0; g < k / 32; g++) {
             uint8_t *b = row + (size_t)g * bsz;
@@ -174,6 +184,7 @@ static void fill_valid_row(int type, uint8_t *row, int k) {
 
 int main(void) {
     const struct { int type; const char *name; } types[] = {
+        { GGML_F16, "F16" },
         { GGML_Q8_0, "Q8_0" }, { GGML_Q4_0, "Q4_0" }, { GGML_Q4_1, "Q4_1" }, { GGML_Q5_0, "Q5_0" }, { GGML_Q5_1, "Q5_1" }, { GGML_IQ4_NL, "IQ4_NL" },
         { GGML_Q2_K, "Q2_K" }, { GGML_Q3_K, "Q3_K" }, { GGML_Q4_K, "Q4_K" }, { GGML_Q5_K, "Q5_K" }, { GGML_Q6_K, "Q6_K" },
         { GGML_IQ1_S, "IQ1_S" }, { GGML_IQ1_M, "IQ1_M" },

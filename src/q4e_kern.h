@@ -3505,9 +3505,78 @@ static inline int q4e_k_dispatch_qx(int type, const uint8_t *wb, size_t rb, int 
     return 0;
 }
 
+static inline void q4e_k_mat_f16(const uint8_t *wb, size_t rb, int k, const float *x, int ldx,
+                             float *out, int ldo, int nb, int i0, int i1) {
+#if defined(__AVX512F__)
+    for (int r = i0; r < i1; r++) {
+        const uint16_t *wh = (const uint16_t *)(wb + (size_t)r * rb);
+        int b = 0;
+        for (; b + 4 <= nb; b += 4) {
+            const float *x0 = x + (size_t)b * ldx, *x1 = x0 + ldx, *x2 = x1 + ldx, *x3 = x2 + ldx;
+            __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps();
+            __m512 a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+            for (int c = 0; c < k; c += 16) {
+                __m512 wv = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(wh + c)));
+                a0 = _mm512_fmadd_ps(wv, _mm512_loadu_ps(x0 + c), a0);
+                a1 = _mm512_fmadd_ps(wv, _mm512_loadu_ps(x1 + c), a1);
+                a2 = _mm512_fmadd_ps(wv, _mm512_loadu_ps(x2 + c), a2);
+                a3 = _mm512_fmadd_ps(wv, _mm512_loadu_ps(x3 + c), a3);
+            }
+            out[(size_t)b * ldo + r]       = _mm512_reduce_add_ps(a0);
+            out[(size_t)(b + 1) * ldo + r] = _mm512_reduce_add_ps(a1);
+            out[(size_t)(b + 2) * ldo + r] = _mm512_reduce_add_ps(a2);
+            out[(size_t)(b + 3) * ldo + r] = _mm512_reduce_add_ps(a3);
+        }
+        for (; b < nb; b++) {
+            const float *xb = x + (size_t)b * ldx;
+            __m512 a0 = _mm512_setzero_ps();
+            for (int c = 0; c < k; c += 16) {
+                __m512 wv = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)(wh + c)));
+                a0 = _mm512_fmadd_ps(wv, _mm512_loadu_ps(xb + c), a0);
+            }
+            out[(size_t)b * ldo + r] = _mm512_reduce_add_ps(a0);
+        }
+    }
+#else
+    for (int r = i0; r < i1; r++) {
+        const uint16_t *wh = (const uint16_t *)(wb + (size_t)r * rb);
+        int b = 0;
+        for (; b + 4 <= nb; b += 4) {
+            const float *x0 = x + (size_t)b * ldx, *x1 = x0 + ldx, *x2 = x1 + ldx, *x3 = x2 + ldx;
+            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+            __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+            for (int c = 0; c < k; c += 8) {
+                __m256 wv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(wh + c)));
+                a0 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x0 + c), a0);
+                a1 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x1 + c), a1);
+                a2 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x2 + c), a2);
+                a3 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(x3 + c), a3);
+            }
+            #define Q4E_HSUM8(V) ({ __m128 _s = _mm_add_ps(_mm256_castps256_ps128(V), _mm256_extractf128_ps((V), 1)); \
+                _s = _mm_add_ps(_s, _mm_movehl_ps(_s, _s)); _mm_cvtss_f32(_mm_add_ss(_s, _mm_shuffle_ps(_s, _s, 1))); })
+            out[(size_t)b * ldo + r]       = Q4E_HSUM8(a0);
+            out[(size_t)(b + 1) * ldo + r] = Q4E_HSUM8(a1);
+            out[(size_t)(b + 2) * ldo + r] = Q4E_HSUM8(a2);
+            out[(size_t)(b + 3) * ldo + r] = Q4E_HSUM8(a3);
+        }
+        for (; b < nb; b++) {
+            const float *xb = x + (size_t)b * ldx;
+            __m256 a0 = _mm256_setzero_ps();
+            for (int c = 0; c < k; c += 8) {
+                __m256 wv = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(wh + c)));
+                a0 = _mm256_fmadd_ps(wv, _mm256_loadu_ps(xb + c), a0);
+            }
+            out[(size_t)b * ldo + r] = Q4E_HSUM8(a0);
+        }
+        #undef Q4E_HSUM8
+    }
+#endif
+}
+
 static inline int q4e_k_dispatch(int type, const uint8_t *wb, size_t rb, int k, const float *x, int ldx,
                                  float *out, int ldo, int nb, int i0, int i1) {
     if (!q4e_vnni_enabled() || k > Q4E_VNNI_MAXK) return 0;
+    if (type == GGML_F16 && (k & 15) == 0) { q4e_k_mat_f16(wb, rb, k, x, ldx, out, ldo, nb, i0, i1); return 1; }
     if ((k & 31) == 0) {
         if (type == GGML_Q8_0)   { q4e_k_q8_0(wb, rb, k, x, ldx, out, ldo, nb, i0, i1); return 1; }
         if (type == GGML_Q4_0)   { q4e_k_q4(0, wb, rb, k, x, ldx, out, ldo, nb, i0, i1); return 1; }

@@ -1,0 +1,101 @@
+# 2026-12-07T01:20:10Z rc=0 62.4 s
+# OMP_NUM_THREADS=16 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_K_M.gguf -c 4096 -n 16 -t 0 -r 0 -b 512 --page-cache keep -i /* runq serve's engine (serve.h): one thread runs every Job on one compute context, with continuous
+ * batching: each engine step is one rq_forward_batch pass over (a) the next token(s) of every decoding
+ * job (one row each; a constrained job's forced tokens ride along with its sampled one) and (b) prompt
+ * chunks of jobs being prefilled, within a token budget per pass (--chunk while other jobs decode, -b
+ * when none does); then rq_sample_batch with each job's sampler settings and token mask. Jobs join at
+ * the next step (FIFO admission, at most --parallel running) and leave when done, cancelled or failed;
+ * the connection threads only queue Jobs and read their output, so /health and queueing never wait on
+ * a pass.
+ *
+ * Bit-identity: a sequence's logits do not depend on the other rows of a pass, on the chunking or the
+ * thread count (runq.h), and each job has its own sequence (slot) with its own RNG, so a request gives
+ * the same output whatever it is batched with (tests/server_test.py, group batch).
+ *
+ * KV memory: a pool of sequences (slots, --slots, bounded by --kv-mem, each counted with its KV cache and, for
+ * Qwen3.5, its recurrent state and checkpoints: rq_seq_mem) of -c positions each (address space, touched as
+ * used). A running job owns one; idle ones keep their tokens as prefix caches. A new
+ * job takes the idle slot sharing the longest token prefix with its prompt if that is a real reuse
+ * (>= 32 tokens or half the prompt), truncates it to that prefix and prefills only the rest; if a busy
+ * slot (another running job) shares a longer prefix, it is copied (rq_seq_copy: the same bits) into the
+ * least recently used idle slot instead; if a job being prefilled will share a longer prefix than
+ * anything cached (e.g. LiteLLM's rubric for a burst of classifications), the new job waits until that
+ * part is prefilled and then copies it. Otherwise the least recently used idle slot is taken (LRU
+ * eviction). The whole prompt cached: its last token is prefilled again, for the logits. Slot affinity: an idle
+ * slot that would lose more tokens than it keeps (it shares only a prefix, e.g. the system prompt with a new
+ * session or with a compaction's next request) is not truncated: the prefix is copied into the least recently
+ * used other idle slot, so that the conversation it holds finds it whole at its next request.
+ *
+ * Disk tier (--kv-disk, below "the disk tier"): a slot whose tokens a job would discard is saved to a file first, and
+ * a prompt that continues a saved sequence further than any slot gets it loaded into a slot first (admit plans the
+ * I/O, the engine thread does it between passes without mu); the files outlive the process.
+ *
+ * Qwen3.5 / 3.8 (hybrid: the recurrent state cannot be rewound, a slot keeps only checkpointed lengths): each job
+ * asks for checkpoints where its conversation's next requests leave the cache (ck_plan_job, --checkpoints per slot,
+ * default 4): the prompt's assistant header (a reply sent back differently from what was generated: an empty
+ * reasoning re-tokenized, a stop string), the end of the system block (the system prompt and the tools: shared by
+ * every request of the agent, kept through a compaction), Qwen3.5's turn start (its template drops the turn's
+ * reasoning at the next user query) and the reply's end (ck_reply_end: a retry or a branch after the reply). The
+ * slot's other checkpoints are dropped first (rq_seq_checkpoint_drop), so the lowest-first replacement of new ones
+ * never takes these. An agent's next turn then prefills only its new tokens (scripts/replay_sessions.py).
+ *
+ * Generation, per job (as Step 9's one-job loop did it): the RNG is seeded per request and draws once
+ * per prompt token but the last, as the CLI's chat does for a first turn (rq_generate), however much of
+ * the prompt was cached: a seeded request gives the same text as `runq -m chat -s SEED` on the same
+ * single-turn conversation. Then sample / feed until an end token (not fed), max tokens, a stop string,
+ * the end of the context, a cancel (client gone), the deadline or the shutdown's grace period. With a
+ * json_schema constraint (constrain.c) the forced tokens are appended without a forward pass of their
+ * own: the initial ones go into the prompt's prefill, the ones after a decision are fed with the next
+ * pass (a segment of several rows), and the last run never if the output is then complete.
+ */
+#ifndef _WIN32
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <pthread.h>
+#include <time.h>
+#include <unistd.h>
+#include "serve.h"
+
+enum { R_PREFILL = 1, R_DECODE = 2 };
+
+typedef struct Run Run;
+
+typedef struct {
+    RqSeq *seq;
+    RqSeq *dseq;          // speculation: the draft model's sequence (follows seq's tokens; NULL: no draft model)
+    double used;          // last use (LRU)
+    Run *run;             // the running job on it, or NULL: idle (a prefix cache)
+    unsigned char *allow; // constrained decoding: the token mask (V bytes, all 0 between steps)
+    int *list;            // the allowed tokens set in allow
+    float *lcopy;         // logprobs: the raw logits of the step (sampling modifies them)
+    unsigned gen, dk_gen; // the disk tier: the contents' generation (+1 per job, per load), the last one saved (or
+                          // given up on, or loaded): gen != dk_gen means the disk has not seen these tokens
+} Slot;
+
+// the disk tier: a saved sequence, <id>.rqseq (+ <id>.draft.rqseq: the draft's, dlen positions, 0: none)
+typedef struct {
+    int id, dlen;
+    int *tok;             // its tokens (f.len)
+    RqSeqFile f;
+    long long bytes;      // both files
+    double used;          // last save / load / hit (rq_now's clock; the mtime's at the start)
+} DiskEnt;
+
+
+struct Engine {
+    RqModel *m;
+    RqCtx *c;
+    Slot *slot;
+    int nslot, parallel, maxb;
+    EngineOpts o;
+
+Summarize the code above in one sentence.
+--- stdout
+The code defines the core data structures and configuration for a single-threaded inference engine
+
+--- stderr
+
+[timing] prompt: 1533 tok in 52.393 s (29.3 tok/s) | generated: 16 tok in 7.282 s (2.2 tok/s)
+

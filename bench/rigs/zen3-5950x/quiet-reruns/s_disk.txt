@@ -1,0 +1,15 @@
+PASS disk/evict_load  X 625 prompt tokens, its next turn 639 of 657 cached; Y 73, then 88 of 106
+PASS disk/shared_prefix  67 of 86 cached (the system block), == the reference: True
+PASS disk/load_bitwise
+PASS disk/log  exit 0, 5 saves, 3 loads, the draft's sequence with them
+PASS disk/files  b1af4d35e692a30a-f16/2.draft.rqseq b1af4d35e692a30a-f16/2.rqseq b1af4d35e692a30a-f16/3.draft.rqseq b1af4d35e692a30a-f16/3.rqseq b1af4d35e692a30a-f16/4.draft.rqseq b1af4d35e692a30a-f16/4.rqseq
+PASS disk/restart  3 saved sequence(s) at the start; X's next turn 656 of 657 cached, == the reference: True
+PASS disk/lock  gwenedeg serve: --kv-disk: /var/tmp/gwenedeg-kvdisk-sesrfywn/b1af4d35e692a30a-f16/lock: in use by another gwenedeg serve
+PASS disk/corrupt  3 corrupted file(s) removed at the start; X's next turn 0 cached, == the reference: True
+PASS disk/budget  --kv-disk-max 0.0001: nothing saved, the replies unchanged
+PASS disk/watch_above  our directory ['b1af4d35e692a30a-f16'], its heartbeat at the start (+15.4 s), 1 file(s) saved; nothing removed above --kv-disk-free
+PASS disk/watch_purge  3 GiB free: the unused directory removed (True), the fresh, locked, lock-less and other ones kept; our files ['0.rqseq'] -> ['0.rqseq', '1.rqseq']: Y saved, 88.1 MB within one session's room (472.4 MB)
+PASS disk/watch_trim  0.5 GiB free: our files ['0.rqseq', '1.rqseq'] -> [], the requests served as before (True)
+PASS disk/watch_beat  exit 0, the heartbeat at shutdown -0.0 s
+server tests: 13 passed, 0 failed
+[server_test] servers at once: max 2

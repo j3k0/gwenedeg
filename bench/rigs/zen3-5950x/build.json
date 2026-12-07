@@ -1,0 +1,16 @@
+{
+ "cc": "gcc (Debian 14.2.0-19) 14.2.0",
+ "git_rev": "45883a4aa2b1",
+ "build_rc": 0,
+ "build_s": 26,
+ "warnings": 0,
+ "q4e_simd": {
+  "rc": 0,
+  "results": [
+   "19/19",
+   "19/19"
+  ],
+  "ok": true
+ },
+ "step_seconds": 31
+}

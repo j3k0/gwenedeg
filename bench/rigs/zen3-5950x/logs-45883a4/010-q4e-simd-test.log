@@ -1,0 +1,52 @@
+# 2026-12-06T23:52:25Z rc=0 5.0 s
+#  make q4e-simd-test
+--- stdout
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 tests/kernels/q4e_simd_test.c -lm -lpthread -o build/q4e_simd_test_avx512
+gcc -O3 -mavx2 -mfma -mf16c -mno-avx512f -D_FILE_OFFSET_BITS=64 tests/kernels/q4e_simd_test.c -lm -lpthread -o build/q4e_simd_test_avx2
+build/q4e_simd_test_avx512
+Testing 19 quant types on AVX2 INT8 (nrows=16, k=512)...
+  PASS Q8_0      min_cos=0.999993  max_rel_l2=0.00395
+  PASS Q4_0      min_cos=0.999993  max_rel_l2=0.00374
+  PASS Q4_1      min_cos=0.999993  max_rel_l2=0.00394
+  PASS Q5_0      min_cos=0.999993  max_rel_l2=0.00389
+  PASS Q5_1      min_cos=0.999985  max_rel_l2=0.00567
+  PASS IQ4_NL    min_cos=0.999993  max_rel_l2=0.00390
+  PASS Q2_K      min_cos=0.999986  max_rel_l2=0.00538
+  PASS Q3_K      min_cos=0.999993  max_rel_l2=0.00374
+  PASS Q4_K      min_cos=0.999979  max_rel_l2=0.00650
+  PASS Q5_K      min_cos=0.999989  max_rel_l2=0.00459
+  PASS Q6_K      min_cos=0.999978  max_rel_l2=0.00731
+  PASS IQ1_S     min_cos=0.999991  max_rel_l2=0.00424
+  PASS IQ1_M     min_cos=0.999989  max_rel_l2=0.00475
+  PASS IQ2_XXS   min_cos=0.999992  max_rel_l2=0.00400
+  PASS IQ2_XS    min_cos=0.999991  max_rel_l2=0.00441
+  PASS IQ2_S     min_cos=0.999992  max_rel_l2=0.00402
+  PASS IQ3_XXS   min_cos=0.999991  max_rel_l2=0.00426
+  PASS IQ3_S     min_cos=0.999992  max_rel_l2=0.00401
+  PASS IQ4_XS    min_cos=0.999992  max_rel_l2=0.00425
+Result (AVX2 INT8): 19/19 passed
+build/q4e_simd_test_avx2
+Testing 19 quant types on AVX2 INT8 (nrows=16, k=512)...
+  PASS Q8_0      min_cos=0.999993  max_rel_l2=0.00395
+  PASS Q4_0      min_cos=0.999993  max_rel_l2=0.00374
+  PASS Q4_1      min_cos=0.999993  max_rel_l2=0.00394
+  PASS Q5_0      min_cos=0.999993  max_rel_l2=0.00389
+  PASS Q5_1      min_cos=0.999985  max_rel_l2=0.00567
+  PASS IQ4_NL    min_cos=0.999993  max_rel_l2=0.00390
+  PASS Q2_K      min_cos=0.999986  max_rel_l2=0.00538
+  PASS Q3_K      min_cos=0.999993  max_rel_l2=0.00374
+  PASS Q4_K      min_cos=0.999979  max_rel_l2=0.00650
+  PASS Q5_K      min_cos=0.999989  max_rel_l2=0.00459
+  PASS Q6_K      min_cos=0.999978  max_rel_l2=0.00731
+  PASS IQ1_S     min_cos=0.999991  max_rel_l2=0.00424
+  PASS IQ1_M     min_cos=0.999989  max_rel_l2=0.00475
+  PASS IQ2_XXS   min_cos=0.999992  max_rel_l2=0.00400
+  PASS IQ2_XS    min_cos=0.999991  max_rel_l2=0.00441
+  PASS IQ2_S     min_cos=0.999992  max_rel_l2=0.00402
+  PASS IQ3_XXS   min_cos=0.999991  max_rel_l2=0.00426
+  PASS IQ3_S     min_cos=0.999992  max_rel_l2=0.00401
+  PASS IQ4_XS    min_cos=0.999992  max_rel_l2=0.00425
+Result (AVX2 INT8): 19/19 passed
+
+--- stderr
+

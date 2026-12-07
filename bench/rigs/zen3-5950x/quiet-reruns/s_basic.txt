@@ -1,0 +1,68 @@
+PASS basic/health  {'status': 'ok', 'model': 'test-model', 'running': 0, 'queued': 0}
+PASS basic/models
+PASS basic/model_by_id
+PASS basic/keep_alive  6 requests on one connection
+PASS chat/single_turn
+PASS chat/system_prompt
+PASS chat/multi_turn
+PASS chat/multi_turn_cached  cached 54 of 77 (want 54)
+PASS chat/seeded
+PASS chat/seeded_top_k
+PASS chat/thinking  reasoning 'Okay, so I need to figure out what 17 multiplied by'... CLI '<think>\nOkay, so I need to figure out what 17 multiplied by\n'
+PASS cache/repeat_bitwise  cached 82 of 83
+PASS cache/shared_system_bitwise  cached 67 of 83; 'You can borrow up to **'
+PASS cache/logprobs_shape
+PASS stream/equals_non_stream  'The capital of Australia is Canberra.'
+PASS stream/stop_strings  stop 'Canberra': 'The capital of Australia is ' / 'The capital of Australia is '
+PASS stream/thinking  'Okay, so I need to figure out what 17 multiplied b'
+PASS schema/litellm_tier_sampled  MEDIUM COMPLEX COMPLEX SIMPLE MEDIUM COMPLEX COMPLEX SIMPLE
+PASS schema/ref_defs_greedy_mask  {"tier": "COMPLEX"} tokens ['{"', 'tier', '":', ' "', 'COM', 'PLEX', '"}'] decision ['COM', 'M', 'COMP', 'C', 'RE', 'SIM', 'CO', 'ME', 'S', 'MED', 'R', 'REA', 'SI']
+PASS schema/rubric_prefix_cached  253 of 267 prompt tokens cached
+PASS schema/nested_sampled  5 distinct, e.g. {"kind": "cat", "size": {"n": 2, "big": false}, "note": "ok", "v": 2}
+PASS schema/single_output_forced  {"a": "é\"\\"}
+PASS batch/mixed_constrained_free_stream  7 at once == alone: [True, True, True, True, True, True, True]
+PASS batch/join_mid_generation  3 requests joined a running stream (7 deltas): all == alone
+PASS batch/cancel_one_others_unchanged  499 logged 1x; others == alone: True
+PASS batch/shared_prefix_bitwise  cached [91, 1, 91, 91] of [106, 106, 109, 107]; == fresh: True
+PASS errors/malformed_json  invalid JSON in the request body: invalid value at byte 14
+PASS errors/invalid_utf8  invalid JSON in the request body: invalid UTF-8 in string at byte 43
+PASS errors/missing_messages  'messages' is required
+PASS errors/model_other  The model 'other' does not exist (this server's: 'test-model')
+PASS errors/model_prefix_tes  The model 'tes' does not exist (this server's: 'test-model')
+PASS errors/model_prefix_test-  The model 'test-' does not exist (this server's: 'test-model')
+PASS errors/model_prefix_empty  The model '' does not exist (this server's: 'test-model')
+PASS errors/model_prefix_test-modelx  The model 'test-modelx' does not exist (this server's: 'test-model')
+PASS errors/model_prefix_ok  200 {'id': 'chatcmpl-6b162de90000007a', 'object': 'chat.completion', 'created': 1796615701, 'model': 'test', 'system_fingerp
+PASS errors/model_not_string  'model' must be a string (this server's: 'test-model')
+PASS errors/empty_messages  'messages' must be a non-empty array
+PASS errors/bad_role  tools / function calls are supported with the Qwen3.5 and Qwen3.8 chat
+PASS errors/image_part  only text content parts ({"type": "text", "text": ...}) are supported
+PASS errors/n2  only n = 1 is supported
+PASS errors/bad_schema  unsupported json_schema: type "string" without enum / const has no fin
+PASS errors/bad_ref  unsupported json_schema: $ref target not found (gwenedeg serve constra
+PASS errors/json_object  response_format json_object is not supported: use json_schema with a s
+PASS errors/temperature  'temperature' must be a number in [0, 2]
+PASS errors/top_k  'top_k' must be an integer in [-1, 1073741824]
+PASS errors/max_tokens  'max_tokens' must be an integer in [1, 1073741824]
+PASS errors/tools  tools / function calls are supported with the Qwen3.5 and Qwen3.8 chat
+PASS errors/context_length  This model's maximum context length is 2048 tokens. However, your mess
+PASS errors/unknown_path  unknown endpoint POST /v1/completions
+PASS errors/wrong_method  method GET not allowed here (use POST)
+PASS errors/body_too_large  request body too large
+PASS errors/chunked_upload  HTTP/1.1 411 Length Required
+PASS errors/bad_request_lines  4 of 4
+PASS queue/concurrent_equal_alone
+PASS queue/health_while_busy  1 ms, running + queued 4
+PASS queue/full_503  statuses [200, 200, 200, 200, 200, 200, 200, 200, 503, 503]
+PASS queue/cancel_on_disconnect_stream  next request after 420 ms
+PASS queue/cancel_on_disconnect_plain  next request after 130 ms
+PASS queue/cancel_logged_499
+PASS fuzz/server_alive  150 requests, 0 socket errors
+PASS shutdown/sigterm  exit status 0
+PASS auth/env_key  no key, 'wrong', 's3cret-key-from-env', /health: [(401, 'invalid_api_key'), (401, 'invalid_api_key'), (200, None), (200, None)]
+PASS auth/flag_over_env  no key, 's3cret-key-from-env', 'from-flag', /health: [(401, 'invalid_api_key'), (401, 'invalid_api_key'), (200, None), (200, None)]
+PASS auth/env_empty  exit status 1: 'gwenedeg serve: GWENEDEG_API_KEY is empty'
+PASS shutdown/http_accept_new  health=200 shutdown=202 first=200 second=200 rc=0
+PASS shutdown/http_reject_new  health=200 shutdown=202 first=200 second=503 rc=0
+server tests: 66 passed, 0 failed
+[server_test] servers at once: max 1

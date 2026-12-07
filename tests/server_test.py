@@ -388,7 +388,8 @@ def run_disk_watch(a, t):
     p = subprocess.Popen([a.gwenedeg, "serve", a.model] + args, stderr=log, stdout=subprocess.DEVNULL, env=env)
     live(1)
     port = None
-    for _ in range(600):
+    end = time.time() + 300  # (a deadline: under the full suite's load a start with a draft took 140 s on a 16-core box)
+    while time.time() < end:
         m = re.search(r"listening on http://127\.0\.0\.1:(\d+)", open(log.name).read())
         if m:
             port = int(m.group(1))
@@ -397,7 +398,10 @@ def run_disk_watch(a, t):
             break
         time.sleep(0.05)
     if not port:
-        live(-1) if p.poll() is not None else None
+        if p.poll() is None:  # (not listening by the deadline: not left running)
+            p.kill()
+            p.wait()
+        live(-1)
         rep(False, "disk/watch_start", open(log.name).read()[-500:])
         return
     own = [x for x in os.listdir(d) if re.fullmatch(r"[0-9a-f]{16}-.+", x) and os.path.join(d, x) not in (stale, fresh, held, nolock)]
@@ -473,7 +477,9 @@ def run_disk(a, t):
         log = tempfile.NamedTemporaryFile(prefix="gwenedeg-serve-disk-", suffix=".log", delete=False)
         p = subprocess.Popen([a.gwenedeg, "serve", a.model] + (base if b is None else b) + args, stderr=log, stdout=subprocess.DEVNULL, env=env)
         live(1)
-        end = time.time() + (120 if mtp else 60)  # (a deadline, not a count: the full suite's load slows the loop too)
+        # (a deadline, not a count: under the full suite's load a start with a draft took 140 s on a 16-core box: the
+        # vocabulary index and the speculative cost calibration ~70 s each, ~2.4 s each alone)
+        end = time.time() + (600 if mtp else 300)
         while time.time() < end:
             text = open(log.name).read()
             m = re.search(r"listening on http://127\.0\.0\.1:(\d+)", text)
@@ -541,6 +547,10 @@ def run_disk(a, t):
     back = 12 if mtp else 0
     p, port, lg = start(disk)
     if not port:
+        if p.poll() is None:  # (not listening by the deadline: not left running)
+            p.kill()
+            p.wait()
+            live(-1)
         rep(False, "disk/start", open(lg).read()[-500:])
         return
     x = ask(port, X)

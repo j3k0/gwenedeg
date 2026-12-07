@@ -1,0 +1,227 @@
+# 2026-12-07T07:39:14Z rc=0 97.3 s
+#  cmake --build /var/tmp/rig-engines/llamacpp/build -j16 --target llama-bench llama-server
+--- stdout
+[  0%] Building CXX object ggml/src/CMakeFiles/ggml-base.dir/ggml-backend-meta.cpp.o
+[  0%] Building CXX object common/CMakeFiles/llama-common-base.dir/build-info.cpp.o
+[  0%] Building CXX object ggml/src/CMakeFiles/ggml-base.dir/ggml.cpp.o
+[  0%] Building CXX object ggml/src/CMakeFiles/ggml-base.dir/ggml-threading.cpp.o
+[  0%] Building CXX object ggml/src/CMakeFiles/ggml-base.dir/gguf.cpp.o
+[  0%] Building C object ggml/src/CMakeFiles/ggml-base.dir/ggml.c.o
+[  0%] Building CXX object vendor/cpp-httplib/CMakeFiles/cpp-httplib.dir/httplib.cpp.o
+[  2%] Building C object ggml/src/CMakeFiles/ggml-base.dir/ggml-alloc.c.o
+[  2%] Building CXX object ggml/src/CMakeFiles/ggml-base.dir/ggml-backend.cpp.o
+[  2%] Building CXX object ggml/src/CMakeFiles/ggml-base.dir/ggml-opt.cpp.o
+[  5%] Building C object ggml/src/CMakeFiles/ggml-base.dir/ggml-quants.c.o
+[  8%] Linking CXX static library libllama-common-base.a
+[  8%] Built target llama-common-base
+[  8%] Linking CXX shared library ../../bin/libggml-base.so
+[  8%] Built target ggml-base
+[ 11%] Building CXX object ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/repack.cpp.o
+[ 11%] Building C object ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/ggml-cpu.c.o
+[ 11%] Building C object ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/quants.c.o
+[ 11%] Building CXX object ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/ggml-cpu.cpp.o
+[ 11%] Building CXX object ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/hbm.cpp.o
+[ 11%] Building CXX object ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/amx/mmq.cpp.o
+[ 14%] Building CXX object ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/traits.cpp.o
+[ 14%] Building CXX object ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/amx/amx.cpp.o
+[ 14%] Building CXX object ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/tiled/tiled-kernel.cpp.o
+[ 14%] Building CXX object ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/tiled/tiled.cpp.o
+[ 17%] Building CXX object ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/binary-ops.cpp.o
+[ 17%] Building CXX object ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/unary-ops.cpp.o
+[ 17%] Building CXX object ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/ops.cpp.o
+[ 17%] Building CXX object ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/vec.cpp.o
+[ 20%] Building CXX object ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/llamafile/sgemm.cpp.o
+[ 20%] Building C object ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/arch/x86/quants.c.o
+[ 20%] Building CXX object ggml/src/CMakeFiles/ggml-cpu.dir/ggml-cpu/arch/x86/repack.cpp.o
+[ 20%] Linking CXX shared library ../../bin/libggml-cpu.so
+[ 20%] Built target ggml-cpu
+[ 20%] Building CXX object ggml/src/CMakeFiles/ggml.dir/ggml-backend-dl.cpp.o
+[ 20%] Building CXX object ggml/src/CMakeFiles/ggml.dir/ggml-backend-reg.cpp.o
+[ 23%] Linking CXX shared library ../../bin/libggml.so
+[ 23%] Built target ggml
+[ 23%] Building CXX object src/CMakeFiles/llama.dir/Unity/unity_9_cxx.cxx.o
+[ 23%] Building CXX object src/CMakeFiles/llama.dir/Unity/unity_11_cxx.cxx.o
+[ 23%] Building CXX object src/CMakeFiles/llama.dir/Unity/unity_7_cxx.cxx.o
+[ 23%] Building CXX object src/CMakeFiles/llama.dir/Unity/unity_5_cxx.cxx.o
+[ 26%] Building CXX object src/CMakeFiles/llama.dir/Unity/unity_8_cxx.cxx.o
+[ 29%] Building CXX object src/CMakeFiles/llama.dir/Unity/unity_10_cxx.cxx.o
+[ 29%] Building CXX object src/CMakeFiles/llama.dir/Unity/unity_6_cxx.cxx.o
+[ 29%] Building CXX object src/CMakeFiles/llama.dir/Unity/unity_3_cxx.cxx.o
+[ 29%] Building CXX object src/CMakeFiles/llama.dir/Unity/unity_4_cxx.cxx.o
+[ 32%] Building CXX object src/CMakeFiles/llama.dir/Unity/unity_2_cxx.cxx.o
+[ 32%] Building CXX object src/CMakeFiles/llama.dir/Unity/unity_0_cxx.cxx.o
+[ 32%] Building CXX object src/CMakeFiles/llama.dir/Unity/unity_1_cxx.cxx.o
+[ 32%] Building CXX object src/CMakeFiles/llama.dir/llama.cpp.o
+[ 35%] Building CXX object src/CMakeFiles/llama.dir/llama-arch.cpp.o
+[ 35%] Building CXX object src/CMakeFiles/llama.dir/llama-adapter.cpp.o
+[ 35%] Linking CXX static library libcpp-httplib.a
+[ 35%] Built target cpp-httplib
+[ 35%] Building CXX object src/CMakeFiles/llama.dir/llama-batch.cpp.o
+[ 35%] Building CXX object src/CMakeFiles/llama.dir/llama-chat.cpp.o
+[ 35%] Building CXX object src/CMakeFiles/llama.dir/llama-context.cpp.o
+[ 38%] Building CXX object src/CMakeFiles/llama.dir/llama-cparams.cpp.o
+[ 38%] Building CXX object src/CMakeFiles/llama.dir/llama-grammar.cpp.o
+[ 38%] Building CXX object src/CMakeFiles/llama.dir/llama-graph.cpp.o
+[ 38%] Building CXX object src/CMakeFiles/llama.dir/llama-hparams.cpp.o
+[ 41%] Building CXX object src/CMakeFiles/llama.dir/llama-impl.cpp.o
+[ 41%] Building CXX object src/CMakeFiles/llama.dir/llama-io.cpp.o
+[ 41%] Building CXX object src/CMakeFiles/llama.dir/llama-kv-cache.cpp.o
+[ 41%] Building CXX object src/CMakeFiles/llama.dir/llama-kv-cache-iswa.cpp.o
+[ 44%] Building CXX object src/CMakeFiles/llama.dir/llama-kv-cache-dsa.cpp.o
+[ 44%] Building CXX object src/CMakeFiles/llama.dir/llama-kv-cache-dsa-iswa.cpp.o
+[ 44%] Building CXX object src/CMakeFiles/llama.dir/llama-kv-cache-msa.cpp.o
+[ 44%] Building CXX object src/CMakeFiles/llama.dir/llama-kv-cache-dsv4.cpp.o
+[ 44%] Building CXX object src/CMakeFiles/llama.dir/llama-memory.cpp.o
+[ 47%] Building CXX object src/CMakeFiles/llama.dir/llama-moe-cache.cpp.o
+[ 47%] Building CXX object src/CMakeFiles/llama.dir/llama-memory-hybrid.cpp.o
+[ 47%] Building CXX object src/CMakeFiles/llama.dir/llama-memory-hybrid-iswa.cpp.o
+[ 47%] Building CXX object src/CMakeFiles/llama.dir/llama-memory-hybrid-idx.cpp.o
+[ 50%] Building CXX object src/CMakeFiles/llama.dir/llama-memory-recurrent.cpp.o
+[ 50%] Building CXX object src/CMakeFiles/llama.dir/llama-mmap.cpp.o
+[ 50%] Building CXX object src/CMakeFiles/llama.dir/llama-model-loader.cpp.o
+[ 50%] Building CXX object src/CMakeFiles/llama.dir/llama-model-saver.cpp.o
+[ 52%] Building CXX object src/CMakeFiles/llama.dir/llama-model.cpp.o
+[ 52%] Building CXX object src/CMakeFiles/llama.dir/llama-quant.cpp.o
+[ 52%] Building CXX object src/CMakeFiles/llama.dir/llama-sampler.cpp.o
+[ 52%] Building CXX object src/CMakeFiles/llama.dir/llama-vocab.cpp.o
+[ 52%] Building CXX object src/CMakeFiles/llama.dir/unicode-data.cpp.o
+[ 55%] Building CXX object src/CMakeFiles/llama.dir/unicode.cpp.o
+[ 55%] Linking CXX shared library ../bin/libllama.so
+[ 55%] Built target llama
+[ 58%] Building CXX object common/CMakeFiles/llama-common.dir/parsers/cohere2moe.cpp.o
+[ 58%] Building CXX object common/CMakeFiles/llama-common.dir/parsers/gemma4.cpp.o
+[ 58%] Building CXX object common/CMakeFiles/llama-common.dir/parsers/parsers.cpp.o
+[ 58%] Building CXX object common/CMakeFiles/llama-common.dir/parsers/gigachat-v3.cpp.o
+[ 58%] Building CXX object common/CMakeFiles/llama-common.dir/parsers/gpt-oss.cpp.o
+[ 61%] Building CXX object common/CMakeFiles/llama-common.dir/parsers/functionary-v3-2.cpp.o
+[ 61%] Building CXX object common/CMakeFiles/llama-common.dir/parsers/apertus.cpp.o
+[ 61%] Building CXX object common/CMakeFiles/llama-common.dir/parsers/deepseek.cpp.o
+[ 61%] Building CXX object common/CMakeFiles/llama-common.dir/parsers/inkling.cpp.o
+[ 61%] Building CXX object common/CMakeFiles/llama-common.dir/parsers/kimi-k2.cpp.o
+[ 61%] Building CXX object common/CMakeFiles/llama-common.dir/parsers/k2-horizon.cpp.o
+[ 61%] Building CXX object common/CMakeFiles/llama-common.dir/parsers/harmony-xml.cpp.o
+[ 61%] Building CXX object common/CMakeFiles/llama-common.dir/parsers/ling3.cpp.o
+[ 64%] Building CXX object common/CMakeFiles/llama-common.dir/parsers/lfm2.cpp.o
+[ 64%] Building CXX object common/CMakeFiles/llama-common.dir/parsers/kimi-k3.cpp.o
+[ 64%] Building CXX object common/CMakeFiles/llama-common.dir/parsers/llm-jp-harmony.cpp.o
+[ 67%] Building CXX object common/CMakeFiles/llama-common.dir/parsers/minicpm5.cpp.o
+[ 67%] Building CXX object common/CMakeFiles/llama-common.dir/parsers/minimax-m3.cpp.o
+[ 67%] Building CXX object common/CMakeFiles/llama-common.dir/parsers/ministral3.cpp.o
+[ 67%] Building CXX object common/CMakeFiles/llama-common.dir/parsers/muse-glimmer.cpp.o
+[ 70%] Building CXX object common/CMakeFiles/llama-common.dir/parsers/muse-spark.cpp.o
+[ 70%] Building CXX object common/CMakeFiles/llama-common.dir/parsers/olala.cpp.o
+[ 70%] Building CXX object common/CMakeFiles/llama-common.dir/parsers/qwen3-coder.cpp.o
+[ 70%] Building CXX object common/CMakeFiles/llama-common.dir/parsers/translate-gemma.cpp.o
+[ 70%] Building CXX object common/CMakeFiles/llama-common.dir/arg.cpp.o
+[ 73%] Building CXX object common/CMakeFiles/llama-common.dir/chat-auto-parser-generator.cpp.o
+[ 73%] Building CXX object common/CMakeFiles/llama-common.dir/chat-auto-parser-helpers.cpp.o
+[ 73%] Building CXX object common/CMakeFiles/llama-common.dir/chat-diff-analyzer.cpp.o
+[ 73%] Building CXX object common/CMakeFiles/llama-common.dir/chat-peg-parser.cpp.o
+[ 76%] Building CXX object common/CMakeFiles/llama-common.dir/chat-tts-norm.cpp.o
+[ 76%] Building CXX object common/CMakeFiles/llama-common.dir/chat.cpp.o
+[ 76%] Building CXX object common/CMakeFiles/llama-common.dir/common.cpp.o
+[ 76%] Building CXX object common/CMakeFiles/llama-common.dir/console.cpp.o
+[ 79%] Building CXX object common/CMakeFiles/llama-common.dir/debug.cpp.o
+[ 79%] Building CXX object common/CMakeFiles/llama-common.dir/download.cpp.o
+[ 79%] Building CXX object common/CMakeFiles/llama-common.dir/fit.cpp.o
+[ 79%] Building CXX object common/CMakeFiles/llama-common.dir/file-lock.cpp.o
+[ 82%] Building CXX object common/CMakeFiles/llama-common.dir/hf-cache.cpp.o
+[ 82%] Building CXX object common/CMakeFiles/llama-common.dir/imatrix-loader.cpp.o
+[ 82%] Building CXX object common/CMakeFiles/llama-common.dir/json-schema-to-grammar.cpp.o
+[ 82%] Building CXX object common/CMakeFiles/llama-common.dir/json-schema.cpp.o
+[ 82%] Building CXX object common/CMakeFiles/llama-common.dir/json.cpp.o
+[ 85%] Building CXX object common/CMakeFiles/llama-common.dir/llguidance.cpp.o
+[ 85%] Building CXX object common/CMakeFiles/llama-common.dir/log.cpp.o
+[ 85%] Building CXX object common/CMakeFiles/llama-common.dir/ngram-cache.cpp.o
+[ 85%] Building CXX object common/CMakeFiles/llama-common.dir/ngram-map.cpp.o
+[ 88%] Building CXX object common/CMakeFiles/llama-common.dir/ngram-mod.cpp.o
+[ 88%] Building CXX object common/CMakeFiles/llama-common.dir/peg-parser.cpp.o
+[ 88%] Building CXX object common/CMakeFiles/llama-common.dir/preset.cpp.o
+[ 88%] Building CXX object common/CMakeFiles/llama-common.dir/reasoning-budget.cpp.o
+[ 91%] Building CXX object common/CMakeFiles/llama-common.dir/sampling.cpp.o
+[ 91%] Building CXX object common/CMakeFiles/llama-common.dir/speculative.cpp.o
+[ 91%] Building CXX object common/CMakeFiles/llama-common.dir/subproc.cpp.o
+[ 91%] Building CXX object common/CMakeFiles/llama-common.dir/trie.cpp.o
+[ 91%] Building CXX object common/CMakeFiles/llama-common.dir/unicode.cpp.o
+[ 94%] Building CXX object common/CMakeFiles/llama-common.dir/jinja/lexer.cpp.o
+[ 94%] Building CXX object common/CMakeFiles/llama-common.dir/jinja/parser.cpp.o
+[ 94%] Building CXX object common/CMakeFiles/llama-common.dir/jinja/runtime.cpp.o
+[ 94%] Building CXX object common/CMakeFiles/llama-common.dir/jinja/value.cpp.o
+[ 97%] Building CXX object common/CMakeFiles/llama-common.dir/jinja/string.cpp.o
+[ 97%] Building CXX object common/CMakeFiles/llama-common.dir/jinja/caps.cpp.o
+[ 97%] Linking CXX shared library ../bin/libllama-common.so
+[ 97%] Built target llama-common
+[ 97%] Building CXX object tools/llama-bench/CMakeFiles/llama-bench-impl.dir/llama-bench.cpp.o
+[ 97%] Linking CXX shared library ../../bin/libllama-bench-impl.so
+[ 97%] Built target llama-bench-impl
+[100%] Building CXX object tools/llama-bench/CMakeFiles/llama-bench.dir/main.cpp.o
+[100%] Linking CXX executable ../../bin/llama-bench
+[100%] Built target llama-bench
+[  2%] Building C object vendor/hash/CMakeFiles/vendor-hash.dir/sha256/sha256.c.o
+[  2%] Building CXX object vendor/hash/CMakeFiles/vendor-hash.dir/hash.cpp.o
+[  2%] Provisioning UI assets
+[  2%] Building CXX object vendor/hash/CMakeFiles/vendor-hash.dir/sha1/sha1.c.o
+[  2%] Building C object vendor/hash/CMakeFiles/vendor-hash.dir/xxhash/xxhash.c.o
+[  4%] Built target llama-common-base
+[  4%] Built target cpp-httplib
+[  9%] Built target ggml-base
+-- UI: downloading from b13031: https://huggingface.co/buckets/ggml-org/llama-ui/resolve/b13031/dist.tar.gz
+[ 18%] Built target ggml-cpu
+[ 20%] Built target ggml
+[ 45%] Built target llama
+-- UI: download dist.tar.gz.sha256 from b13031 failed: "HTTP response code said error"
+-- UI: downloading from latest: https://huggingface.co/buckets/ggml-org/llama-ui/resolve/latest/dist.tar.gz
+[ 77%] Built target llama-common
+-- UI: archive verified and extracted
+-- UI: HF download succeeded, stamp updated (ggml-org/llama-ui|b13031, resolved: latest)
+[ 79%] Linking CXX static library libvendor-hash.a
+[ 79%] Built target vendor-hash
+[ 79%] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/Unity/unity_3_cxx.cxx.o
+[ 79%] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/Unity/unity_4_cxx.cxx.o
+[ 81%] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/mtmd.cpp.o
+[ 81%] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/Unity/unity_1_cxx.cxx.o
+[ 81%] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/Unity/unity_0_cxx.cxx.o
+[ 81%] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/Unity/unity_2_cxx.cxx.o
+[ 81%] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/mtmd-audio.cpp.o
+[ 84%] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/mtmd-image.cpp.o
+[ 84%] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/mtmd-helper.cpp.o
+[ 84%] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/mtmd-helper-gen.cpp.o
+[ 84%] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/mtmd-model.cpp.o
+[ 86%] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/mtmd-subcontext.cpp.o
+[ 86%] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/mtmd-graph.cpp.o
+[ 86%] Building CXX object tools/mtmd/CMakeFiles/mtmd.dir/mtmd-helper-video-ffmpeg.cpp.o
+-- UI: gzip compression applied (/var/tmp/rig-engines/llamacpp/build/ui/apps/chat/ui-gzip/_gzip)
+-- UI: embedded 295 assets
+[ 86%] Built target llama-ui-assets
+[ 88%] Building CXX object ui/apps/chat/CMakeFiles/llama-ui.dir/ui.cpp.o
+[ 88%] Linking CXX static library libllama-ui.a
+[ 88%] Built target llama-ui
+[ 88%] Linking CXX shared library ../../bin/libmtmd.so
+[ 88%] Built target mtmd
+[ 88%] Building CXX object tools/server/CMakeFiles/server-context.dir/server-chat.cpp.o
+[ 88%] Building CXX object tools/server/CMakeFiles/server-context.dir/server-decision.cpp.o
+[ 88%] Building CXX object tools/server/CMakeFiles/server-context.dir/server-stream.cpp.o
+[ 88%] Building CXX object tools/server/CMakeFiles/server-context.dir/server-slot-sched.cpp.o
+[ 88%] Building CXX object tools/server/CMakeFiles/server-context.dir/server-common.cpp.o
+[ 90%] Building CXX object tools/server/CMakeFiles/server-context.dir/server-task.cpp.o
+[ 90%] Building CXX object tools/server/CMakeFiles/server-context.dir/server-queue.cpp.o
+[ 93%] Building CXX object tools/server/CMakeFiles/server-context.dir/server-realtime.cpp.o
+[ 93%] Building CXX object tools/server/CMakeFiles/server-context.dir/server-context.cpp.o
+[ 93%] Building CXX object tools/server/CMakeFiles/server-context.dir/server-mcp.cpp.o
+[ 93%] Building CXX object tools/server/CMakeFiles/server-context.dir/server-tools.cpp.o
+[ 95%] Building CXX object tools/server/CMakeFiles/server-context.dir/server-schema.cpp.o
+[ 95%] Linking CXX static library libserver-context.a
+[ 95%] Built target server-context
+[ 97%] Building CXX object tools/server/CMakeFiles/llama-server-impl.dir/server-connect.cpp.o
+[ 97%] Building CXX object tools/server/CMakeFiles/llama-server-impl.dir/server-models-sched.cpp.o
+[ 97%] Building CXX object tools/server/CMakeFiles/llama-server-impl.dir/server.cpp.o
+[ 97%] Building CXX object tools/server/CMakeFiles/llama-server-impl.dir/server-http.cpp.o
+[ 97%] Building CXX object tools/server/CMakeFiles/llama-server-impl.dir/server-models.cpp.o
+[100%] Linking CXX shared library ../../bin/libllama-server-impl.so
+[100%] Built target llama-server-impl
+[100%] Building CXX object tools/server/CMakeFiles/llama-server.dir/main.cpp.o
+[100%] Linking CXX executable ../../bin/llama-server
+[100%] Built target llama-server
+
+--- stderr
+

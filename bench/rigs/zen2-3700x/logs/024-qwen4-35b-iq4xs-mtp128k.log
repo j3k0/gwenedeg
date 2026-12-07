@@ -1,0 +1,14 @@
+# 2026-12-07T06:29:18Z rc=0 5.6 s
+# OMP_NUM_THREADS=8 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -c 131072 -n 64 -t 0 -r 0 -b 512 --page-cache keep -k q8-dot -D mtp -G 6 --tau 0.5 -i Explain how CPU caches work, in detail.
+--- stdout
+# CPU Caches
+
+## The Problem They Solve
+
+Modern CPUs can execute instructions in well under a nanosecond, but main memory (DRAM) has access latencies around 60–100 nanoseconds. That's a factor of 100–300. Worse, DRAM access
+
+--- stderr
+
+[timing] prompt: 22 tok in 0.629 s (35.0 tok/s) | generated: 64 tok in 4.529 s (14.1 tok/s)
+[timing] speculative: draft mtp (blk.40, vocab 100000), k 6, tau 0.5: 35 passes, 32 drafted, 28 accepted (87.5%), 1.83 tok/pass | draft 0.595 s (68 steps), verify 3.914 s | mtp rows 96 (approx 0)
+

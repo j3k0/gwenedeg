@@ -76,6 +76,11 @@ static int q4e_vnni_enabled(void) {
     return on;
 }
 
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC push_options
+#pragma GCC optimize("no-associative-math")
+#endif
+
 static inline float q4e_k_f16(uint16_t h) {
 #if defined(__F16C__)
     return _cvtsh_ss(h);
@@ -274,8 +279,6 @@ static inline __attribute__((always_inline)) void q4e_k_q8_0_rows(
                 const uint8_t *b0 = rowB + (size_t)(2 * p) * Q8_0_BLOCK, *b1 = b0 + Q8_0_BLOCK;
                 float dA0 = q4e_k_f16(kq_u16(a0)), dA1 = q4e_k_f16(kq_u16(a1));
                 float dB0 = q4e_k_f16(kq_u16(b0)), dB1 = q4e_k_f16(kq_u16(b1));
-                __m512 dAv = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_set1_ps(dA0)), _mm256_set1_ps(dA1), 1);
-                __m512 dBv = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_set1_ps(dB0)), _mm256_set1_ps(dB1), 1);
                 __m512i wuA = _mm512_xor_si512(_mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *)(a0 + 2))),
                                                                   _mm256_loadu_si256((const __m256i *)(a1 + 2)), 1), c80);
                 __m512i wuB = _mm512_xor_si512(_mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i *)(b0 + 2))),
@@ -283,14 +286,16 @@ static inline __attribute__((always_inline)) void q4e_k_q8_0_rows(
                 for (int t = 0; t < 8; t++) {
                     __m512i xv = _mm512_loadu_si512((const void *)(qxp[t] + (size_t)p * 64));
                     float s0 = sxp[t][2 * p], s1 = sxp[t][2 * p + 1];
-                    __m512 sxv = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_set1_ps(s0)), _mm256_set1_ps(s1), 1);
-                    float u0 = s0 * (float)sum32p[t][2 * p], u1 = s1 * (float)sum32p[t][2 * p + 1];
+                    float fA0 = dA0 * s0, fA1 = dA1 * s1, fB0 = dB0 * s0, fB1 = dB1 * s1;
+                    __m512 dsA = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_set1_ps(fA0)), _mm256_set1_ps(fA1), 1);
+                    __m512 dsB = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_set1_ps(fB0)), _mm256_set1_ps(fB1), 1);
+                    float sum0 = (float)sum32p[t][2 * p], sum1 = (float)sum32p[t][2 * p + 1];
                     __m512i dpA = _mm512_dpbusd_epi32(z512, wuA, xv);
                     __m512i dpB = _mm512_dpbusd_epi32(z512, wuB, xv);
-                    accA[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dpA), _mm512_mul_ps(dAv, sxv), accA[t]);
-                    accB[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dpB), _mm512_mul_ps(dBv, sxv), accB[t]);
-                    biasA[t] += dA0 * u0 + dA1 * u1;
-                    biasB[t] += dB0 * u0 + dB1 * u1;
+                    accA[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dpA), dsA, accA[t]);
+                    accB[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dpB), dsB, accB[t]);
+                    biasA[t] += fA0 * sum0 + fA1 * sum1;
+                    biasB[t] += fB0 * sum0 + fB1 * sum1;
                 }
             }
             if (ng & 1) {
@@ -301,13 +306,14 @@ static inline __attribute__((always_inline)) void q4e_k_q8_0_rows(
                 __m256i wuB = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(b0 + 2)), _mm256_set1_epi8((char)0x80));
                 for (int t = 0; t < 8; t++) {
                     __m256i xv = _mm256_loadu_si256((const __m256i *)(qxp[t] + (size_t)g * 32));
-                    float s0 = sxp[t][g], u0 = s0 * (float)sum32p[t][g];
+                    float s0 = sxp[t][g], sum0 = (float)sum32p[t][g];
+                    float fA0 = dA0 * s0, fB0 = dB0 * s0;
                     __m512 dpA = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_cvtepi32_ps(_mm256_dpbusd_epi32(_mm256_setzero_si256(), wuA, xv))), _mm256_setzero_ps(), 1);
                     __m512 dpB = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_cvtepi32_ps(_mm256_dpbusd_epi32(_mm256_setzero_si256(), wuB, xv))), _mm256_setzero_ps(), 1);
-                    accA[t] = _mm512_fmadd_ps(dpA, _mm512_set1_ps(dA0 * s0), accA[t]);
-                    accB[t] = _mm512_fmadd_ps(dpB, _mm512_set1_ps(dB0 * s0), accB[t]);
-                    biasA[t] += dA0 * u0;
-                    biasB[t] += dB0 * u0;
+                    accA[t] = _mm512_fmadd_ps(dpA, _mm512_set1_ps(fA0), accA[t]);
+                    accB[t] = _mm512_fmadd_ps(dpB, _mm512_set1_ps(fB0), accB[t]);
+                    biasA[t] += fA0 * sum0;
+                    biasB[t] += fB0 * sum0;
                 }
             }
             for (int t = 0; t < 8; t++) {
@@ -3041,6 +3047,10 @@ static inline int q4e_k_dispatch(int type, const uint8_t *wb, size_t rb, int k, 
     }
     return 0;
 }
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC pop_options
+#endif
 
 #else
 #define Q4E_QINV() ((void)0)

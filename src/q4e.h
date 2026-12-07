@@ -741,7 +741,7 @@ static void q4e_kv_block(const RqSeq *s, int hd, int nkv, uint64_t loff, int g, 
     size_t o0 = kv_tile(0, g, nkv, hd);
     size_t bsk = (size_t)nkv * (ATT_P / ATT_T) * kv_tile_bytes(s->kvt, hd, 0);
     size_t bsv = (size_t)nkv * (ATT_P / ATT_T) * kv_tile_bytes(s->kvt, hd, 1);
-    size_t o = o0 + kv_tile(blk * ATT_P, 0, 1, hd);
+    size_t o = kv_tile(blk * ATT_P, g, nkv, hd);
     if (kv_quant(s->kvt)) {
         kvq_block_f32(s->kvt, kf, vf,
                       (const uint8_t *)s->key_cache + seq_kvb(s, loff + o0, 0) + (size_t)blk * bsk,
@@ -1904,7 +1904,7 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                                         xb, 0, ubuf - i0, 0, 1, i0, i1, tmp);
                         }
                         float *ho = Sc->moe_h + (size_t)slot * I + i0;
-                        for (int j = 0; j < i1 - i0; j++) ho[j] = q4e_silu(gbuf[j]) * ubuf[j];
+                        q4e_silu_mul_row(gbuf, ubuf, ho, i1 - i0);
                     } else {
                         int blk = it - routed_items;
                         int i0 = blk * 16, i1 = i0 + 16; if (i1 > Is) i1 = Is;
@@ -1916,7 +1916,7 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                         if (lora && lora->sh_up.a)
                             q4e_lora_add_b(&lora->sh_up, Sc->lp_lora_h2, ubuf - i0, 16, 1, i0, i1);
                         float *ho = Sc->sh_h + i0;
-                        for (int j = 0; j < i1 - i0; j++) ho[j] = q4e_silu(gbuf[j]) * ubuf[j];
+                        q4e_silu_mul_row(gbuf, ubuf, ho, i1 - i0);
                     }
                 }
                 PH_END_NOEPI

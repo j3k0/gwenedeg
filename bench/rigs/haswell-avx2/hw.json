@@ -1,0 +1,99 @@
+{
+ "date_utc": "2026-12-07T20:44:38Z",
+ "hostname": "rig-haswell-avx2",
+ "kernel": "6.8.0-107-generic",
+ "arch": "x86_64",
+ "cpu_model": "Intel(R) Xeon(R) CPU E5-1650 v3 @ 3.50GHz",
+ "cpu_family": "intel",
+ "cpuid": {
+  "vendor": "GenuineIntel",
+  "family": 6,
+  "model": 63
+ },
+ "simd": {
+  "avx2": true,
+  "fma": true,
+  "f16c": true,
+  "avx512f": false,
+  "avx512bw": false,
+  "avx512_vnni": false,
+  "avx512_bf16": false,
+  "avx512_vbmi": false,
+  "avx_vnni": false
+ },
+ "isa": "avx2",
+ "cores": 6,
+ "threads": 12,
+ "lscpu": "Architecture:                            x86_64\nCPU op-mode(s):                          32-bit, 64-bit\nAddress sizes:                           46 bits physical, 48 bits virtual\nByte Order:                              Little Endian\nCPU(s):                                  12\nOn-line CPU(s) list:                     0-11\nVendor ID:                               GenuineIntel\nBIOS Vendor ID:                          Intel\nModel name:                              Intel(R) Xeon(R) CPU E5-1650 v3 @ 3.50GHz\nBIOS Model name:                         Intel(R) Xeon(R) CPU E5-1650 v3 @ 3.50GHz  CPU @ 3.5GHz\nBIOS CPU family:                         179\nCPU family:                              6\nModel:                                   63\nThread(s) per core:                      2\nCore(s) per socket:                      6\nSocket(s):                               1\nStepping:                                2\nCPU(s) scaling MHz:                      59%\nCPU max MHz:                             3800.0000\nCPU min MHz:                             1200.0000\nBogoMIPS:                                6984.26\nFlags:                                   fpu vme de pse tsc msr pae mce cx8 apic sep mtrr pge mca cmov pat pse36 clflush dts acpi mmx fxsr sse sse2 ss ht tm pbe syscall nx pdpe1gb rdtscp lm constant_tsc arch_perfmon pebs bts rep_good nopl xtopology nonstop_tsc cpuid aperfmperf pni pclmulqdq dtes64 monitor ds_cpl vmx smx est tm2 ssse3 sdbg fma cx16 xtpr pdcm pcid dca sse4_1 sse4_2 x2apic movbe popcnt tsc_deadline_timer aes xsave avx f16c rdrand lahf_lm abm cpuid_fault epb pti intel_ppin ssbd ibrs ibpb stibp tpr_shadow flexpriority ept vpid ept_ad fsgsbase tsc_adjust bmi1 avx2 smep bmi2 erms invpcid cqm xsaveopt cqm_llc cqm_occup_llc dtherm ida arat pln pts vnmi md_clear flush_l1d ibpb_exit_to_user\nVirtualization:                          VT-x\nL1d cache:                               192 KiB (6 instances)\nL1i cache:                               192 KiB (6 instances)\nL2 cache:                                1.5 MiB (6 instances)\nL3 cache:                                15 MiB (1 instance)\nNUMA node(s):                            1\nNUMA node0 CPU(s):                       0-11\nVulnerability Gather data sampling:      Not affected\nVulnerability Indirect target selection: Not affected\nVulnerability Itlb multihit:             KVM: Mitigation: VMX disabled\nVulnerability L1tf:                      Mitigation; PTE Inversion; VMX conditional cache flushes, SMT vulnerable\nVulnerability Mds:                       Mitigation; Clear CPU buffers; SMT vulnerable\nVulnerability Meltdown:                  Mitigation; PTI\nVulnerability Mmio stale data:           Mitigation; Clear CPU buffers; SMT vulnerable\nVulnerability Reg file data sampling:    Not affected\nVulnerability Retbleed:                  Not affected\nVulnerability Spec rstack overflow:      Not affected\nVulnerability Spec store bypass:         Mitigation; Speculative Store Bypass disabled via prctl\nVulnerability Spectre v1:                Mitigation; usercopy/swapgs barriers and __user pointer sanitization\nVulnerability Spectre v2:                Mitigation; Retpolines; IBPB conditional; IBRS_FW; STIBP conditional; RSB filling; PBRSB-eIBRS Not affected; BHI Not affected\nVulnerability Srbds:                     Not affected\nVulnerability Tsa:                       Not affected\nVulnerability Tsx async abort:           Not affected\nVulnerability Vmscape:                   Mitigation; IBPB before exit to userspace\n",
+ "ram_gib": 251.6,
+ "dimms": [
+  {
+   "size": "32 GB",
+   "type": "DDR4",
+   "speed": "2400 MT/s",
+   "configured_speed": "1866 MT/s",
+   "part": "36ASF4G72PZ-2G3B1"
+  },
+  {
+   "size": "32 GB",
+   "type": "DDR4",
+   "speed": "2400 MT/s",
+   "configured_speed": "1866 MT/s",
+   "part": "36ASF4G72PZ-2G3B1"
+  },
+  {
+   "size": "32 GB",
+   "type": "DDR4",
+   "speed": "2400 MT/s",
+   "configured_speed": "1866 MT/s",
+   "part": "36ASF4G72PZ-2G3B1"
+  },
+  {
+   "size": "32 GB",
+   "type": "DDR4",
+   "speed": "2400 MT/s",
+   "configured_speed": "1866 MT/s",
+   "part": "36ASF4G72PZ-2G3B1"
+  },
+  {
+   "size": "32 GB",
+   "type": "DDR4",
+   "speed": "2400 MT/s",
+   "configured_speed": "1866 MT/s",
+   "part": "36ASF4G72PZ-2G3B1"
+  },
+  {
+   "size": "32 GB",
+   "type": "DDR4",
+   "speed": "2400 MT/s",
+   "configured_speed": "1866 MT/s",
+   "part": "36ASF4G72PZ-2G3B1"
+  },
+  {
+   "size": "32 GB",
+   "type": "DDR4",
+   "speed": "2400 MT/s",
+   "configured_speed": "1866 MT/s",
+   "part": "36ASF4G72PZ-2G3B1"
+  },
+  {
+   "size": "32 GB",
+   "type": "DDR4",
+   "speed": "2400 MT/s",
+   "configured_speed": "1866 MT/s",
+   "part": "36ASF4G72PZ-2G3B1"
+  }
+ ],
+ "disks": "NAME  MODEL              SIZE ROTA TRAN\nloop0                   32.5M    0 \nloop1                   66.8M    0 \nloop2                     27M    0 \nsda   SAMSUNG MZ7LM480 447.1G    0 sata\nsdb   SAMSUNG MZ7LM480 447.1G    0 sata\n",
+ "bw_gbs": {
+  "1": 14.6,
+  "4": 45.3,
+  "6": 46.7,
+  "8": 42.5,
+  "12": 44.2
+ },
+ "disk": {
+  "error": "fio not installed"
+ },
+ "step_seconds": 13
+}

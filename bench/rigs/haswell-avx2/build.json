@@ -1,0 +1,16 @@
+{
+ "cc": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+ "git_rev": "675a37a31f93",
+ "build_rc": 0,
+ "build_s": 59,
+ "warnings": 8,
+ "q4e_simd": {
+  "rc": 0,
+  "results": [
+   "20/20",
+   "20/20"
+  ],
+  "ok": true
+ },
+ "step_seconds": 69
+}

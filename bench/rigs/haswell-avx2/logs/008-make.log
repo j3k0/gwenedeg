@@ -1,0 +1,162 @@
+# 2026-12-07T20:45:50Z rc=0 58.9 s
+#  make -j12 gwenedeg gwenedeg-generic
+--- stdout
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -c src/model.c -o build/native/model.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -c src/gguf.c -o build/native/gguf.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -c src/forward.c -o build/native/forward.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -c src/tokenizer.c -o build/native/tokenizer.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -c src/sampler.c -o build/native/sampler.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -c src/chat.c -o build/native/chat.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -c src/threads.c -o build/native/threads.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -c src/spec.c -o build/native/spec.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -c src/seqfile.c -o build/native/seqfile.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -c src/json.c -o build/native/json.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -c src/constrain.c -o build/native/constrain.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -c src/http.c -o build/native/http.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -c src/engine.c -o build/native/engine.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -c src/serve.c -o build/native/serve.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -c src/tools.c -o build/native/tools.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -c src/chat_ink.c -o build/native/chat_ink.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -c src/cli.c -o build/native/cli.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/model.c -o build/generic/model.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/gguf.c -o build/generic/gguf.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/forward.c -o build/generic/forward.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/tokenizer.c -o build/generic/tokenizer.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/sampler.c -o build/generic/sampler.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/chat.c -o build/generic/chat.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/threads.c -o build/generic/threads.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/spec.c -o build/generic/spec.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/seqfile.c -o build/generic/seqfile.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/json.c -o build/generic/json.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/constrain.c -o build/generic/constrain.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/http.c -o build/generic/http.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/engine.c -o build/generic/engine.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/serve.c -o build/generic/serve.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/tools.c -o build/generic/tools.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/chat_ink.c -o build/generic/chat_ink.o
+gcc -Ofast -march=znver2 -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/cli.c -o build/generic/cli.o
+gcc -Ofast -march=znver2 build/generic/model.o build/generic/gguf.o build/generic/forward.o build/generic/tokenizer.o build/generic/sampler.o build/generic/chat.o build/generic/threads.o build/generic/spec.o build/generic/seqfile.o build/generic/json.o build/generic/constrain.o build/generic/http.o build/generic/engine.o build/generic/serve.o build/generic/tools.o build/generic/chat_ink.o build/generic/cli.o -lm -lpthread -o gwenedeg-generic
+gcc -Ofast -march=znver2 build/native/model.o build/native/gguf.o build/native/forward.o build/native/tokenizer.o build/native/sampler.o build/native/chat.o build/native/threads.o build/native/spec.o build/native/seqfile.o build/native/json.o build/native/constrain.o build/native/http.o build/native/engine.o build/native/serve.o build/native/tools.o build/native/chat_ink.o build/native/cli.o -lm -lpthread -o gwenedeg
+
+--- stderr
+src/serve.c: In function ‘parse_chat.part.0’:
+src/serve.c:469:50: warning: ‘__builtin___snprintf_chk’ output may be truncated before the last format character [-Wformat-truncation=]
+  469 |             snprintf(e->msg, sizeof(e->msg), "'%s", m2);
+      |                                                  ^
+In file included from /usr/include/stdio.h:980,
+                 from src/serve.c:9:
+In function ‘snprintf’,
+    inlined from ‘parse_spec’ at src/serve.c:469:13,
+    inlined from ‘parse_chat.part.0’ at src/serve.c:635:9:
+/usr/include/x86_64-linux-gnu/bits/stdio2.h:54:10: note: ‘__builtin___snprintf_chk’ output between 2 and 513 bytes into a destination of size 512
+   54 |   return __builtin___snprintf_chk (__s, __n, __USE_FORTIFY_LEVEL - 1,
+      |          ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   55 |                                    __glibc_objsize (__s), __fmt,
+      |                                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   56 |                                    __va_arg_pack ());
+      |                                    ~~~~~~~~~~~~~~~~~
+src/engine.c: In function ‘dk_oldest_sibling.constprop’:
+src/engine.c:1257:44: warning: ‘%s’ directive output may be truncated writing between 7 and 255 bytes into a region of size between 0 and 4095 [-Wformat-truncation=]
+ 1257 |                 snprintf(q, sizeof(q), "%s/%s", p, fn);
+      |                                            ^~
+In file included from /usr/include/stdio.h:980,
+                 from src/engine.c:51:
+In function ‘snprintf’,
+    inlined from ‘dk_oldest_sibling.constprop’ at src/engine.c:1257:17:
+/usr/include/x86_64-linux-gnu/bits/stdio2.h:54:10: note: ‘__builtin___snprintf_chk’ output between 9 and 4352 bytes into a destination of size 4096
+   54 |   return __builtin___snprintf_chk (__s, __n, __USE_FORTIFY_LEVEL - 1,
+      |          ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   55 |                                    __glibc_objsize (__s), __fmt,
+      |                                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   56 |                                    __va_arg_pack ());
+      |                                    ~~~~~~~~~~~~~~~~~
+src/engine.c: In function ‘dk_purge’:
+src/engine.c:1141:39: warning: ‘/lock’ directive output may be truncated writing 5 bytes into a region of size between 1 and 4096 [-Wformat-truncation=]
+ 1141 |             snprintf(q, sizeof(q), "%s/lock", p);
+      |                                       ^~~~~
+In function ‘snprintf’,
+    inlined from ‘dk_purge’ at src/engine.c:1141:13:
+/usr/include/x86_64-linux-gnu/bits/stdio2.h:54:10: note: ‘__builtin___snprintf_chk’ output between 6 and 4101 bytes into a destination of size 4096
+   54 |   return __builtin___snprintf_chk (__s, __n, __USE_FORTIFY_LEVEL - 1,
+      |          ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   55 |                                    __glibc_objsize (__s), __fmt,
+      |                                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   56 |                                    __va_arg_pack ());
+      |                                    ~~~~~~~~~~~~~~~~~
+src/cli.c: In function ‘main’:
+src/cli.c:1071:79: warning: ‘%s’ directive output may be truncated writing up to 511 bytes into a region of size 160 [-Wformat-truncation=]
+ 1071 |                 if (i >= 0 && !r[i].ok) snprintf(r[i].err, sizeof(r[i].err), "%s", err);
+      |                                                                               ^~   ~~~
+In file included from /usr/include/stdio.h:980,
+                 from src/cli.c:4:
+In function ‘snprintf’,
+    inlined from ‘repack_report’ at src/cli.c:1071:41,
+    inlined from ‘main’ at src/cli.c:1318:9:
+/usr/include/x86_64-linux-gnu/bits/stdio2.h:54:10: note: ‘__builtin_snprintf’ output between 1 and 512 bytes into a destination of size 160
+   54 |   return __builtin___snprintf_chk (__s, __n, __USE_FORTIFY_LEVEL - 1,
+      |          ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   55 |                                    __glibc_objsize (__s), __fmt,
+      |                                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   56 |                                    __va_arg_pack ());
+      |                                    ~~~~~~~~~~~~~~~~~
+src/serve.c: In function ‘parse_chat.part.0’:
+src/serve.c:469:50: warning: ‘__builtin___snprintf_chk’ output may be truncated before the last format character [-Wformat-truncation=]
+  469 |             snprintf(e->msg, sizeof(e->msg), "'%s", m2);
+      |                                                  ^
+In file included from /usr/include/stdio.h:980,
+                 from src/serve.c:9:
+In function ‘snprintf’,
+    inlined from ‘parse_spec’ at src/serve.c:469:13,
+    inlined from ‘parse_chat.part.0’ at src/serve.c:635:9:
+/usr/include/x86_64-linux-gnu/bits/stdio2.h:54:10: note: ‘__builtin___snprintf_chk’ output between 2 and 513 bytes into a destination of size 512
+   54 |   return __builtin___snprintf_chk (__s, __n, __USE_FORTIFY_LEVEL - 1,
+      |          ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   55 |                                    __glibc_objsize (__s), __fmt,
+      |                                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   56 |                                    __va_arg_pack ());
+      |                                    ~~~~~~~~~~~~~~~~~
+src/engine.c: In function ‘dk_oldest_sibling.constprop’:
+src/engine.c:1257:44: warning: ‘%s’ directive output may be truncated writing between 7 and 255 bytes into a region of size between 0 and 4095 [-Wformat-truncation=]
+ 1257 |                 snprintf(q, sizeof(q), "%s/%s", p, fn);
+      |                                            ^~
+In file included from /usr/include/stdio.h:980,
+                 from src/engine.c:51:
+In function ‘snprintf’,
+    inlined from ‘dk_oldest_sibling.constprop’ at src/engine.c:1257:17:
+/usr/include/x86_64-linux-gnu/bits/stdio2.h:54:10: note: ‘__builtin___snprintf_chk’ output between 9 and 4352 bytes into a destination of size 4096
+   54 |   return __builtin___snprintf_chk (__s, __n, __USE_FORTIFY_LEVEL - 1,
+      |          ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   55 |                                    __glibc_objsize (__s), __fmt,
+      |                                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   56 |                                    __va_arg_pack ());
+      |                                    ~~~~~~~~~~~~~~~~~
+src/engine.c: In function ‘dk_purge’:
+src/engine.c:1141:39: warning: ‘/lock’ directive output may be truncated writing 5 bytes into a region of size between 1 and 4096 [-Wformat-truncation=]
+ 1141 |             snprintf(q, sizeof(q), "%s/lock", p);
+      |                                       ^~~~~
+In function ‘snprintf’,
+    inlined from ‘dk_purge’ at src/engine.c:1141:13:
+/usr/include/x86_64-linux-gnu/bits/stdio2.h:54:10: note: ‘__builtin___snprintf_chk’ output between 6 and 4101 bytes into a destination of size 4096
+   54 |   return __builtin___snprintf_chk (__s, __n, __USE_FORTIFY_LEVEL - 1,
+      |          ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   55 |                                    __glibc_objsize (__s), __fmt,
+      |                                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   56 |                                    __va_arg_pack ());
+      |                                    ~~~~~~~~~~~~~~~~~
+src/cli.c: In function ‘main’:
+src/cli.c:1071:79: warning: ‘%s’ directive output may be truncated writing up to 511 bytes into a region of size 160 [-Wformat-truncation=]
+ 1071 |                 if (i >= 0 && !r[i].ok) snprintf(r[i].err, sizeof(r[i].err), "%s", err);
+      |                                                                               ^~   ~~~
+In file included from /usr/include/stdio.h:980,
+                 from src/cli.c:4:
+In function ‘snprintf’,
+    inlined from ‘repack_report’ at src/cli.c:1071:41,
+    inlined from ‘main’ at src/cli.c:1318:9:
+/usr/include/x86_64-linux-gnu/bits/stdio2.h:54:10: note: ‘__builtin_snprintf’ output between 1 and 512 bytes into a destination of size 160
+   54 |   return __builtin___snprintf_chk (__s, __n, __USE_FORTIFY_LEVEL - 1,
+      |          ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   55 |                                    __glibc_objsize (__s), __fmt,
+      |                                    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+   56 |                                    __va_arg_pack ());
+      |                                    ~~~~~~~~~~~~~~~~~
+

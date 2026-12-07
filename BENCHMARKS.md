@@ -184,6 +184,21 @@ The prefill columns are close but not identical workloads: llama-bench times a b
 They are historical, not the current performance: do not use them for a current comparison or for the website without a
 re-measure on a quiet AVX2 box. The local shared-box A/B numbers for that kernel are not a substitute.
 
+### Existing Intel AVX2 host (`haswell-avx2`)
+
+A non-rented Intel Xeon E5-1650 v3 (Haswell) server, 6 physical cores, 251.6 GiB RAM; `main` `675a37a` (Q8A included),
+`-Ofast -march=znver2`, 6 threads. This is an additional Intel AVX2 point, not a replacement for the Zen 2/3
+measurements above. Full `make test` there: **1905 passed, 25 failed** (the failure list and the generic control are in
+`bench/rigs/haswell-avx2/notes.md`).
+
+| model | prefill ~512 | decode | generic prefill | generic decode |
+|---|---:|---:|---:|---:|
+| Qwen3-0.6B Q8_0 | 137.6 | 37.3 | 60.0 | 20.0 |
+| Qwen3.5-0.8B Q8_0 | 125.7 | 40.2 | 55.5 | 21.0 |
+
+Same prompt and target in both columns: the Q8A kernel is 2.29x / 1.86x the generic build on the 0.6B, and
+2.27x / 1.91x on the 0.8B. Raw results: `bench/rigs/haswell-avx2/`.
+
 ### AMD Ryzen 7 7700 8-Core (`zen4-7700`)
 
 8 cores, avx512-vnni, 62.5 GiB (2x DDR5-4800), read bandwidth 56.1 GB/s; gwenedeg `d8b2e25`, 8 threads.

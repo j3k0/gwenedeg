@@ -1,0 +1,6 @@
+# 2026-12-07T20:44:39Z rc=0 0.5 s
+#  gcc -O3 -march=native -fopenmp /var/tmp/gwenedeg-z2/bench/bw.c -o /var/tmp/gwenedeg_rig_bw
+--- stdout
+
+--- stderr
+

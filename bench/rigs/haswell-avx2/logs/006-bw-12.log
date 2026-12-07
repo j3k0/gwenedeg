@@ -1,0 +1,7 @@
+# 2026-12-07T20:44:51Z rc=0 1.7 s
+# OMP_NUM_THREADS=12 OMP_PROC_BIND=spread /var/tmp/gwenedeg_rig_bw 4096
+--- stdout
+threads=12 size=4096MB read BW=44.2 GB/s (sink 0)
+
+--- stderr
+

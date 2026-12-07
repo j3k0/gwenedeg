@@ -1,0 +1,137 @@
+{
+ "hw": {
+  "cpu_model": "Intel(R) Xeon(R) CPU E5-1650 v3 @ 3.50GHz",
+  "cpu_family": "intel",
+  "isa": "avx2",
+  "cores": 6,
+  "threads": 12,
+  "ram_gib": 251.6,
+  "dimms": [
+   {
+    "size": "32 GB",
+    "type": "DDR4",
+    "speed": "2400 MT/s",
+    "configured_speed": "1866 MT/s",
+    "part": "36ASF4G72PZ-2G3B1"
+   },
+   {
+    "size": "32 GB",
+    "type": "DDR4",
+    "speed": "2400 MT/s",
+    "configured_speed": "1866 MT/s",
+    "part": "36ASF4G72PZ-2G3B1"
+   },
+   {
+    "size": "32 GB",
+    "type": "DDR4",
+    "speed": "2400 MT/s",
+    "configured_speed": "1866 MT/s",
+    "part": "36ASF4G72PZ-2G3B1"
+   },
+   {
+    "size": "32 GB",
+    "type": "DDR4",
+    "speed": "2400 MT/s",
+    "configured_speed": "1866 MT/s",
+    "part": "36ASF4G72PZ-2G3B1"
+   },
+   {
+    "size": "32 GB",
+    "type": "DDR4",
+    "speed": "2400 MT/s",
+    "configured_speed": "1866 MT/s",
+    "part": "36ASF4G72PZ-2G3B1"
+   },
+   {
+    "size": "32 GB",
+    "type": "DDR4",
+    "speed": "2400 MT/s",
+    "configured_speed": "1866 MT/s",
+    "part": "36ASF4G72PZ-2G3B1"
+   },
+   {
+    "size": "32 GB",
+    "type": "DDR4",
+    "speed": "2400 MT/s",
+    "configured_speed": "1866 MT/s",
+    "part": "36ASF4G72PZ-2G3B1"
+   },
+   {
+    "size": "32 GB",
+    "type": "DDR4",
+    "speed": "2400 MT/s",
+    "configured_speed": "1866 MT/s",
+    "part": "36ASF4G72PZ-2G3B1"
+   }
+  ],
+  "bw_gbs": {
+   "1": 14.6,
+   "4": 45.3,
+   "6": 46.7,
+   "8": 42.5,
+   "12": 44.2
+  },
+  "disk": {
+   "error": "fio not installed"
+  },
+  "hostname": null
+ },
+ "build": {
+  "git_rev": "675a37a31f93",
+  "cc": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+  "warnings": 8,
+  "q4e_simd": {
+   "rc": 0,
+   "results": [
+    "20/20",
+    "20/20"
+   ],
+   "ok": true
+  }
+ },
+ "tests": {},
+ "smoke": {},
+ "serve": {},
+ "recipes": [
+  {
+   "cpu_model": "Intel(R) Xeon(R) CPU E5-1650 v3 @ 3.50GHz",
+   "cpu_family": "intel",
+   "isa": "avx2",
+   "cores": 6,
+   "ram_gib": 251.6,
+   "ram_tier_gb": 256,
+   "bw_gbs_all": 46.7,
+   "threads": 6,
+   "model": "qwen35-0.8b-q8",
+   "file": "Qwen3.5-0.8B-Q8_0.gguf",
+   "git_rev": "675a37a31f93",
+   "date_utc": "2026-12-07T20:47:23Z",
+   "prefill_tps_512": 125.7,
+   "decode_tps": 40.2,
+   "download_cmd": "scripts/download_models.py 3.5-0.8b-q8",
+   "build_cmd": "make gwenedeg",
+   "prefill_1500_tps": 128.9
+  },
+  {
+   "cpu_model": "Intel(R) Xeon(R) CPU E5-1650 v3 @ 3.50GHz",
+   "cpu_family": "intel",
+   "isa": "avx2",
+   "cores": 6,
+   "ram_gib": 251.6,
+   "ram_tier_gb": 256,
+   "bw_gbs_all": 46.7,
+   "threads": 6,
+   "model": "qwen3-0.6b-q8",
+   "file": "Qwen3-0.6B-Q8_0.gguf",
+   "git_rev": "675a37a31f93",
+   "date_utc": "2026-12-07T20:47:23Z",
+   "prefill_tps_512": 137.6,
+   "decode_tps": 37.3,
+   "download_cmd": "scripts/download_models.py q8gguf",
+   "build_cmd": "make gwenedeg",
+   "prefill_1500_tps": 108.5
+  }
+ ],
+ "n": 2,
+ "step_seconds": 0
+}

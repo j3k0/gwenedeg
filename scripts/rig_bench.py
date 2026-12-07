@@ -553,7 +553,8 @@ def step_recipes(a):
         if long and "error" not in long:
             ctx = 131072 if prof == "qwen4" else 98304
             e.update({"max_context_tested": ctx, "mtp_decode_tps": long["decode_tps"], "mtp_accept_pct": long.get("accept_pct"),
-                      "run_cmd": long["cmd"].replace(str(ROOT) + "/", "./")})
+                      "run_cmd": long["cmd"].replace(str(ROOT) + "/", "./").replace("/root/gwenedeg/", "./")})
+            # (/root/gwenedeg: rig_hetzner.py's clone, when the database is rebuilt from a fetched copy elsewhere)
         for k in ["prefill_800", "prefill_2400_qsa", "prefill_1500"]:
             if k in r and "error" not in r[k]:
                 e[k + "_tps"] = r[k]["prefill_tps"]
@@ -570,7 +571,6 @@ def step_recipes(a):
            "build": {k: build.get(k) for k in ["git_rev", "cc", "warnings", "q4e_simd"]},
            "tests": {k: v.get("rc", v.get("skipped")) for k, v in (load("test") or {}).items() if isinstance(v, dict)},
            "smoke": load("smoke") or {}, "serve": serve, "recipes": rec}
-    (OUT / "recipes.json").write_text(json.dumps(out, indent=1) + "\n")
     lines = [f"# {hw.get('cpu_model')} ({hw.get('cpu_family')}, {hw.get('isa')}), {hw.get('cores')} cores, "
              f"{hw.get('ram_gib')} GiB", "", f"gwenedeg `{build.get('git_rev')}`, {THREADS} threads, {now()}; read "
              f"bandwidth {hw.get('bw_gbs')} GB/s; disk {hw.get('disk')}", "",
@@ -583,7 +583,8 @@ def step_recipes(a):
                      f"{f(l.get('pp512_tps'))} / {f(l.get('tg128_tps'))} | {f(i.get('pp512_tps'))} / {f(i.get('tg128_tps'))} | "
                      f"{f(e.get('cold_prefill_tps_512'))} / {f(e.get('cold_decode_tps'))} |")
     (OUT / "summary.md").write_text("\n".join(lines) + "\n")
-    return {"n": len(rec)}
+    out["n"] = len(rec)
+    return out  # (main saves it as recipes.json: the database itself, not a count over it)
 
 
 def git_rev():

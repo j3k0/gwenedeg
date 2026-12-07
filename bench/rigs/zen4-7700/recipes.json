@@ -1,4 +1,329 @@
 {
+ "hw": {
+  "cpu_model": "AMD Ryzen 7 7700 8-Core Processor",
+  "cpu_family": "zen4",
+  "isa": "avx512-vnni",
+  "cores": 8,
+  "threads": 16,
+  "ram_gib": 62.5,
+  "dimms": [
+   {
+    "size": "32 GB",
+    "type": "DDR5",
+    "speed": "4800 MT/s",
+    "configured_speed": "4800 MT/s",
+    "part": "M323R4GA3BB0-CQKOD"
+   },
+   {
+    "size": "32 GB",
+    "type": "DDR5",
+    "speed": "4800 MT/s",
+    "configured_speed": "4800 MT/s",
+    "part": "M323R4GA3BB0-CQKOD"
+   }
+  ],
+  "bw_gbs": {
+   "1": 56.1,
+   "4": 54.3,
+   "8": 53.4,
+   "16": 53.4
+  },
+  "disk": {
+   "seq_read_1m": {
+    "mb_s": 6977.0,
+    "iops": 6654
+   },
+   "rand_read_4k_qd32": {
+    "mb_s": 1361.7,
+    "iops": 332443
+   },
+   "rand_read_4k_qd1": {
+    "mb_s": 92.9,
+    "iops": 22688
+   }
+  }
+ },
+ "build": {
+  "git_rev": "d8b2e25569c1",
+  "cc": "gcc (Debian 14.2.0-19) 14.2.0",
+  "warnings": 0,
+  "q4e_simd": {
+   "rc": 0,
+   "results": [
+    "19/19",
+    "19/19"
+   ],
+   "ok": true
+  }
+ },
+ "tests": {
+  "make_test": 2,
+  "models_test": 0
+ },
+ "smoke": {
+  "qwen4_smoke": {
+   "cmd": "OMP_NUM_THREADS=8 GWENEDEG_API_KEY=... /root/gwenedeg/gwenedeg serve /root/gwenedeg/models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf --host 127.0.0.1 --port 18193 --ctx 16384 -k q8-dot --draft mtp -G 6 --tau 0.5 --parallel 2 --slots 2 -v --admit bound --kv-disk /var/tmp/gw_rig_kvdisk_sbhxlesr --kv-disk-min 16 --page-cache keep",
+   "no_key_status": 401,
+   "parallel2": true,
+   "parallel2_running_at_admission": [
+    1,
+    2
+   ],
+   "parallel2_decode_overlap_s": 4.91,
+   "parallel2_gen_tokens": [
+    64,
+    64
+   ],
+   "parallel2_same_as_alone": false,
+   "prefix_reuse_cache_n": 740,
+   "prefix_reuse_same_answer": false,
+   "stream_chunks": 26,
+   "stream_done": true,
+   "tool_call": true,
+   "kv_disk_files": 19,
+   "kv_disk_restore_cache_n": 740,
+   "kv_disk_restore_same_answer": false,
+   "ok": false
+  },
+  "step_seconds": 45
+ },
+ "serve": {
+  "qwen38_27b_short": {
+   "rc": 0,
+   "seconds": 1127,
+   "summary": "975 ms), 512 tokens, model {'passes': 152, 'drafted': 429, 'accepted': 251}, mtp_approx 0\n  think 1 seeded lcb2  1 client: 5.615 tok/s, prompt 5 (287.312 ms), 512 tokens, model {'passes': 168, 'drafted': 368, 'accepted': 202}, mtp_approx 0\n  think 1 seeded code  1 client: 10.656 tok/s, prompt 260 (3842.497 ms), 110 tokens, model {'passes': 28, 'drafted': 124, 'accepted': 82}, mtp_approx 0\n  think 1 seeded tool  1 client: 10.436 tok/s, prompt 95 (1519.012 ms), 76 tokens, model {'passes': 18, 'drafted': 86, 'accepted': 53}, mtp_approx 0\n  think 1 greedy 4 clients: 1611 tokens in 108.5 s = 14.84 tok/s\n  think 1 seeded 4 clients: 1210 tokens in 107.4 s = 11.27 tok/s\n  think 0 greedy lcb1  1 client: 9.591 tok/s, prompt 829 (11898.084 ms), 512 tokens, model {'passes': 137, 'drafted': 537, 'accepted': 354}, mtp_approx 0\n  think 0 greedy lcb2  1 client: 11.073 tok/s, prompt 784 (11261.628 ms), 512 tokens, model {'passes': 128, 'drafted': 539, 'accepted': 381}, mtp_approx 0\n  think 0 greedy code  1 client: 10.261 tok/s, prompt 2442 (35595.608 ms), 58 tokens, model {'passes': 14, 'drafted': 69, 'accepted': 43}, mtp_approx 0\n  think 0 greedy tool  1 client: 11.714 tok/s, prompt 97 (1523.217 ms), 28 tokens, model {'passes': 6, 'drafted': 34, 'accepted': 22}, mtp_approx 0\n  think 0 seeded lcb1  1 client: 9.273 tok/s, prompt 7 (270.863 ms), 512 tokens, model {'passes': 139, 'drafted': 558, 'accepted': 346}, mtp_approx 0\n  think 0 seeded lcb2  1 client: 9.547 tok/s, prompt 7 (286.646 ms), 512 tokens, model {'passes': 140, 'drafted': 558, 'accepted': 354}, mtp_approx 0\n  think 0 seeded code  1 client: 8.417 tok/s, prompt 262 (3863.624 ms), 28 tokens, model {'passes': 8, 'drafted': 36, 'accepted': 19}, mtp_approx 0\n  think 0 seeded tool  1 client: 13.473 tok/s, prompt 97 (1521.261 ms), 58 tokens, model {'passes': 11, 'drafted': 62, 'accepted': 47}, mtp_approx 0\n  think 0 greedy 4 clients: 1110 tokens in 70.0 s = 15.86 tok/s\n  think 0 seeded 4 clients: 1110 tokens in 68.1 s = 16.30 tok/s\ns9c_bench rig-27b think1: 1 client mean 8.514 tok/s (8 requests); 4 clients greedy 14.845, seeded 11.271 tok/s\ns9c_bench rig-27b think0: 1 client mean 10.419 tok/s (8 requests); 4 clients greedy 15.865, seeded 16.298 tok/s\ns9c_bench rig-27b: peak VmHWM 19.55 GiB, committed 8.7962 GiB; server exit 0; 0 errors; /root/gwenedeg/bench/rigs/zen4-7700/serve-27b-short.json\n  [engine] mtp: A 9921 passes 12343 rows 122.902 s; B 1932 passes 15774 rows 15.764 s; steps 2870 1104.749 s; approx 0; gaps 0\n",
+   "json": "serve-27b-short.json",
+   "serve_args": "--ctx 98304 --draft mtp -G 6 --tau 0.5 --repack -k q4-dot --slots 6 --parallel 4 --admit bound -v"
+  },
+  "step_seconds": 1127
+ },
+ "recipes": [
+  {
+   "cpu_model": "AMD Ryzen 7 7700 8-Core Processor",
+   "cpu_family": "zen4",
+   "isa": "avx512-vnni",
+   "cores": 8,
+   "ram_gib": 62.5,
+   "ram_tier_gb": 64,
+   "bw_gbs_all": 56.1,
+   "threads": 8,
+   "model": "qwen4-35b-iq4xs",
+   "file": "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+   "git_rev": "d8b2e25569c1",
+   "date_utc": "2026-12-07T04:32:11Z",
+   "prefill_tps_512": 90.2,
+   "decode_tps": 17.3,
+   "download_cmd": "scripts/download_models.py q4e-35b-iq4xs",
+   "build_cmd": "make gwenedeg",
+   "max_context_tested": 131072,
+   "mtp_decode_tps": 23.1,
+   "mtp_accept_pct": 83.9,
+   "run_cmd": "OMP_NUM_THREADS=8 ./gwenedeg ./models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -c 131072 -n 64 -t 0 -r 0 -b 512 --page-cache keep -k q8-dot -D mtp -G 6 --tau 0.5 -i 'Explain how CPU caches work, in detail....'",
+   "prefill_800_tps": 85.0,
+   "prefill_2400_qsa_tps": 63.0,
+   "cold_prefill_tps_512": 71.9,
+   "cold_decode_tps": 16.7,
+   "llamacpp": {
+    "commit": "527b67126e",
+    "pp512_tps": 174.73,
+    "tg128_tps": 17.66
+   },
+   "ikllama": {
+    "commit": "d6960b3b0d",
+    "pp512_tps": 332.03,
+    "tg128_tps": 18.47
+   }
+  },
+  {
+   "cpu_model": "AMD Ryzen 7 7700 8-Core Processor",
+   "cpu_family": "zen4",
+   "isa": "avx512-vnni",
+   "cores": 8,
+   "ram_gib": 62.5,
+   "ram_tier_gb": 64,
+   "bw_gbs_all": 56.1,
+   "threads": 8,
+   "model": "qwen4-35b-iq3xxs",
+   "file": "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf",
+   "git_rev": "d8b2e25569c1",
+   "date_utc": "2026-12-07T04:32:11Z",
+   "prefill_tps_512": 84.2,
+   "decode_tps": 16.0,
+   "download_cmd": "scripts/download_models.py q4e-35b-iq3xxs",
+   "build_cmd": "make gwenedeg",
+   "max_context_tested": 131072,
+   "mtp_decode_tps": 21.4,
+   "mtp_accept_pct": 78.8,
+   "run_cmd": "OMP_NUM_THREADS=8 ./gwenedeg ./models/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf -c 131072 -n 64 -t 0 -r 0 -b 512 --page-cache keep -k q8-dot -D mtp -G 6 --tau 0.5 -i 'Explain how CPU caches work, in detail....'",
+   "prefill_800_tps": 79.7,
+   "prefill_2400_qsa_tps": 60.0,
+   "cold_prefill_tps_512": 70.4,
+   "cold_decode_tps": 15.4,
+   "llamacpp": {
+    "commit": "527b67126e",
+    "pp512_tps": 165.22,
+    "tg128_tps": 16.64
+   },
+   "ikllama": {
+    "commit": "d6960b3b0d",
+    "pp512_tps": 307.99,
+    "tg128_tps": 17.38
+   }
+  },
+  {
+   "cpu_model": "AMD Ryzen 7 7700 8-Core Processor",
+   "cpu_family": "zen4",
+   "isa": "avx512-vnni",
+   "cores": 8,
+   "ram_gib": 62.5,
+   "ram_tier_gb": 64,
+   "bw_gbs_all": 56.1,
+   "threads": 8,
+   "model": "qwen38-27b-iq3s",
+   "file": "Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf",
+   "git_rev": "d8b2e25569c1",
+   "date_utc": "2026-12-07T04:32:11Z",
+   "prefill_tps_512": 70.2,
+   "decode_tps": 4.0,
+   "download_cmd": "scripts/download_models.py 3.8-27b-iq3s-mtp",
+   "build_cmd": "make gwenedeg",
+   "max_context_tested": 98304,
+   "mtp_decode_tps": 6.9,
+   "mtp_accept_pct": 57.6,
+   "run_cmd": "OMP_NUM_THREADS=8 ./gwenedeg ./models/Qwen3.8-27B-GSQ-RCO-GGUF/Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf -c 98304 -n 64 -t 0 -r 0 -b 512 --page-cache keep --repack -k q4-dot -D mtp -G 6 --tau 0.5 -i 'Explain how CPU caches work, in detail....'",
+   "prefill_1500_tps": 69.5,
+   "llamacpp": {
+    "commit": "527b67126e",
+    "pp512_tps": 48.96,
+    "tg128_tps": 3.9
+   },
+   "ikllama": {
+    "commit": "d6960b3b0d",
+    "pp512_tps": 76.07,
+    "tg128_tps": 3.72
+   }
+  },
+  {
+   "cpu_model": "AMD Ryzen 7 7700 8-Core Processor",
+   "cpu_family": "zen4",
+   "isa": "avx512-vnni",
+   "cores": 8,
+   "ram_gib": 62.5,
+   "ram_tier_gb": 64,
+   "bw_gbs_all": 56.1,
+   "threads": 8,
+   "model": "qwen38-27b-q4km",
+   "file": "Qwen3.8-27B-Q4_K_M.gguf",
+   "git_rev": "d8b2e25569c1",
+   "date_utc": "2026-12-07T04:32:11Z",
+   "prefill_tps_512": 66.7,
+   "decode_tps": 3.2,
+   "download_cmd": "scripts/download_models.py 3.8-27b-q4km",
+   "build_cmd": "make gwenedeg",
+   "max_context_tested": 98304,
+   "mtp_decode_tps": 7.3,
+   "mtp_accept_pct": 57.5,
+   "run_cmd": "OMP_NUM_THREADS=8 ./gwenedeg ./models/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_K_M.gguf -c 98304 -n 64 -t 0 -r 0 -b 512 --page-cache keep -k q4-dot -D mtp -G 6 --tau 0.5 -i 'Explain how CPU caches work, in detail....'",
+   "prefill_1500_tps": 66.3,
+   "llamacpp": {
+    "commit": "527b67126e",
+    "pp512_tps": 33.92,
+    "tg128_tps": 3.17
+   },
+   "ikllama": {
+    "commit": "d6960b3b0d",
+    "pp512_tps": 74.7,
+    "tg128_tps": 3.25
+   }
+  },
+  {
+   "cpu_model": "AMD Ryzen 7 7700 8-Core Processor",
+   "cpu_family": "zen4",
+   "isa": "avx512-vnni",
+   "cores": 8,
+   "ram_gib": 62.5,
+   "ram_tier_gb": 64,
+   "bw_gbs_all": 56.1,
+   "threads": 8,
+   "model": "qwen35-4b-q8",
+   "file": "Qwen3.5-4B-Q8_0.gguf",
+   "git_rev": "d8b2e25569c1",
+   "date_utc": "2026-12-07T04:32:11Z",
+   "prefill_tps_512": 428.8,
+   "decode_tps": 11.0,
+   "download_cmd": "scripts/download_models.py 3.5-4b-q8",
+   "build_cmd": "make gwenedeg",
+   "prefill_1500_tps": 427.6,
+   "llamacpp": {
+    "commit": "527b67126e",
+    "pp512_tps": 149.35,
+    "tg128_tps": 11.46
+   },
+   "ikllama": {
+    "commit": "d6960b3b0d",
+    "pp512_tps": 409.05,
+    "tg128_tps": 11.46
+   }
+  },
+  {
+   "cpu_model": "AMD Ryzen 7 7700 8-Core Processor",
+   "cpu_family": "zen4",
+   "isa": "avx512-vnni",
+   "cores": 8,
+   "ram_gib": 62.5,
+   "ram_tier_gb": 64,
+   "bw_gbs_all": 56.1,
+   "threads": 8,
+   "model": "qwen35-0.8b-q8",
+   "file": "Qwen3.5-0.8B-Q8_0.gguf",
+   "git_rev": "d8b2e25569c1",
+   "date_utc": "2026-12-07T04:32:11Z",
+   "prefill_tps_512": 2448.7,
+   "decode_tps": 59.2,
+   "download_cmd": "scripts/download_models.py 3.5-0.8b-q8",
+   "build_cmd": "make gwenedeg",
+   "prefill_1500_tps": 2403.5,
+   "llamacpp": {
+    "commit": "527b67126e",
+    "pp512_tps": 906.45,
+    "tg128_tps": 60.49
+   },
+   "ikllama": {
+    "commit": "d6960b3b0d",
+    "pp512_tps": 2311.27,
+    "tg128_tps": 61.32
+   }
+  },
+  {
+   "cpu_model": "AMD Ryzen 7 7700 8-Core Processor",
+   "cpu_family": "zen4",
+   "isa": "avx512-vnni",
+   "cores": 8,
+   "ram_gib": 62.5,
+   "ram_tier_gb": 64,
+   "bw_gbs_all": 56.1,
+   "threads": 8,
+   "model": "qwen3-0.6b-q8",
+   "file": "Qwen3-0.6B-Q8_0.gguf",
+   "git_rev": "d8b2e25569c1",
+   "date_utc": "2026-12-07T04:32:11Z",
+   "prefill_tps_512": 2826.2,
+   "decode_tps": 72.4,
+   "download_cmd": "scripts/download_models.py q8gguf",
+   "build_cmd": "make gwenedeg",
+   "prefill_1500_tps": 2168.9,
+   "llamacpp": {
+    "commit": "527b67126e",
+    "pp512_tps": 1090.28,
+    "tg128_tps": 79.9
+   },
+   "ikllama": {
+    "commit": "d6960b3b0d",
+    "pp512_tps": 2368.55,
+    "tg128_tps": 78.71
+   }
+  }
+ ],
  "n": 7,
  "step_seconds": 0
 }

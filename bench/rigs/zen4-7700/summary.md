@@ -1,6 +1,6 @@
 # AMD Ryzen 7 7700 8-Core Processor (zen4, avx512-vnni), 8 cores, 62.5 GiB
 
-gwenedeg `d8b2e25569c1`, 8 threads, 2026-12-06T22:50:13Z; read bandwidth {'1': 56.1, '4': 54.3, '8': 53.4, '16': 53.4} GB/s; disk {'seq_read_1m': {'mb_s': 6977.0, 'iops': 6654}, 'rand_read_4k_qd32': {'mb_s': 1361.7, 'iops': 332443}, 'rand_read_4k_qd1': {'mb_s': 92.9, 'iops': 22688}}
+gwenedeg `d8b2e25569c1`, 8 threads, 2026-12-07T04:32:11Z; read bandwidth {'1': 56.1, '4': 54.3, '8': 53.4, '16': 53.4} GB/s; disk {'seq_read_1m': {'mb_s': 6977.0, 'iops': 6654}, 'rand_read_4k_qd32': {'mb_s': 1361.7, 'iops': 332443}, 'rand_read_4k_qd1': {'mb_s': 92.9, 'iops': 22688}}
 
 | model | prefill ~512 | decode | MTP long ctx | llama.cpp pp512 / tg128 | ik_llama.cpp pp512 / tg128 | cold prefill / decode |
 |---|---:|---:|---:|---:|---:|---:|

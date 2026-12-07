@@ -224,6 +224,24 @@ def main():
         check(float(cc.min()) >= COS_LOG, f"{f} logits: cos min {cc.min():.7f} >= {COS_LOG}")
         check(top1 == T, f"{f} logits: top-1 {top1}/{T}")
 
+    # ---- 5. a q8 KV cache (rotated K' / V'): the attention must rotate q and unrotate its output, as the engine's.
+    # Only row 0 is held close: from row 1 on, the cache's rounding (~0.6% of K / V) flips the tiny model's routers
+    # (app 0's row 1 at cos 0.58 with the scores right to 1e-6). Measured row 0: 0.9993 (without the rotation 0.19)
+    lf = engine(a.gwenedeg, tiny, ids, 1, os.path.join(a.work, "kv-f32.bin"))
+    lq = engine(a.gwenedeg, tiny, ids, 1, os.path.join(a.work, "kv-q8.bin"), ("-k", "q8"))
+    cc = cos(lq[:1, :VU], lf[:1, :VU])
+    check(float(cc.min()) >= 0.99, f"tiny -k q8 vs -k f32, row 0: cos {cc.min():.4f} >= 0.99")
+
+    # ---- 6. a 16-bit cache past one attention block (ATT_P = 256 positions): block b of a kv head is b * nkv
+    # streams in. 400 positions, -k f16 vs -k f32; the router flips again, so the mean over positions 256-399:
+    # measured 0.8225 (block b read b streams in, i.e. another head's keys: 0.2425)
+    rng = np.random.default_rng(7)
+    lids = ",".join(str(int(t)) for t in rng.integers(1, 500, 400))
+    lf = engine(a.gwenedeg, tiny, lids, 64, os.path.join(a.work, "long-f32.bin"))
+    lh = engine(a.gwenedeg, tiny, lids, 64, os.path.join(a.work, "long-f16.bin"), ("-k", "f16"))
+    cc = cos(lh[256:, :VU], lf[256:, :VU])
+    check(float(cc.mean()) >= 0.6, f"tiny -k f16 vs -k f32, positions 256-399: cos mean {cc.mean():.4f} >= 0.6")
+
     print(f"ink_fwd_check: {'PASS' if ok else 'FAIL (' + '; '.join(fails) + ')'}")
     return 0 if ok else 1
 

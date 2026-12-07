@@ -535,10 +535,12 @@ static void ink_kv_block(const RqSeq *s, const int hd, const int nkv, const InkM
                          int b, int npos) {
     // one (kv head, block of ATT_P positions) of a cache that is not fp32 as fp32 tiles in the fp32 layout (the npos
     // positions needed): a 16-bit cache exactly (kv_block_f32), a 16-bit-dot cache's K' / V' by kv_block_dot (the dot
-    // cache's V layout is the position-pair one), a q8 / q4 cache as the engine's fp32 attention converts it
+    // cache's V layout is the position-pair one), a q8 / q4 cache as the engine's fp32 attention converts it.
+    // Block b of head g is at kv_tile(b * ATT_P, g, nkv, hd): the blocks hold every head (nkv streams), so block b
+    // starts b * nkv streams in, not b (from position ATT_P on, the 16-bit caches read another head's keys)
     int ntl = (npos + ATT_T - 1) / ATT_T;
     size_t o0 = kv_tile(0, g, nkv, hd), bsk = (size_t)nkv * ATT_P / ATT_T * kv_tile_bytes(s->kvt, hd, 0),
-           bsv = (size_t)nkv * ATT_P / ATT_T * kv_tile_bytes(s->kvt, hd, 1), o = o0 + kv_tile(b * ATT_P, 0, 1, hd);
+           bsv = (size_t)nkv * ATT_P / ATT_T * kv_tile_bytes(s->kvt, hd, 1), o = kv_tile(b * ATT_P, g, nkv, hd);
     (void)ink;
     if (kv_quant(s->kvt)) {
         kvq_block_f32(s->kvt, T->kf, T->vf, (const uint8_t *)s->key_cache + seq_kvb(s, loff + o0, 0) + (size_t)b * bsk,
@@ -815,6 +817,16 @@ static int ink_app(InkRow *R, int nrows, RqSeq *s, int a, RqSync *S, int k0, int
         int g = h / kv_mul, pos = r->pos, ext = APP->ext;
         float *qh = Sc->q + (size_t)i * nhi + (size_t)h * hd, *oh = Sc->ao + (size_t)i * nhi + (size_t)h * hd;
         float *sc = T->sc, *tab = Sc->tab + ((size_t)i * nh + h) * Sc->extmax;
+        // a q8 / q4 cache holds K' = H D k and V' = H D v (forward.c's "8-bit / 4-bit KV cache"): the scores take
+        // q' (att_q_rot's), and the output o' comes back as o after the V sum (att_o_unrot's)
+        int rot = kv_quant(s->kvt);
+        float qr[rot ? hd : 1];
+        if (rot) {
+            memcpy(qr, qh, (size_t)hd * sizeof(float));
+            kvq_rot(qr, hd, 0);
+            kvq_scale_by(qr, hd);
+            qh = qr;
+        }
         uint64_t loff = (uint64_t)APP->a * (uint64_t)s->kv_len * kv_dim;
         int nbk = (pos + 1 + ATT_P - 1) / ATT_P;
         int t0 = glob ? 0 : (pos + 1 > ink->window ? pos + 1 - ink->window : 0);
@@ -880,6 +892,10 @@ static int ink_app(InkRow *R, int nrows, RqSeq *s, int a, RqSync *S, int k0, int
                 for (int i2 = 0; i2 < hd; i2++)
                     oh[i2] = oh[i2] + e * vr[i2];
             }
+        }
+        if (rot) {
+            kvq_rot(oh, hd, 1);
+            kvq_scale_by(oh, hd);
         }
         // the output gate (own matrix, sigmoid)
         const float *gt = Sc->gate + (size_t)i * nhi + (size_t)h * hd;

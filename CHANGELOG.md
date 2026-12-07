@@ -14,6 +14,11 @@ table, labelled with its release). Measurements and setups behind a figure are l
   OS lock that prevents two managed models from loading even across supervisor failure. `gwenedeg serve`
   adds `POST /shutdown` with atomic idle draining and optional `accept_new` (default true). See
   [meta/README.md](meta/README.md).
+- **Inkling-2 attention fixed for KV caches other than `-k f32` (changes Inkling logits):** the 16-bit caches
+  (`f16`, the default, `bf16`, `*-dot`) read another head's keys and values from position 256 on (the second
+  attention block), and the q8 / q4 caches skipped the Hadamard rotation of the query and of the output, so their
+  replies were gibberish from the first token. All types now match `-k f32` on the real file (856 positions: cos mean
+  0.9996 `f16`, 0.9984 `q8`, 0.9964 `q4-dot`). Qwen logits are unchanged.
 
 ## v0.5 — 2026-12-05
 

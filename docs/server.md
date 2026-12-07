@@ -520,6 +520,9 @@ the eos `<|content_model_end_sampling|>` (200006), not at `<|end_message|>`.
   `tool_declare` block. A reply's calls come back as `tool_calls` (arguments the JSON string of the model's
   `args` object, the top level sorted as the template renders it); `parallel_tool_calls: false` stops after the
   first call. `tool_choice` auto / none.
+- `-k`: every KV type. Measured on the IQ3_S file against `-k f32` over 856 positions (2026-12-07): `f16` cos mean
+  0.9996 (top-1 852/856), `q8` 0.9984 (833/856), `q4-dot` 0.9964 (819/856). Short prompts do not show a cache
+  bug: check past position 256 (the second attention block), as `tests/ink_fwd_check.py` does on the tiny model.
 - Not available yet: `--kv-disk` and `--admit chunk` (a saved sequence holds no Inkling conv state; serve
   refuses both), `response_format` json_schema is passed through but untested on this model, and speculative
   decoding has no Inkling draft.

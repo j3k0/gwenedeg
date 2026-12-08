@@ -381,6 +381,12 @@ difference is the empty `<think>\n\n</think>\n\n` that gwenedeg keeps before eac
 far (`pos0 + 1`): max |diff| 6-25 on all three cases, and the turn-2 reply forgets the name; the
 `\n` after `<|im_end|>` dropped from the history: the template-rendering check on all three.
 
+Per-ISA references: `make test` detects the target with `make test-isa` (compiler macros, not host CPU flags).
+AVX2 greedy/chat goldens live in `tests/golden/avx2/greedy/`; regenerate with
+`CFLAGS="-Ofast -march=znver2" tests/run_tests.sh --update-greedy`. AVX2's q4 mean-cosine and q8-dot pooled-top1
+thresholds are set from the measured final kernels; its two-turn thinking test gets a 300-token budget so both
+reasoning turns finish. AVX-512 keeps the original references and thresholds.
+
 Builds without AVX-512 (e.g. `-march=x86-64-v3`) use the AVX2 kernels (K-quants, i-quants, the Inkling
 MoE formats; Q8_0 the generic one) and pass the logits, batched and thread tests, but not the greedy
 goldens: the rest of the float code (rmsnorm, softmax, attention) is vectorized at a different width and

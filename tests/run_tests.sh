@@ -52,7 +52,7 @@ V1REF=""
 if [[ -z "$GWENEDEG_BIN" ]]; then
     make -s -j8 gwenedeg gwenedeg-generic api-test tools-test
     if [[ "$(uname -m)" == x86_64 ]]; then make -s -j8 build/bf16dp_test build/bf16dp_test-emu build/iq3s_avx2_test build/q8_0_avx2_test; fi
-    if grep -qw avx512_vnni /proc/cpuinfo 2>/dev/null; then make -s build/iq_repack_test build/iq_gemm_test build/iq64_test build/flat_bench; fi # (--repack's kernels, the i-quant GEMM, --act256's)
+    if [[ "$(make -s test-vnni)" == yes ]]; then make -s build/iq_repack_test build/iq_gemm_test build/iq64_test build/flat_bench; fi # (--repack's kernels, the i-quant GEMM, --act256's)
     GWENEDEG_BIN="$ROOT/gwenedeg"
     GWENEDEG_GENERIC="${GWENEDEG_GENERIC:-$ROOT/gwenedeg-generic}"
     API_TEST="$ROOT/build/api_test"
@@ -85,5 +85,6 @@ for x in "$@"; do
 done
 set -- "${ARGS[@]+"${ARGS[@]}"}"
 if [[ $LONG == 1 ]]; then make -s -j8 long-ctx; fi
+TEST_ISA="${GWENEDEG_TEST_ISA:-$(make -s test-isa)}"
 exec "${PY[@]}" tests/check.py --gwenedeg "$GWENEDEG_BIN" --generic "${GWENEDEG_GENERIC:-}" --model "$MODEL" --gguf "$GGUF" --q4 "$Q4" \
-    --api-test "$API_TEST" --v1ref-api-test "$V1REF" --q35 "$Q35" "$@"
+    --api-test "$API_TEST" --v1ref-api-test "$V1REF" --q35 "$Q35" --isa "$TEST_ISA" "$@"

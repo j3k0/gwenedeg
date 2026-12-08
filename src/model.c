@@ -1495,7 +1495,12 @@ static size_t q4e_rp_raw_row_bytes(int type, int k) {
     case GGML_Q4_K:    return (size_t)(k >> 8) * 144;
     case GGML_Q5_K:    return (size_t)(k >> 8) * 176;
     case GGML_Q6_K:    return (size_t)(k >> 8) * 210;
+    case GGML_IQ1_M:   return (size_t)(k >> 8) * 56;
+    case GGML_IQ2_XXS: return (size_t)(k >> 8) * 66;
+    case GGML_IQ2_XS:  return (size_t)(k >> 8) * 74;
+    case GGML_IQ2_S:   return (size_t)(k >> 8) * 82;
     case GGML_IQ3_XXS: return (size_t)(k >> 8) * 98;
+    case GGML_IQ3_S:   return (size_t)(k >> 8) * 110;
     case GGML_IQ4_XS:  return (size_t)(k >> 8) * 136;
     default:           return 0;
     }
@@ -1524,6 +1529,7 @@ static int q4e_rp_want(int mask, int type, int k) {
     if (mask <= 0 || !q4e_rp_supported(type, k)) return 0;
     if (mask & RQ_REPACK_ALL) return 1;
     if (type == GGML_IQ3_XXS && (mask & RQ_REPACK_IQ3_XXS)) return 1;
+    if (type == GGML_IQ3_S && (mask & RQ_REPACK_IQ3_S)) return 1;
     return 0;
 }
 

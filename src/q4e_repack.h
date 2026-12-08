@@ -20,6 +20,9 @@
 
 #define Q4E_RP_TILE_IQ4_XS   2240
 #define Q4E_RP_TILE_IQ3_XXS  2240
+#define Q4E_RP_TILE_IQ3_S    2240
+#define Q4E_RP_TILE_IQ2_XXS  2240
+#define Q4E_RP_TILE_IQ16     2368
 #define Q4E_RP_TILE_Q4_K     2432
 #define Q4E_RP_TILE_Q5_K     2944
 #define Q4E_RP_TILE_Q6_K     3392
@@ -29,6 +32,11 @@ static inline int q4e_rp_supported(int type, int k) {
     switch (type) {
     case GGML_IQ4_XS:
     case GGML_IQ3_XXS:
+    case GGML_IQ3_S:
+    case GGML_IQ2_XXS:
+    case GGML_IQ2_XS:
+    case GGML_IQ2_S:
+    case GGML_IQ1_M:
     case GGML_Q4_K:
     case GGML_Q5_K:
     case GGML_Q6_K:
@@ -44,6 +52,11 @@ static inline size_t q4e_rp_tile_bytes(int type, int k) {
     switch (type) {
     case GGML_IQ4_XS:  return (size_t)(k >> 8) * Q4E_RP_TILE_IQ4_XS;
     case GGML_IQ3_XXS: return (size_t)(k >> 8) * Q4E_RP_TILE_IQ3_XXS;
+    case GGML_IQ3_S:   return (size_t)(k >> 8) * Q4E_RP_TILE_IQ3_S;
+    case GGML_IQ2_XXS: return (size_t)(k >> 8) * Q4E_RP_TILE_IQ2_XXS;
+    case GGML_IQ2_XS:
+    case GGML_IQ2_S:
+    case GGML_IQ1_M:   return (size_t)(k >> 8) * Q4E_RP_TILE_IQ16;
     case GGML_Q4_K:    return (size_t)(k >> 8) * Q4E_RP_TILE_Q4_K;
     case GGML_Q5_K:    return (size_t)(k >> 8) * Q4E_RP_TILE_Q5_K;
     case GGML_Q6_K:    return (size_t)(k >> 8) * Q4E_RP_TILE_Q6_K;
@@ -332,6 +345,154 @@ static void q4e_rp_pack_q8_0_tile(uint8_t *dst, const uint8_t *src, size_t rb, i
     }
 }
 
+static inline uint8_t q4e_rp_iq2_code(uint8_t mag, uint8_t neg) {
+    uint8_t idx = (mag == 8u) ? 0u : (mag == 25u ? 1u : 2u);
+    return (uint8_t)(idx | (neg << 2));
+}
+
+static void q4e_rp_pack_iq3_s_tile(uint8_t *dst, const uint8_t *src, size_t rb, int k, int nrows) {
+    const int nsb = k >> 8;
+    for (int s = 0; s < nsb; s++) {
+        uint8_t *tile = dst + (size_t)s * Q4E_RP_TILE_IQ3_S;
+        float *dp = (float *)tile;
+        int8_t *lsp = (int8_t *)(tile + 64);
+        uint8_t *qsp = tile + 192;
+        uint8_t qg[8][16][32];
+        memset(dp, 0, 64);
+        memset(lsp, 0, 128);
+        memset(qg, 0, sizeof(qg));
+        for (int r = 0; r < nrows; r++) {
+            const uint8_t *sb = src + (size_t)r * rb + (size_t)s * 110;
+            dp[r] = fp16_to_f32(kq_u16(sb));
+            for (int g = 0; g < 8; g++) {
+                int sc = (sb[106 + (g >> 1)] >> (4 * (g & 1))) & 0x0f;
+                lsp[g * 16 + r] = (int8_t)(1 + 2 * sc);
+                int qh = sb[66 + g];
+                for (int l = 0; l < 4; l++) {
+                    uint32_t g0 = iq3s_grid[sb[2 + 8 * g + 2 * l]     | ((qh << (8 - 2 * l)) & 256)];
+                    uint32_t g1 = iq3s_grid[sb[2 + 8 * g + 2 * l + 1] | ((qh << (7 - 2 * l)) & 256)];
+                    uint8_t sg = sb[74 + 4 * g + l];
+                    for (int j = 0; j < 4; j++) {
+                        uint8_t m0 = (uint8_t)((g0 >> (8 * j)) & 0xffu);
+                        uint8_t m1 = (uint8_t)((g1 >> (8 * j)) & 0xffu);
+                        qg[g][r][8 * l + j]     = (uint8_t)((m0 >> 1) | (((sg >> j) & 1u) << 3));
+                        qg[g][r][8 * l + 4 + j] = (uint8_t)((m1 >> 1) | (((sg >> (j + 4)) & 1u) << 3));
+                    }
+                }
+            }
+        }
+        for (int g = 0; g < 8; g++)
+            q4e_rp_pack_4bit_group(qsp + (size_t)g * 256, qg[g]);
+    }
+}
+
+static void q4e_rp_pack_iq2_xxs_tile(uint8_t *dst, const uint8_t *src, size_t rb, int k, int nrows) {
+    const int nsb = k >> 8;
+    for (int s = 0; s < nsb; s++) {
+        uint8_t *tile = dst + (size_t)s * Q4E_RP_TILE_IQ2_XXS;
+        float *dp = (float *)tile;
+        int8_t *lsp = (int8_t *)(tile + 64);
+        uint8_t *qsp = tile + 192;
+        uint8_t qg[8][16][32];
+        memset(dp, 0, 64);
+        memset(lsp, 0, 128);
+        memset(qg, 0, sizeof(qg));
+        for (int r = 0; r < nrows; r++) {
+            const uint8_t *sb = src + (size_t)r * rb + (size_t)s * 66;
+            dp[r] = 0.125f * fp16_to_f32(kq_u16(sb));
+            for (int g = 0; g < 8; g++) {
+                uint32_t a0, a1;
+                memcpy(&a0, sb + 2 + 8 * g, 4);
+                memcpy(&a1, sb + 6 + 8 * g, 4);
+                lsp[g * 16 + r] = (int8_t)(2 * (int)(a1 >> 28) + 1);
+                for (int l = 0; l < 4; l++) {
+                    uint64_t gr = iq2xxs_grid[(a0 >> (8 * l)) & 255u];
+                    uint8_t sg = iq_ksigns((a1 >> (7 * l)) & 127u);
+                    for (int j = 0; j < 8; j++)
+                        qg[g][r][8 * l + j] = q4e_rp_iq2_code((uint8_t)((gr >> (8 * j)) & 0xffu), (sg >> j) & 1u);
+                }
+            }
+        }
+        for (int g = 0; g < 8; g++)
+            q4e_rp_pack_4bit_group(qsp + (size_t)g * 256, qg[g]);
+    }
+}
+
+static void q4e_rp_pack_iq2_xs_s_tile(uint8_t *dst, const uint8_t *src, size_t rb, int k, int nrows, int is_xs) {
+    const int nsb = k >> 8;
+    const size_t sbb = is_xs ? 74 : 82;
+    for (int s = 0; s < nsb; s++) {
+        uint8_t *tile = dst + (size_t)s * Q4E_RP_TILE_IQ16;
+        float *dp = (float *)tile;
+        int8_t *lsp = (int8_t *)(tile + 64);
+        uint8_t *qsp = tile + 320;
+        uint8_t qg[8][16][32];
+        memset(dp, 0, 64);
+        memset(lsp, 0, 256);
+        memset(qg, 0, sizeof(qg));
+        for (int r = 0; r < nrows; r++) {
+            const uint8_t *sb = src + (size_t)r * rb + (size_t)s * sbb;
+            dp[r] = 0.125f * fp16_to_f32(kq_u16(sb));
+            const uint8_t *sc = sb + (is_xs ? 66 : 74);
+            for (int g = 0; g < 8; g++) {
+                lsp[(2 * g + 0) * 16 + r] = (int8_t)(2 * (int)(sc[g] & 0x0fu) + 1);
+                lsp[(2 * g + 1) * 16 + r] = (int8_t)(2 * (int)(sc[g] >> 4) + 1);
+                for (int l = 0; l < 4; l++) {
+                    uint64_t gr;
+                    uint8_t sg;
+                    if (is_xs) {
+                        uint16_t q = kq_u16(sb + 2 + 2 * (4 * g + l));
+                        gr = iq2xs_grid[q & 511u];
+                        sg = iq_ksigns(q >> 9);
+                    } else {
+                        gr = iq2s_grid[sb[2 + 4 * g + l] | ((sb[66 + g] << (8 - 2 * l)) & 0x300)];
+                        sg = sb[34 + 4 * g + l];
+                    }
+                    for (int j = 0; j < 8; j++)
+                        qg[g][r][8 * l + j] = q4e_rp_iq2_code((uint8_t)((gr >> (8 * j)) & 0xffu), (sg >> j) & 1u);
+                }
+            }
+        }
+        for (int g = 0; g < 8; g++)
+            q4e_rp_pack_4bit_group(qsp + (size_t)g * 256, qg[g]);
+    }
+}
+
+static void q4e_rp_pack_iq1_m_tile(uint8_t *dst, const uint8_t *src, size_t rb, int k, int nrows) {
+    const int nsb = k >> 8;
+    for (int s = 0; s < nsb; s++) {
+        uint8_t *tile = dst + (size_t)s * Q4E_RP_TILE_IQ16;
+        float *dp = (float *)tile;
+        int8_t *lsp = (int8_t *)(tile + 64);
+        uint8_t *qsp = tile + 320;
+        uint8_t qg[8][16][32];
+        memset(dp, 0, 64);
+        memset(lsp, 0, 256);
+        memset(qg, 0, sizeof(qg));
+        for (int r = 0; r < nrows; r++) {
+            const uint8_t *sb = src + (size_t)r * rb + (size_t)s * 56;
+            dp[r] = 0.125f * fp16_to_f32(iq1m_d(sb));
+            for (int g = 0; g < 8; g++) {
+                uint16_t sc = kq_u16(sb + 48 + 2 * (g >> 1));
+                int sh0 = 6 * (g & 1);
+                lsp[(2 * g + 0) * 16 + r] = (int8_t)(2 * (int)((sc >> sh0) & 7u) + 1);
+                lsp[(2 * g + 1) * 16 + r] = (int8_t)(2 * (int)((sc >> (sh0 + 3)) & 7u) + 1);
+                for (int l = 0; l < 4; l++) {
+                    int q = sb[32 + 2 * g + (l >> 1)] >> (4 * (l & 1));
+                    uint8_t dpos = (q & 8) ? 0u : 1u;
+                    uint64_t gr = iq1s_grid[sb[4 * g + l] | ((q & 7) << 8)];
+                    for (int j = 0; j < 8; j++) {
+                        int gv = (int)(int8_t)((gr >> (8 * j)) & 0xffu); // -1, 0, +1
+                        qg[g][r][8 * l + j] = (uint8_t)(((gv + 1) << 1) | dpos);
+                    }
+                }
+            }
+        }
+        for (int g = 0; g < 8; g++)
+            q4e_rp_pack_4bit_group(qsp + (size_t)g * 256, qg[g]);
+    }
+}
+
 static void q4e_rp_pack_tiles(int type, uint8_t *dst, const uint8_t *src, size_t rb, int d, int k, int t0, int t1) {
     const size_t tb = q4e_rp_tile_bytes(type, k);
     for (int t = t0; t < t1; t++) {
@@ -342,6 +503,11 @@ static void q4e_rp_pack_tiles(int type, uint8_t *dst, const uint8_t *src, size_t
         switch (type) {
         case GGML_IQ4_XS:  q4e_rp_pack_iq4_xs_tile(td, ts, rb, k, nrows); break;
         case GGML_IQ3_XXS: q4e_rp_pack_iq3_xxs_tile(td, ts, rb, k, nrows); break;
+        case GGML_IQ3_S:   q4e_rp_pack_iq3_s_tile(td, ts, rb, k, nrows); break;
+        case GGML_IQ2_XXS: q4e_rp_pack_iq2_xxs_tile(td, ts, rb, k, nrows); break;
+        case GGML_IQ2_XS:  q4e_rp_pack_iq2_xs_s_tile(td, ts, rb, k, nrows, 1); break;
+        case GGML_IQ2_S:   q4e_rp_pack_iq2_xs_s_tile(td, ts, rb, k, nrows, 0); break;
+        case GGML_IQ1_M:   q4e_rp_pack_iq1_m_tile(td, ts, rb, k, nrows); break;
         case GGML_Q4_K:    q4e_rp_pack_q4_k_tile(td, ts, rb, k, nrows); break;
         case GGML_Q5_K:    q4e_rp_pack_q5_k_tile(td, ts, rb, k, nrows); break;
         case GGML_Q6_K:    q4e_rp_pack_q6_k_tile(td, ts, rb, k, nrows); break;
@@ -434,13 +600,21 @@ static inline __attribute__((always_inline)) void q4e_rp512_iq4_tile(
 }
 
 static void q4e_rp512_iq4_qx(const uint8_t *kp, int k, const Q4eQxView *V, float *out, int ldo,
-                             int nb, int i0, int i1, int is_iq3xxs) {
-    static const uint8_t iq3_lut[16] = { 66, 74, 82, 90, 98, 106, 114, 124, 58, 50, 42, 34, 26, 18, 10, 0 };
+                             int nb, int i0, int i1, int mode) {
+    static const uint8_t iq3xxs_lut[16] = { 66, 74, 82, 90, 98, 106, 114, 124, 58, 50, 42, 34, 26, 18, 10, 0 };
+    static const uint8_t iq3s_lut[16]   = { 16, 18, 20, 22, 24, 26, 28, 30, 14, 12, 10, 8, 6, 4, 2, 0 };
+    static const uint8_t iq2_lut[16]    = { 51, 68, 86, 43, 35, 18, 0, 43, 43, 43, 43, 43, 43, 43, 43, 43 };
     __m512i lut;
     int32_t bias;
-    if (is_iq3xxs) {
-        lut = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)iq3_lut));
+    if (mode == 1) {
+        lut = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)iq3xxs_lut));
         bias = 62;
+    } else if (mode == 2) {
+        lut = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)iq3s_lut));
+        bias = 15;
+    } else if (mode == 3) {
+        lut = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)iq2_lut));
+        bias = 43;
     } else {
         __m128i l128 = _mm_xor_si128(_mm_loadu_si128((const __m128i *)kvalues_iq4nl), _mm_set1_epi8((char)0x80));
         lut = _mm512_broadcast_i32x4(l128);
@@ -463,6 +637,85 @@ static void q4e_rp512_iq4_qx(const uint8_t *kp, int k, const Q4eQxView *V, float
         if (rem == 1) q4e_rp512_iq4_tile(tile, nsb, nrows, V, t0, 1, ob, ldo, lut, bias, 1);
         else if (rem == 2) q4e_rp512_iq4_tile(tile, nsb, nrows, V, t0, 2, ob, ldo, lut, bias, 2);
         else if (rem == 3) q4e_rp512_iq4_tile(tile, nsb, nrows, V, t0, 3, ob, ldo, lut, bias, 3);
+    }
+}
+
+// ---- AVX-512 VNNI: IQ2_XS, IQ2_S, IQ1_M (shared 2368B per-16-scale 16x256 tile, 16 x NC)
+static inline __attribute__((always_inline)) void q4e_rp512_iq16_tile(
+    const uint8_t *tile_base, int nsb, int nrows, const Q4eQxView *V, int t0, int bn,
+    float *out_base, int ldo, __m512i lut, int32_t bias, const int NC) {
+    const __m512i m0f = _mm512_set1_epi8(0x0f);
+    const int8_t *qxp[8];
+    const float *sxp[8];
+    const int32_t *sum16p[8];
+    for (int t = 0; t < NC; t++) {
+        int ti = t < bn ? t : 0;
+        qxp[t] = V->qx + (size_t)(t0 + ti) * V->qx_stride;
+        sxp[t] = V->sx + (size_t)(t0 + ti) * V->sx_stride;
+        sum16p[t] = V->sumx16 + (size_t)(t0 + ti) * V->s16_stride;
+    }
+    __m512 val[8];
+    for (int t = 0; t < NC; t++) val[t] = _mm512_setzero_ps();
+    for (int s = 0; s < nsb; s++) {
+        const uint8_t *o = tile_base + (size_t)s * Q4E_RP_TILE_IQ16;
+        __m512 D = _mm512_load_ps((const float *)o);
+        __m512i I[8];
+        for (int t = 0; t < NC; t++) I[t] = _mm512_setzero_si512();
+        for (int g = 0; g < 8; g++) {
+            const uint8_t *gp = o + 320 + (size_t)g * 256;
+            for (int h = 0; h < 2; h++) {
+                int sg = (s << 4) + (g << 1) + h;
+                __m512i p[8];
+                for (int t = 0; t < NC; t++)
+                    p[t] = _mm512_set1_epi32(-bias * sum16p[t][sg]);
+                for (int c = 0; c < 2; c++) {
+                    __m512i q = _mm512_load_si512((const void *)(gp + (size_t)(2 * h + c) * 64));
+                    __m512i w0 = _mm512_shuffle_epi8(lut, _mm512_and_si512(q, m0f));
+                    __m512i w1 = _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(q, 4), m0f));
+                    size_t xoff = (size_t)sg * 16 + (size_t)c * 8;
+                    for (int t = 0; t < NC; t++) {
+                        p[t] = _mm512_dpbusd_epi32(p[t], w0, q4e_rp_bc4_512(qxp[t] + xoff));
+                        p[t] = _mm512_dpbusd_epi32(p[t], w1, q4e_rp_bc4_512(qxp[t] + xoff + 4));
+                    }
+                }
+                __m512i S = _mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(o + 64 + (size_t)((g << 1) + h) * 16)));
+                for (int t = 0; t < NC; t++)
+                    I[t] = _mm512_add_epi32(I[t], _mm512_mullo_epi32(p[t], S));
+            }
+        }
+        for (int t = 0; t < NC; t++) {
+            __m512 ds = _mm512_mul_ps(D, _mm512_set1_ps(sxp[t][s]));
+            val[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(I[t]), ds, val[t]);
+        }
+    }
+    for (int t = 0; t < NC; t++) {
+        if (t < bn) q4e_rp_store16_512(out_base + (size_t)(t0 + t) * ldo, val[t], nrows);
+    }
+}
+
+static void q4e_rp512_iq16_qx(const uint8_t *kp, int k, const Q4eQxView *V, float *out, int ldo,
+                              int nb, int i0, int i1, int is_iq1m) {
+    static const uint8_t iq2_lut[16]  = { 51, 68, 86, 43, 35, 18, 0, 43, 43, 43, 43, 43, 43, 43, 43, 43 };
+    static const uint8_t iq1m_lut[16] = { 0, 2, 8, 10, 16, 18, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9 };
+    __m512i lut = _mm512_broadcast_i32x4(_mm_loadu_si128((const __m128i *)(is_iq1m ? iq1m_lut : iq2_lut)));
+    int32_t bias = is_iq1m ? 9 : 43;
+    const int nsb = k >> 8;
+    const size_t tb = (size_t)nsb * Q4E_RP_TILE_IQ16;
+    for (int r = i0; r < i1; r += 16) {
+        int nrows = i1 - r < 16 ? i1 - r : 16;
+        const uint8_t *tile = kp + (size_t)(r >> 4) * tb;
+        float *ob = out + r;
+        int t0 = 0;
+        for (; t0 + 7 < nb; t0 += 8)
+            q4e_rp512_iq16_tile(tile, nsb, nrows, V, t0, 8, ob, ldo, lut, bias, 8);
+        int rem = nb - t0;
+        if (rem >= 4) {
+            q4e_rp512_iq16_tile(tile, nsb, nrows, V, t0, 4, ob, ldo, lut, bias, 4);
+            t0 += 4; rem -= 4;
+        }
+        if (rem == 1) q4e_rp512_iq16_tile(tile, nsb, nrows, V, t0, 1, ob, ldo, lut, bias, 1);
+        else if (rem == 2) q4e_rp512_iq16_tile(tile, nsb, nrows, V, t0, 2, ob, ldo, lut, bias, 2);
+        else if (rem == 3) q4e_rp512_iq16_tile(tile, nsb, nrows, V, t0, 3, ob, ldo, lut, bias, 3);
     }
 }
 
@@ -787,6 +1040,11 @@ static int q4e_rp_dispatch_qx(int type, const uint8_t *kp, int k, const Q4eQxVie
     switch (type) {
     case GGML_IQ4_XS:  q4e_rp512_iq4_qx(kp, k, V, out, ldo, nb, i0, i1, 0); return 1;
     case GGML_IQ3_XXS: q4e_rp512_iq4_qx(kp, k, V, out, ldo, nb, i0, i1, 1); return 1;
+    case GGML_IQ3_S:   q4e_rp512_iq4_qx(kp, k, V, out, ldo, nb, i0, i1, 2); return 1;
+    case GGML_IQ2_XXS: q4e_rp512_iq4_qx(kp, k, V, out, ldo, nb, i0, i1, 3); return 1;
+    case GGML_IQ2_XS:
+    case GGML_IQ2_S:   q4e_rp512_iq16_qx(kp, k, V, out, ldo, nb, i0, i1, 0); return 1;
+    case GGML_IQ1_M:   q4e_rp512_iq16_qx(kp, k, V, out, ldo, nb, i0, i1, 1); return 1;
     case GGML_Q4_K:    q4e_rp512_q4k_qx(kp, k, V, out, ldo, nb, i0, i1); return 1;
     case GGML_Q5_K:    q4e_rp512_q5k_qx(kp, k, V, out, ldo, nb, i0, i1); return 1;
     case GGML_Q6_K:    q4e_rp512_q6k_qx(kp, k, V, out, ldo, nb, i0, i1); return 1;
@@ -895,14 +1153,13 @@ static inline __attribute__((always_inline)) void q4e_rp256_iq4xs_half(
     }
 }
 
-// ---- AVX2: IQ3_XXS_R (unsigned 0..124 -> max 2*124*127=31496 < 32767, no overflow!)
-static inline __attribute__((always_inline)) void q4e_rp256_iq3xxs_half(
+// ---- AVX2: generic per-32 4-bit LUT (IQ3_XXS bias 62, IQ3_S bias 15, IQ2_XXS bias 43: max u8 <= 124, zero overflow!)
+static inline __attribute__((always_inline)) void q4e_rp256_iqlut32_half(
     const uint8_t *tile_base, int nsb, int h, int nrows, const Q4eQxView *V, int t0, int bn,
-    float *out_base, int ldo, const int NC) {
-    static const uint8_t iq3_lut[16] = { 66, 74, 82, 90, 98, 106, 114, 124, 58, 50, 42, 34, 26, 18, 10, 0 };
+    float *out_base, int ldo, const uint8_t lut_bytes[16], int32_t bias, const int NC) {
     const __m256i m0f = _mm256_set1_epi8(0x0f);
     const __m256i ones = _mm256_set1_epi16(1);
-    const __m256i lut = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)iq3_lut));
+    const __m256i lut = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)lut_bytes));
     const int8_t *qxp[4]; const float *sxp[4]; const int32_t *sum32p[4];
     for (int t = 0; t < NC; t++) {
         int ti = t < bn ? t : 0;
@@ -921,7 +1178,7 @@ static inline __attribute__((always_inline)) void q4e_rp256_iq3xxs_half(
             const uint8_t *gp = o + 192 + (size_t)g * 256 + (size_t)h * 32;
             int gg = (s << 3) + g;
             __m256i p[4];
-            for (int t = 0; t < NC; t++) p[t] = _mm256_set1_epi32(-62 * sum32p[t][gg]);
+            for (int t = 0; t < NC; t++) p[t] = _mm256_set1_epi32(-bias * sum32p[t][gg]);
             for (int c = 0; c < 4; c++) {
                 __m256i q = _mm256_load_si256((const __m256i *)(gp + (size_t)c * 64));
                 __m256i w0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(q, m0f));
@@ -944,6 +1201,93 @@ static inline __attribute__((always_inline)) void q4e_rp256_iq3xxs_half(
     for (int t = 0; t < NC; t++) {
         if (t < bn) q4e_rp_store8_256(out_base + (size_t)(t0 + t) * ldo + (size_t)h * 8, val[t], nrows);
     }
+}
+
+static inline __attribute__((always_inline)) void q4e_rp256_iq3xxs_half(
+    const uint8_t *tile_base, int nsb, int h, int nrows, const Q4eQxView *V, int t0, int bn,
+    float *out_base, int ldo, const int NC) {
+    static const uint8_t lut[16] = { 66, 74, 82, 90, 98, 106, 114, 124, 58, 50, 42, 34, 26, 18, 10, 0 };
+    q4e_rp256_iqlut32_half(tile_base, nsb, h, nrows, V, t0, bn, out_base, ldo, lut, 62, NC);
+}
+
+static inline __attribute__((always_inline)) void q4e_rp256_iq3s_half(
+    const uint8_t *tile_base, int nsb, int h, int nrows, const Q4eQxView *V, int t0, int bn,
+    float *out_base, int ldo, const int NC) {
+    static const uint8_t lut[16] = { 16, 18, 20, 22, 24, 26, 28, 30, 14, 12, 10, 8, 6, 4, 2, 0 };
+    q4e_rp256_iqlut32_half(tile_base, nsb, h, nrows, V, t0, bn, out_base, ldo, lut, 15, NC);
+}
+
+static inline __attribute__((always_inline)) void q4e_rp256_iq2xxs_half(
+    const uint8_t *tile_base, int nsb, int h, int nrows, const Q4eQxView *V, int t0, int bn,
+    float *out_base, int ldo, const int NC) {
+    static const uint8_t lut[16] = { 51, 68, 86, 43, 35, 18, 0, 43, 43, 43, 43, 43, 43, 43, 43, 43 };
+    q4e_rp256_iqlut32_half(tile_base, nsb, h, nrows, V, t0, bn, out_base, ldo, lut, 43, NC);
+}
+
+// ---- AVX2: per-16-scale 4-bit LUT (IQ2_XS / IQ2_S bias 43, IQ1_M bias 9: max u8 <= 86, zero overflow!)
+static inline __attribute__((always_inline)) void q4e_rp256_iqlut16_half(
+    const uint8_t *tile_base, int nsb, int h, int nrows, const Q4eQxView *V, int t0, int bn,
+    float *out_base, int ldo, const uint8_t lut_bytes[16], int32_t bias, const int NC) {
+    const __m256i m0f = _mm256_set1_epi8(0x0f);
+    const __m256i ones = _mm256_set1_epi16(1);
+    const __m256i lut = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)lut_bytes));
+    const int8_t *qxp[4]; const float *sxp[4]; const int32_t *sum16p[4];
+    for (int t = 0; t < NC; t++) {
+        int ti = t < bn ? t : 0;
+        qxp[t] = V->qx + (size_t)(t0 + ti) * V->qx_stride;
+        sxp[t] = V->sx + (size_t)(t0 + ti) * V->sx_stride;
+        sum16p[t] = V->sumx16 + (size_t)(t0 + ti) * V->s16_stride;
+    }
+    __m256 val[4];
+    for (int t = 0; t < NC; t++) val[t] = _mm256_setzero_ps();
+    for (int s = 0; s < nsb; s++) {
+        const uint8_t *o = tile_base + (size_t)s * Q4E_RP_TILE_IQ16;
+        __m256 D = _mm256_load_ps((const float *)(o + (size_t)h * 32));
+        __m256i I[4];
+        for (int t = 0; t < NC; t++) I[t] = _mm256_setzero_si256();
+        for (int g = 0; g < 8; g++) {
+            const uint8_t *gp = o + 320 + (size_t)g * 256 + (size_t)h * 32;
+            for (int hh = 0; hh < 2; hh++) {
+                int sg = (s << 4) + (g << 1) + hh;
+                __m256i p[4];
+                for (int t = 0; t < NC; t++) p[t] = _mm256_set1_epi32(-bias * sum16p[t][sg]);
+                for (int c = 0; c < 2; c++) {
+                    __m256i q = _mm256_load_si256((const __m256i *)(gp + (size_t)(2 * hh + c) * 64));
+                    __m256i w0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(q, m0f));
+                    __m256i w1 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(q, 4), m0f));
+                    size_t xoff = (size_t)sg * 16 + (size_t)c * 8;
+                    for (int t = 0; t < NC; t++) {
+                        p[t] = q4e_rp_dp256_u8i8(p[t], w0, q4e_rp_bc4_256(qxp[t] + xoff), ones);
+                        p[t] = q4e_rp_dp256_u8i8(p[t], w1, q4e_rp_bc4_256(qxp[t] + xoff + 4), ones);
+                    }
+                }
+                __m256i S = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(o + 64 + (size_t)((g << 1) + hh) * 16 + (size_t)h * 8)));
+                for (int t = 0; t < NC; t++)
+                    I[t] = _mm256_add_epi32(I[t], _mm256_mullo_epi32(p[t], S));
+            }
+        }
+        for (int t = 0; t < NC; t++) {
+            __m256 ds = _mm256_mul_ps(D, _mm256_set1_ps(sxp[t][s]));
+            val[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(I[t]), ds, val[t]);
+        }
+    }
+    for (int t = 0; t < NC; t++) {
+        if (t < bn) q4e_rp_store8_256(out_base + (size_t)(t0 + t) * ldo + (size_t)h * 8, val[t], nrows);
+    }
+}
+
+static inline __attribute__((always_inline)) void q4e_rp256_iq2_16_half(
+    const uint8_t *tile_base, int nsb, int h, int nrows, const Q4eQxView *V, int t0, int bn,
+    float *out_base, int ldo, const int NC) {
+    static const uint8_t lut[16] = { 51, 68, 86, 43, 35, 18, 0, 43, 43, 43, 43, 43, 43, 43, 43, 43 };
+    q4e_rp256_iqlut16_half(tile_base, nsb, h, nrows, V, t0, bn, out_base, ldo, lut, 43, NC);
+}
+
+static inline __attribute__((always_inline)) void q4e_rp256_iq1m_half(
+    const uint8_t *tile_base, int nsb, int h, int nrows, const Q4eQxView *V, int t0, int bn,
+    float *out_base, int ldo, const int NC) {
+    static const uint8_t lut[16] = { 0, 2, 8, 10, 16, 18, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9 };
+    q4e_rp256_iqlut16_half(tile_base, nsb, h, nrows, V, t0, bn, out_base, ldo, lut, 9, NC);
 }
 
 // ---- AVX2: Q4_K (unsigned 0..15, no overflow)
@@ -1179,6 +1523,11 @@ static int q4e_rp_dispatch_qx(int type, const uint8_t *kp, int k, const Q4eQxVie
     switch (type) {
     case GGML_IQ4_XS:  Q4E_RP256_LOOP(q4e_rp256_iq4xs_half,  Q4E_RP_TILE_IQ4_XS,  8); return 1;
     case GGML_IQ3_XXS: Q4E_RP256_LOOP(q4e_rp256_iq3xxs_half, Q4E_RP_TILE_IQ3_XXS, 8); return 1;
+    case GGML_IQ3_S:   Q4E_RP256_LOOP(q4e_rp256_iq3s_half,   Q4E_RP_TILE_IQ3_S,   8); return 1;
+    case GGML_IQ2_XXS: Q4E_RP256_LOOP(q4e_rp256_iq2xxs_half, Q4E_RP_TILE_IQ2_XXS, 8); return 1;
+    case GGML_IQ2_XS:
+    case GGML_IQ2_S:   Q4E_RP256_LOOP(q4e_rp256_iq2_16_half, Q4E_RP_TILE_IQ16,    8); return 1;
+    case GGML_IQ1_M:   Q4E_RP256_LOOP(q4e_rp256_iq1m_half,   Q4E_RP_TILE_IQ16,    8); return 1;
     case GGML_Q4_K:    Q4E_RP256_LOOP(q4e_rp256_q4k_half,    Q4E_RP_TILE_Q4_K,    8); return 1;
     case GGML_Q5_K:    Q4E_RP256_LOOP(q4e_rp256_q5k_half,    Q4E_RP_TILE_Q5_K,    8); return 1;
     case GGML_Q6_K:    Q4E_RP256_LOOP(q4e_rp256_q6k_half,    Q4E_RP_TILE_Q6_K,    8); return 1;

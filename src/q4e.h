@@ -310,9 +310,9 @@ static int q4e_phases(const RqModel *m, int has_logits) {
             else if (l >= lp->core_end && l < lp->core_end + lp->coda_n) n += 9; // coda LoRAs
         }
         if (L->is_ple) n += 4;
-        n += 4; // hc_attn mix
+        n += 5; // hc_attn mix (incl. optional hc_up prequant)
         n += 8; // token mixer (recr: up to 8 w/ prequant; full attn: up to 8 w/ prequant+QSA)
-        n += 4; // hc_attn combine + hc_ffn mix
+        n += 5; // hc_attn combine + hc_ffn mix (incl. optional hc_up prequant)
         n += 7; // MoE FFN (router, topk+group, gather_qx, gate_up, prequant_dn, down, scatter/combine)
         n += 1; // hc_ffn combine
     }
@@ -673,11 +673,17 @@ static inline Q4eQxView q4e_moe_qx_view(const Q4eScratch *Sc, int k, int goff) {
     return V;
 }
 
+static inline int q4e_mat_qx_mode(const QuantizedTensor *w, int k) {
+    if (w && w->kp && q4e_rp_supported(w->type, k))
+        return w->type == GGML_Q8_0 ? 32 : 256;
+    return w ? q4e_k_qx_mode(w->type, k) : 0;
+}
+
 static inline void q4e_mat_qx(const QuantizedTensor *w, int k, const float *x, int ldx,
                               const Q4eQxView *V, int vmode, float *out, int ldo,
                               int nb, int i0, int i1, float *tmp) {
     if (w->kp) {
-        if (V && vmode > 0 && q4e_k_qx_mode(w->type, k) == vmode &&
+        if (V && vmode > 0 && q4e_mat_qx_mode(w, k) == vmode &&
             q4e_rp_dispatch_qx(w->type, w->kp, k, V, out, ldo, nb, i0, i1))
             return;
         if (q4e_rp_dispatch(w->type, w->kp, k, x, ldx, out, ldo, nb, i0, i1))
@@ -1145,7 +1151,7 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
         {
             const Q4eHc *H_ = &L->hc_attn;
             const QuantizedTensor *wd = H_->down_inject.b ? &H_->down_inject : &H_->down;
-            int hc_qmode = (nb >= 32) ? q4e_k_qx_mode(wd->type, hc_dim) : 0;
+            int hc_qmode = (nb >= 32) ? q4e_mat_qx_mode(wd, hc_dim) : 0;
             Q4eQxView hc_qx = q4e_sh_qx_view(Sc, hc_dim);
             PH_BEGIN(nb, 1)
             for (int b = lo; b < hi; b++) {
@@ -1170,9 +1176,21 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
             }
             PH_END_NOEPI
 
+            int up_qmode = (nb >= 32 && hc_lr <= Sc->moe_qx_k) ? q4e_mat_qx_mode(&H_->up, hc_lr) : 0;
+            Q4eQxView up_qx = q4e_moe_qx_view(Sc, hc_lr, 0);
+            if (up_qmode) {
+                PH_BEGIN(nb, 1)
+                if (up_qmode == 32)
+                    q4e_k_prequant32(Sc->hc_lo, hc_lr, hc_lr, lo, hi, Sc->moe_qx, hc_lr + 64, Sc->moe_sx, hc_lr >> 5, Sc->moe_sum32, hc_lr >> 5);
+                else
+                    q4e_k_prequant256(Sc->hc_lo, hc_lr, hc_lr, lo, hi, Sc->moe_qx, hc_lr + 64, Sc->moe_sx, hc_lr >> 5,
+                                      NULL, 0, Sc->moe_sum16, hc_lr >> 4, Sc->moe_sum32, hc_lr >> 5);
+                PH_END_NOEPI
+            }
+
             PH_BEGIN((hc_dim + 15) / 16, 1)
             int i0 = lo * 16, i1 = hi * 16; if (i1 > hc_dim) i1 = hc_dim;
-            q4e_mat(&H_->up, hc_lr, Sc->hc_lo, hc_lr, Sc->hc_gate, hc_dim, nb, i0, i1, tmp);
+            q4e_mat_qx(&H_->up, hc_lr, Sc->hc_lo, hc_lr, &up_qx, up_qmode, Sc->hc_gate, hc_dim, nb, i0, i1, tmp);
             PH_END_NOEPI
 
             PH_BEGIN(nb, 1)
@@ -1211,7 +1229,7 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
             const int K = hy->conv;
 
             const QuantizedTensor *wq_dn = L->wqkv_z.b ? &L->wqkv_z : &L->wqkv;
-            int dn_qmode = (nb >= 32) ? q4e_k_qx_mode(wq_dn->type, D) : 0;
+            int dn_qmode = (nb >= 32) ? q4e_mat_qx_mode(wq_dn, D) : 0;
             Q4eQxView dn_qx = q4e_sh_qx_view(Sc, D);
             if (dn_qmode) {
                 PH_BEGIN(nb, 1)
@@ -1430,7 +1448,7 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
             PH_END_NOEPI
 
             Q4E_PT(4); // dn_rec
-            int wso_qmode = (nb >= 32) ? q4e_k_qx_mode(L->wso.type, vd) : 0;
+            int wso_qmode = (nb >= 32) ? q4e_mat_qx_mode(&L->wso, vd) : 0;
             Q4eQxView wso_qx = q4e_sh_qx_view(Sc, vd);
             if (wso_qmode) {
                 PH_BEGIN(nb, 1)
@@ -1459,7 +1477,7 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
             void *kl = (char *)s->key_cache + seq_kvb(s, loff, 0);
             void *vl = (char *)s->value_cache + seq_kvb(s, loff, 1);
 
-            int att_qmode = (nb >= 32) ? q4e_k_qx_mode(L->wq.type, D) : 0;
+            int att_qmode = (nb >= 32) ? q4e_mat_qx_mode(&L->wq, D) : 0;
             Q4eQxView att_qx = q4e_sh_qx_view(Sc, D);
             if (att_qmode) {
                 PH_BEGIN(nb, 1)
@@ -1745,7 +1763,7 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
             PH_END_NOEPI
             }
 
-            int wo_qmode = (nb >= 32) ? q4e_k_qx_mode(L->wo.type, H * hd) : 0;
+            int wo_qmode = (nb >= 32) ? q4e_mat_qx_mode(&L->wo, H * hd) : 0;
             Q4eQxView wo_qx = q4e_sh_qx_view(Sc, H * hd);
             if (wo_qmode) {
                 PH_BEGIN(nb, 1)
@@ -1775,7 +1793,7 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
         {
             const Q4eHc *H_ = &L->hc_ffn;
             const QuantizedTensor *wd = H_->down_inject.b ? &H_->down_inject : &H_->down;
-            int hc_qmode = (nb >= 32) ? q4e_k_qx_mode(wd->type, hc_dim) : 0;
+            int hc_qmode = (nb >= 32) ? q4e_mat_qx_mode(wd, hc_dim) : 0;
             Q4eQxView hc_qx = q4e_sh_qx_view(Sc, hc_dim);
             PH_BEGIN(nb, 1)
             for (int b = lo; b < hi; b++) {
@@ -1803,9 +1821,21 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
             }
             PH_END_NOEPI
 
+            int up_qmode = (nb >= 32 && hc_lr <= Sc->moe_qx_k) ? q4e_mat_qx_mode(&H_->up, hc_lr) : 0;
+            Q4eQxView up_qx = q4e_moe_qx_view(Sc, hc_lr, 0);
+            if (up_qmode) {
+                PH_BEGIN(nb, 1)
+                if (up_qmode == 32)
+                    q4e_k_prequant32(Sc->hc_lo, hc_lr, hc_lr, lo, hi, Sc->moe_qx, hc_lr + 64, Sc->moe_sx, hc_lr >> 5, Sc->moe_sum32, hc_lr >> 5);
+                else
+                    q4e_k_prequant256(Sc->hc_lo, hc_lr, hc_lr, lo, hi, Sc->moe_qx, hc_lr + 64, Sc->moe_sx, hc_lr >> 5,
+                                      NULL, 0, Sc->moe_sum16, hc_lr >> 4, Sc->moe_sum32, hc_lr >> 5);
+                PH_END_NOEPI
+            }
+
             PH_BEGIN((hc_dim + 15) / 16, 1)
             int i0 = lo * 16, i1 = hi * 16; if (i1 > hc_dim) i1 = hc_dim;
-            q4e_mat(&H_->up, hc_lr, Sc->hc_lo, hc_lr, Sc->hc_gate, hc_dim, nb, i0, i1, tmp);
+            q4e_mat_qx(&H_->up, hc_lr, Sc->hc_lo, hc_lr, &up_qx, up_qmode, Sc->hc_gate, hc_dim, nb, i0, i1, tmp);
             PH_END_NOEPI
 
             PH_BEGIN(nb, 1)
@@ -1908,9 +1938,11 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
             PH_END_NOEPI
 
             // Softmax + top-K_u + renorm (and build expert grouping when nb > 1 in epilogue)
-            const int gu_gt = L->exps_fused ? L->gate_up_exps.type : L->gate_exps.type;
-            const int gu_ut = L->exps_fused ? L->gate_up_exps.type : L->up_exps.type;
-            const int gu_qmode = (nb >= 32 && gu_gt == gu_ut) ? q4e_k_qx_mode(gu_gt, D) : 0;
+            const QuantizedTensor *gu_gw = L->exps_fused ? &L->gate_up_exps : &L->gate_exps;
+            const QuantizedTensor *gu_uw = L->exps_fused ? &L->gate_up_exps : &L->up_exps;
+            const int gu_gm = (nb >= 32) ? q4e_mat_qx_mode(gu_gw, D) : 0;
+            const int gu_um = (nb >= 32) ? q4e_mat_qx_mode(gu_uw, D) : 0;
+            const int gu_qmode = (gu_gm > 0 && gu_gm == gu_um) ? gu_gm : 0;
             PH_BEGIN(nb, 1)
             for (int b = lo; b < hi; b++) {
                 float *lg = Sc->router_lg + (size_t)b * E;
@@ -2162,7 +2194,7 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                 PH_END_NOEPI
 
                 Q4E_PT(8); // moe_gu
-                const int dn_qmode = (nb >= 32) ? q4e_k_qx_mode(L->down_exps.type, I) : 0;
+                const int dn_qmode = (nb >= 32) ? q4e_mat_qx_mode(&L->down_exps, I) : 0;
                 if (dn_qmode) {
                     PH_BEGIN(nb * K_u, 1)
                     if (dn_qmode == 32)

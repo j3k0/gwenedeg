@@ -126,7 +126,15 @@ void gguf_parse(Gguf *g) {
         }
         t->type = gguf_u32(g, &pos, what);
         t->off = gguf_u64(g, &pos, what);
-        if (!gguf_type_bytes(t->type, n, t->ne[0], &t->size))
+        if (t->type == GGML_Q4T) {
+            if (t->n_dims >= 2 && t->n_dims <= 3 && (t->ne[0] % 64) == 0) {
+                uint64_t mt = (t->ne[1] + 15ull) / 16ull;
+                uint64_t kt = t->ne[0] / 64ull;
+                t->size = (64ull + mt * kt * 576ull) * t->ne[2];
+            } else {
+                t->size = UINT64_MAX;
+            }
+        } else if (!gguf_type_bytes(t->type, n, t->ne[0], &t->size))
             t->size = UINT64_MAX; // unknown type or shape: unusable (checked if used, gguf_weight)
     }
     g->n_shards = 1;

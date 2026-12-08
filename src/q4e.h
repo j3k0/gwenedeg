@@ -399,7 +399,10 @@ static inline float q4e_softplus(float x) {
     return log1pf(expf(x));
 }
 
+#include "q4t_kern.h"
+
 static inline size_t q4e_row_bytes(int type, int k) {
+    if (type == GGML_Q4T)    return 0;
     if (type == GGML_F16)    return (size_t)k * 2;
     if (type == GGML_Q4_0)   return (size_t)(k / 32) * 18;
     if (type == GGML_Q4_1)   return (size_t)(k / 32) * 20;
@@ -410,6 +413,8 @@ static inline size_t q4e_row_bytes(int type, int k) {
 }
 
 static inline const uint8_t *q4e_expert_rows(const QuantizedTensor *t, int rpe, int k, int e) {
+    if (t->type == GGML_Q4T)
+        return t->b + (size_t)e * q4t_tensor_bytes(rpe, k);
     return t->b + (size_t)e * rpe * q4e_row_bytes(t->type, k);
 }
 
@@ -617,6 +622,14 @@ static void q4e_gemv_q5(int is_q5_1, const uint8_t *wb, size_t rb, int k, const 
 static inline void q4e_mat_raw(int type, const uint8_t *wb, size_t rb, int k, const float *x, int ldx,
                                float *out, int ldo, int nb, int i0, int i1, float *tmp) {
     if (q4e_k_dispatch(type, wb, rb, k, x, ldx, out, ldo, nb, i0, i1)) return;
+    if (type == GGML_Q4T) {
+        for (int i = i0; i < i1; i++) {
+            q4t_dequant_row(wb, i, tmp);
+            for (int t = 0; t < nb; t++)
+                out[(size_t)t * ldo + i] = rq_dot16(tmp, x + (size_t)t * ldx, k);
+        }
+        return;
+    }
     if (type == GGML_F16 || type == GGML_Q4_0 || type == GGML_Q4_1) {
         for (int i = i0; i < i1; i++) {
             q4e_dq_row(type, wb + (size_t)i * rb, k, tmp);

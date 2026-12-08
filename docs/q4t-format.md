@@ -1,5 +1,7 @@
 # Q4T: SIMD-Native Pre-Tiled 4-Bit Weight Format Specification
 
+> **Status: experimental in v1.0.** The on-disk format is versioned (`Q4T-v1`) but may change before v1.1; do not treat it as a stable interchange format yet. Keep the source weights and the conversion recipe so files can be regenerated.
+
 `Q4T` (4-bit Tiled) is a purpose-built, SIMD-native 4-bit quantized weight format designed for **direct `mmap` streaming with zero load-time repacking** on both **AVX-512 VNNI (+BW+VL)** and **AVX2 (+FMA+F16C)** CPUs.
 
 It combines:

@@ -33,7 +33,7 @@ scripts/download_models.py q8gguf            # Qwen3-0.6B Q8_0 (639 MB)
 
 ## Why Gwenedeg
 
-- **Fast on Qwen4-35B-A3B.** Lossless 16-row VNNI/AVX2 tiled `--repack` for 11 GGUF quant formats plus our own 4.50 bpw pre-tiled **`Q4T`** format (`GGML_Q4T = 200`, 0 ms load-time repack, 1-instruction `vpshufb` unpack).
+- **Fast on Qwen4-35B-A3B.** Lossless 16-row VNNI/AVX2 tiled `--repack` for 11 GGUF quant formats plus our own **experimental `Q4T`** format (4.50 bpw, `GGML_Q4T = 200`; the on-disk format may change before v1.1, with 0 ms load-time repack and 1-instruction `vpshufb` unpack).
 - **Exact MTP speculative decoding.** Uses the model's built-in MTP head (`blk.40` on Qwen4, `blk.64` on Qwen3.8-27B), a draft model, or prompt lookup — output is bit-identical to plain decoding.
 - **Bit-exact determinism.** Same logits regardless of thread count, prefill chunk size (`-b 1 == -b 7 == -b 64`), or batch composition.
 - **Small memory footprint.** 8-bit / 4-bit KV caches (`q8`, `q4`, `q4k4`), disk-backed KV persistence (`--kv-disk`), and SSD-paged Engram tables for Qwen4 (~1.5 GiB KV at 128K context).
@@ -77,7 +77,7 @@ Every table below holds the machine and workload fixed and varies one thing at a
 ## Models & Formats
 
 - **Architectures:** Qwen4 (`qwen4exp`: Qwen4-35B-A3B, Qwen3.8-Flash-Next), Qwen3 / Qwen3.5 / Qwen3.8 dense, Inkling-2 (`inkling2_loop`).
-- **GGUF formats:** `Q4T` (`GGML_Q4T = 200`), `F16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`–`Q6_K`, `IQ1_S`–`IQ4_XS` / `IQ4_NL` / `Q2_0`, plus qwen3.c `.bin`.
+- **GGUF formats:** experimental `Q4T` (`GGML_Q4T = 200`; may change before v1.1), `F16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`–`Q6_K`, `IQ1_S`–`IQ4_XS` / `IQ4_NL` / `Q2_0`, plus qwen3.c `.bin`.
 - **Pre-built Q4T weights:** [fovea-cc/Qwen4-35B-A3B-Q4T-GGUF](https://huggingface.co/fovea-cc/Qwen4-35B-A3B-Q4T-GGUF) (20.23 GiB shard 1, Beagle Ch.1 PPL `9.187` / KL `0.2189` vs `Q8_0`), or convert your own with `make convert-q4t`.
 - **Scope:** CPU only (x86-64 AVX-512 / AVX2, Apple Silicon NEON, generic C fallback). No images, no RoPE scaling, no legacy `qwen3moe`/`qwen35moe`, no TLS (put behind nginx/Caddy if exposed).
 

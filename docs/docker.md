@@ -38,7 +38,7 @@ docker build --target meta -t gwenedeg-meta .
 The `runtime` image includes built-in shortcuts that automatically download (resumable, cached in `/models`) and launch ready-tuned models:
 
 ```bash
-# Download and serve Qwen4-35B-A3B Q4T (fovea-cc/Qwen4-35B-A3B-Q4T-GGUF)
+# Download and serve Qwen4-35B-A3B Q4T (experimental; format may change before v1.1)
 # with --repack, 128K q8-dot KV cache, and exact MTP speculative decoding:
 docker run --rm -p 8080:8080 \
   -v gwenedeg-models:/models \

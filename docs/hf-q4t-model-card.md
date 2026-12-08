@@ -15,6 +15,8 @@ tags:
 
 **SIMD-native pre-tiled 4-bit LUT quantization (`GGML_Q4T = 200`)** of **Qwen4-35B-A3B**, built specifically for **[Gwenedeg](https://fovea.cc/gwenedeg/)**.
 
+> **Experimental:** `Q4T-v1` is an experimental Gwenedeg format in v1.0 and may change before v1.1. Keep the source weights and conversion recipe so files can be regenerated.
+
 > **Compatibility note:** This GGUF uses Gwenedeg's `GGML_Q4T` (`type = 200`, version 1) pre-tiled tensor format for **0 ms load-time repacking** and **1-instruction `vpshufb` unpack** on both AVX-512 VNNI and AVX2+F16C. It requires **[Gwenedeg](https://fovea.cc/gwenedeg/)** (stock `llama.cpp` will report unknown tensor type `200`).
 
 ## Quick Start

@@ -169,6 +169,36 @@ VNNI weights (~630 MB, ~55 ms to pack). mynah-slm reports a 0.14-0.15 s model lo
 - mynah-slm decode is flat from 4 threads; its Q4_K_M (0.40 GB) is no faster than Q8_0 here, so it
   is compute-bound (~13 GB/s), not bandwidth-bound.
 
+## Qwen4-35B-A3B: VNNI/AVX2 `--repack` and Native `GGML_Q4T` (2026-12-08, `088814d`)
+
+Measured on `main` (`088814d`), combining lossless 11-format 16-row tiled `--repack` (`src/q4e_repack.h`), AVX-512 `BF16`
+(`vdpbf16ps`), shared `H_->up` prequant, AVX2 8-wide FMA QSA attention, and native pre-tiled `GGML_Q4T = 200`
+([docs/q4t-format.md](docs/q4t-format.md), 4.50 bpw, 0 ms load-time repack).
+
+### 1. Zen 4 AVX-512 VNNI — `Qwen4-35B-A3B-UD-IQ4_XS` (`devbox3`, 16-vCPU Genoa VM, 12 threads)
+
+Shared VM (same host as the v0.5 table below; `-t 0 -r 0 -b 512 --page-cache keep`).
+
+| Build / Mode | `nb=512` prefill | 2,340-tok QSA prefill | Plain decode | MTP verify (`-G 3 -n 64`) |
+|---|---:|---:|---:|---:|
+| Raw baseline (`d856807`, `--no-repack`) | 139.0 tok/s *(3.68 s)* | 118.5 tok/s | 25.1 tok/s | 5.49 s |
+| Native `Q4T` (`a8cba61`, 0 ms repack) | 182.0 tok/s *(pp504)* | 197.8 tok/s *(pp2587)* | 24.0 tok/s *(tg16)* | — |
+| **`--repack` (`088814d`, lossless 11-format)** | **325–344 tok/s** *(1.49–1.57 s)* | **211–228 tok/s** | **30.7–33.2 tok/s** | **1.77–1.87 s** *(3.1×)* |
+
+### 2. Haswell AVX2 — `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` vs `ik_llama.cpp` (`tripster-2`)
+
+Host: **Intel Xeon E5-1650 v3** (Haswell, 6 cores / 12 threads, AVX2 + FMA + F16C, 251 GiB RAM). Sequential head-to-head
+on the exact same files (shard 1: 15.54 GB non-uniform `IQ3_S`/`IQ2_S`/`IQ2_XXS`/`IQ2_XS`/`IQ3_XXS`/`IQ1_M` mix +
+shard 2: 21.76 GB `ngram-Q8_0`); `ik_llama.cpp` `acb18b1` (`-DGGML_NATIVE=ON`, `llama-bench -fa on -rtr 1`).
+
+| Engine / Format | Threads | `pp504` / `pp512` | `pp2587` QSA | `tg128` plain | `tg128` MTP 4K | Wall (`pp504+tg128`) |
+|---|---:|---:|---:|---:|---:|---:|
+| `gwenedeg` baseline (`7e61264`, raw) | 6 / 12 | 20.3 / 23.9 | 15.5 | 6.4 / 7.3 | 5.1 *(38% acc)* | — |
+| `ik_llama.cpp` (`acb18b1 -rtr 1`) | 6 / 12 | **59.7** / 51.7 | **53.9** *(6T)* | 11.1 / 5.3 | — | — |
+| `gwenedeg` `ISTA --repack` (`088814d`) | 6 / 12 | 41.9 / 49.1 | 25.7 / 39.3 | 10.3 / 10.4 | **11.2** *(6T, 56% acc)* | 49.0 s / 42.0 s |
+| `gwenedeg` native `Q4T` (`--all`, 0 ms repack) | 6 / 12 | 41.1 / 50.5 | 26.4 *(6T)* | 11.0 / **11.7** | 10.0 *(6T, 40% acc)* | 24.5 s / **21.6 s** |
+| **`gwenedeg` `Q4T-hp + --repack` (`088814d`)** | 12 | **54.5** | **39.7** | **11.2** | 10.6 *(35% acc)* | **21.8 s** |
+
 ## Rented rigs: Zen 2, Zen 3, Zen 4 vs llama.cpp and ik_llama.cpp (2026-12-06 / 07)
 
 Three auction boxes, billed by the hour, each set up from scratch (Debian 13, gcc 14.2) and measured by

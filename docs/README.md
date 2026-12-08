@@ -27,6 +27,7 @@ that is not rewritten when the code moves on.
 | document | kind | contents |
 |---|---|---|
 | [library.md](library.md) | reference | the C API (`src/gwenedeg.h`): models, sequences, contexts, the forward passes; the source file map |
+| [q4t-format.md](q4t-format.md) | design + reference | SIMD-native `GGML_Q4T` (`type = 200`, 4.50 bpw) pre-tiled 4-bit LUT format, AVX-512 VNNI & AVX2+F16C kernels, `convert_q4t` streaming converter, and `scripts/quant_q4t.py` Lloyd-Max quantizer |
 | [iquants.md](iquants.md) | design + reference | Q2_K and the i-quants: formats, arithmetic, AVX-512 and NEON kernels, `--repack`, measurements, what is not done |
 | [v4h.md](v4h.md) | design proposal | unimplemented VNNI-native 4-bit weights and activations: layout, integer subscales, arithmetic bounds, expected headroom and prototype plan |
 | [kv-quant.md](kv-quant.md) | design + reference | the 8-bit and 4-bit KV caches: definition, quality (KL vs HF), speed |

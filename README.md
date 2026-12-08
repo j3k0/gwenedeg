@@ -1,27 +1,36 @@
 # Gwenedeg
 
-Gwenedeg runs Qwen3, Qwen3.5, Qwen3.8, **Qwen4 (`qwen4exp`: Qwen4-35B-A3B, Qwen3.8-Flash-Next)**, and Inkling-2
-language models on the CPU, in plain C with no third-party libraries
-(only the system C library: libc, libm, pthreads; on Linux, `ldd gwenedeg` also lists libmvec, glibc's vector math).
-It is a small inference library (`src/gwenedeg.h`), a command line, and an OpenAI-compatible HTTP server. **The binary
-is called `gwenedeg`**, the library `gwenedeg.h` (its API keeps the short `rq_` prefix); the project grew from
+Gwenedeg is a high-performance, zero-dependency CPU inference engine for **Qwen4 (`qwen4exp`: Qwen4-35B-A3B,
+Qwen3.8-Flash-Next)**, Qwen3 / Qwen3.5 / Qwen3.8, and Inkling-2 language models — written in plain C with no third-party
+libraries (only libc, libm, pthreads; on Linux, `ldd gwenedeg` also lists libmvec, glibc's vector math). It ships as a
+small C library (`src/gwenedeg.h`), a CLI, an OpenAI-compatible HTTP server (`gwenedeg serve`), a multi-model supervisor
+([gwenedeg-meta](meta/README.md)), a multi-ISA portable binary (`make portable`), and Docker images ([docs/docker.md](docs/docker.md)).
+**The binary is called `gwenedeg`**, the library `gwenedeg.h` (its API keeps the short `rq_` prefix); the project grew from
 [qwen3.c](https://github.com/adriancable/qwen3.c). The binary was called `runq` until 2026-11-22 (after qwen3.c's
-`runq.c`, where it started); older raw data and logs use that name. It loads GGUF files (Q8_0, the K-quants, Q2_K and
-the i-quants IQ1_S .. IQ4_XS) directly, weights, tokenizer and hyperparameters from the file.
+`runq.c`, where it started); older raw data and logs use that name. It loads GGUF files directly (`Q4T`, `F16`, `Q4_0`,
+`Q4_1`, `Q8_0`, `Q5_0`, `Q5_1`, `Q2_K` .. `Q6_K`, and all i-quants `IQ1_S` .. `IQ4_XS` / `IQ4_NL`) — weights, tokenizer,
+and hyperparameters from the file.
 
 ## What is different
 
-- **Bit-exact determinism.** Logits are bit-identical whatever the thread count, the prefill chunk size or the batch
-  composition; a batched decode row equals decoding that sequence alone; the AVX-512, NEON and generic C kernels give
-  the same bits, because every kernel follows one written arithmetic definition. The test suite checks all of it
-  (against Hugging Face transformers goldens as well: [tests/README.md](tests/README.md)).
-- **i-quant kernels for AVX-512.** Q2_K and all of IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS, on
-  weights repacked at load, with an optional lossless 4-bit repacking of IQ3 weights (`--repack`). Underdog Saluki 27B
-  (a 7.9 GB Qwen3.8-27B mix of these types) runs in 8.4 GB of RAM. Prefill runs a tiled GEMM that decodes each weight
-  tile once per chunk: on Qwen3.8-27B IQ3_S, 14 threads, 1.24x faster than before it, bit-identical
-  ([BENCHMARKS.md](BENCHMARKS.md#qwen38-27b-iq3_s-prefill-with-the-i-quant-tiled-gemm-2026-11-21), [docs/iquants.md](docs/iquants.md)).
+- **Bit-exact determinism.** Logits are bit-identical whatever the thread count, the prefill chunk size (`-b 1 == -b 7 == -b 64`),
+  or the batch composition; a batched decode row equals decoding that sequence alone; and every SIMD kernel follows one written
+  arithmetic definition (including 0-ULP cross-ISA identity between AVX-512 VNNI, AVX2+F16C, and scalar on `Q4T`, `Q4_0`, `Q4_1`,
+  `F16`, and `Q8_0`). The test suite checks all of it (against Hugging Face transformers goldens as well: [tests/README.md](tests/README.md)).
+- **SIMD-native `Q4T` format & lossless 11-format VNNI/AVX2 `--repack`.**
+  - **`GGML_Q4T` (`type = 200`, [docs/q4t-format.md](docs/q4t-format.md)):** a purpose-built 4.50 bpw pre-tiled 16×64 4-bit LUT
+    format stored directly in GGUF for **0 ms load-time repack** and **1-instruction `vpshufb` unpack** on both AVX-512 VNNI
+    (up to **7.23 TOPS** on 16 vCPUs) and AVX2+F16C (exact same on-disk bytes). Includes a fast streaming C converter
+    (`make convert-q4t`, `--keep-high-prec` default) and a Lloyd-Max / imatrix quantizer (`scripts/quant_q4t.py`).
+  - **Lossless load-time `--repack`:** repacks existing GGUFs (`Q8_0`, `Q4_K`..`Q6_K`, `IQ1_M`..`IQ4_XS` for `qwen4exp`, plus
+    `IQ3_S`/`IQ3_XXS` for standard models) into cache-line-aligned 16-row VNNI/AVX2 tiles while dropping source page cache per
+    tensor (~1× RAM). On `Qwen4-35B-A3B-UD-IQ4_XS`, `--repack` lifts prefill **2.47×** (`139` → **325–344 tok/s** on 12-thread
+    Zen 4) and plain decode **+22–32%** (**30.7–33.2 tok/s**).
+- **Qwen4 MoE + SSD-paged Engram + exact MTP.** Full support for `Qwen4-35B-A3B` (35B / 3.8B active MoE + 20B demand-paged NVMe
+  Engram table + 4-stream Hyper-Connections + 3:1 Gated DeltaNet / QSA sparse attention + `blk.40` MTP) and `Qwen3.8-Flash-Next`
+  (125B MoE), including split GGUFs and 128K–256K `q8-dot` context (~1.5 GiB KV at 128K — 3× smaller than Qwen3.8-27B).
 - **Speculative decoding that does not change the output.** A draft model of the same vocabulary, the model's own MTP
-  block (multi-token prediction: Qwen3.8-27B's `blk.64`), or a prompt lookup guesses; the model verifies the guesses in
+  block (`blk.40` on Qwen4, `blk.64` on Qwen3.8-27B), or a prompt lookup guesses; the model verifies the guesses in
   one batched pass. The output is exactly plain decoding's, greedy or seeded, whatever the draft. In `gwenedeg serve` the
   guesses of all running requests are batched into the same passes (continuous batching), and an auto policy chooses the
   source and the guess count per pass from a cost model ([docs/server.md](docs/server.md#speculative-decoding-todo-s8-g7)).
@@ -30,25 +39,28 @@ the i-quants IQ1_S .. IQ4_XS) directly, weights, tokenizer and hyperparameters f
   0.53 / 0.41 / 0.28 of f16's memory; Qwen3.8-27B at 98k positions: 6.0 GiB of KV in f16, 3.19 / 2.44 / 1.69 GiB). All
   are bit-exact across batches and threads. Their accuracy cost is measured per type:
   [docs/usage.md](docs/usage.md#kv-cache-types), [docs/kv-quant.md](docs/kv-quant.md).
-- **OpenAI-compatible server** (`gwenedeg serve`): chat completions with streaming, continuous batching (the running
-  requests, 16 by default, share each forward pass), KV prefix reuse across requests, tool calls for Qwen3.5 / 3.8, constrained
-  decoding for JSON schemas with a finite set of outputs, memory-aware admission, and an optional **disk tier** for the
-  KV cache that survives eviction and restart (a 27k-token Qwen3.8-27B Q4_K_M conversation, 16 threads: 408-418 s to prefill, 0.58-0.61 s to
-  load back; 2026-10-31, [docs/kv-disk.md](docs/kv-disk.md)). [gwenedeg-meta](meta/README.md) supervises several
-  configured models with live switching while guaranteeing that only one backend is loaded.
-- **Exact tokenizer.** Byte-level BPE matching Hugging Face `tokenizers` on Qwen's tokenizer, including NFC
-  normalization (tested against HF).
+- **OpenAI-compatible server & portable deployment.** `gwenedeg serve` offers streaming chat completions, continuous batching,
+  KV prefix reuse, tool calls, constrained JSON decoding, memory-aware admission (`--admit`), and a **disk tier** (`--kv-disk`
+  with global `--kv-disk-max`) that survives eviction and restart (a 27k-token Qwen3.8-27B conversation reloads in 0.58–0.61 s,
+  [docs/kv-disk.md](docs/kv-disk.md)). [gwenedeg-meta](meta/README.md) supervises multiple models with live switching;
+  `make portable` bundles 4 x86-64 ISA tiers (`v4-bf16`, `v4-vnni`, `v3`, `v2`) into one self-dispatching binary.
+- **Exact tokenizer.** Byte-level BPE matching Hugging Face `tokenizers` on Qwen's tokenizer (including `qwen4` pre-tokenizer
+  and NFC normalization, tested against HF).
 
 ## Headline numbers
 
-The best numbers measured on this machine, at **v0.5** (2026-12-05) / **v0.2** (2026-11-25). Full tables, setups and
-methodology: [BENCHMARKS.md](BENCHMARKS.md). The machine is a 16-vCPU AMD EPYC Genoa (Zen 4) KVM VM with 30 GB of RAM,
-shared with other workloads (run-to-run noise ±15-30%).
+Full tables, setups, and methodology: [BENCHMARKS.md](BENCHMARKS.md). The development machine is a 16-vCPU AMD EPYC Genoa
+(Zen 4) KVM VM with 30 GB of RAM, shared with other workloads (run-to-run noise ±15–30%); AVX2 head-to-head numbers are
+from a 6-core/12-thread Haswell Xeon (`tripster-2`, 251 GiB RAM) and three Hetzner auction rigs (Zen 2, Zen 3, Zen 4).
 
-**Qwen4-35B-A3B (`qwen4exp`, v0.5)** — Unsloth `UD-IQ4_XS` (19.2 GiB core in RAM + 11.5 GB `IQ4_NL` Engram demand-paged
-from SSD, 12 threads, AVX-512 VNNI, [BENCHMARKS.md](BENCHMARKS.md#qwen4-35b-a3b-qwen4exp-on-avx-512-vnni-2026-12-04-updated-v05-2026-12-05)):
-**29.7–34.2 tok/s** plain decode, **30.9–34.1 tok/s** MTP decode (`-D mtp -G 6 --tau 0.5`) at **128K context** (`-k q8-dot`,
-~1.5 GiB KV — 3× smaller than Qwen3.8-27B), **122.9 tok/s** 809-token prefill, and **100.0 tok/s** 2.4K-token QSA sparse prefill.
+**Qwen4-35B-A3B (`qwen4exp`, `main` `088814d`, 2026-12-08):**
+- **Zen 4 AVX-512** (`UD-IQ4_XS --repack`, 19.2 GiB core in RAM + 11.5 GB SSD-paged Engram, 12 threads, Genoa VM):
+  **325–344 tok/s** `nb=512` prefill (**~5.2×** over pre-repack), **211–228 tok/s** 2.3K-token QSA sparse prefill, and
+  **30.7–33.2 tok/s** plain decode (with 3.1× faster MTP verification).
+- **Haswell AVX2** (`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`, 6C/12T `tripster-2`, head-to-head vs `ik_llama.cpp` `acb18b1`):
+  native `Q4T` hits **11.7 tok/s** plain decode (beating `ik_llama.cpp`'s 11.1 tok/s, with **0 ms** repack); `Q4T-hp + --repack`
+  hits **54.5 tok/s** `pp504` (2.68× over baseline, beating `ik_llama.cpp` 12T's 51.7), **39.7 tok/s** `pp2587` QSA (2.56×),
+  and **11.2 tok/s** plain decode.
 
 **Qwen3.8-27B against llama.cpp and ik_llama.cpp** — same IQ3_S file of 12.1 GB, 14 threads, one day and the same server
 benchmark `scripts/s9c_bench.py` (setups, tuning and all configurations:
@@ -104,11 +116,10 @@ variable requires a bearer token): keep it on localhost or a trusted network.
 ## Models
 
 Qwen3 dense (0.6B, 1.7B, 4B, 8B; 4B-Instruct-2507 and 4B-Thinking-2507), Qwen3.5 dense (0.8B and 4B tested; the hybrid
-Gated DeltaNet + gated attention architecture), Qwen3.8-27B (including Underdog Saluki 27B and NariQ), **Qwen4 /
-Qwen3.8-Flash-Next (`qwen4exp`: Qwen4-35B-A3B, ThinkingCap-Qwen3.8-Flash-Next)** with split GGUFs, SSD-paged Engram /
-PLE tables, QSA sparse attention, and MTP, and **Inkling-2-Mini (`inkling2_loop`)**. GGUF types: Q8_0, Q5_0, Q5_1,
-Q3_K_M, Q4_K_M, Q5_K_M, Q2_K and the i-quant mixes (any mix of Q8_0, Q2_K .. Q6_K and IQ1_S .. IQ4_XS / IQ4_NL tensors),
-plus qwen3.c's Q8_0 `.bin` export. `scripts/download_models.py --list` shows the downloadable sets. The model table, the
+Gated DeltaNet + gated attention architecture), Qwen3.8-27B (including Underdog Saluki 27B and NariQ), **Qwen4 / Qwen3.8-Flash-Next (`qwen4exp`: Qwen4-35B-A3B, ThinkingCap-Qwen3.8-Flash-Next)** with split GGUFs, SSD-paged Engram /
+PLE tables, QSA sparse attention, and MTP, and **Inkling-2-Mini (`inkling2_loop`)**. GGUF types: **`Q4T` (`GGML_Q4T = 200`,
+SIMD-native pre-tiled 4-bit LUT)**, `F16`, `Q4_0`, `Q4_1`, `Q8_0`, `Q5_0`, `Q5_1`, `Q2_K` .. `Q6_K`, and the i-quant mixes
+(`IQ1_S` .. `IQ4_XS` / `IQ4_NL` / `Q2_0`), plus qwen3.c's `Q8_0` `.bin` export. `scripts/download_models.py --list` shows the downloadable sets. The model table, the
 chat templates and what is not supported (legacy `qwen3moe` / `qwen35moe`, images, RoPE scaling, other GGUF types) are in
 [docs/models.md](docs/models.md). No model weights are in this repository.
 
@@ -118,7 +129,7 @@ chat templates and what is not supported (legacy `qwen3moe` / `qwen35moe`, image
 |---|---|
 | **Users** | [docs/usage.md](docs/usage.md): command line, memory check, chat, speculative decoding, KV cache types · [docs/models.md](docs/models.md): model sets and files |
 | **Operators** | [docs/server.md](docs/server.md): `gwenedeg serve` flags, endpoints, tool calls, speculation, pi / LiteLLM setups · [docs/docker.md](docs/docker.md): portable multi-ISA Docker images (`gwenedeg` & `gwenedeg-meta`), volumes, TOML config · [docs/memory-admission.md](docs/memory-admission.md): `--admit` · [docs/kv-disk.md](docs/kv-disk.md): the disk tier |
-| **Internals** | [docs/library.md](docs/library.md): the C API and source map · [docs/iquants.md](docs/iquants.md) · [docs/kv-quant.md](docs/kv-quant.md) · [docs/qwen35.md](docs/qwen35.md) · [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): changes from qwen3.c, rejected experiments, CI |
+| **Internals** | [docs/library.md](docs/library.md): the C API and source map · [docs/q4t-format.md](docs/q4t-format.md): SIMD-native `Q4T` format & converter · [docs/iquants.md](docs/iquants.md) · [docs/kv-quant.md](docs/kv-quant.md) · [docs/qwen35.md](docs/qwen35.md) · [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md): changes from qwen3.c, rejected experiments, CI |
 | **Measurements** | [BENCHMARKS.md](BENCHMARKS.md), [bench/](bench/) (raw logs), [CHANGELOG.md](CHANGELOG.md) (what moved per release) |
 | **Open work** | [TODO.md](TODO.md), [IDEAS.md](IDEAS.md) |
 | **History and lab notes** | [docs/notes/](docs/notes/qwen38-speculative.md): the dated notebook of the Qwen3.8-27B speculative-decoding work |
@@ -136,9 +147,9 @@ chat templates and what is not supported (legacy `qwen3moe` / `qwen35moe`, image
   tok/s decode, [BENCHMARKS.md](BENCHMARKS.md#qwen38-27b-iq3_s-on-avx2-without-avx-512-2026-12-01)) and AArch64 with the
   dot-product extension. Other CPUs use the generic C kernels: the same bit-exact results, but slower. CPU only; one
   model per process (and its draft).
-- Dense models only: no MoE, no images, no RoPE scaling, no Jinja interpreter (the chat templates of Qwen3, Qwen3.5 and
-  Qwen3.8 are built in). `gwenedeg serve`: no TLS, `n` = 1, tool calls only with the Qwen3.5 / 3.8 templates, a fixed pool of
-  KV slots.
+- Supported architectures: Qwen3 / Qwen3.5 / Qwen3.8 dense, Qwen4 (`qwen4exp` MoE + Engram + QSA), and Inkling-2 (`inkling2_loop`
+  MoE); no legacy `qwen3moe` / `qwen35moe`, no images, no RoPE scaling, no Jinja interpreter (the chat templates are built in).
+  `gwenedeg serve`: no TLS, `n` = 1, tool calls with Qwen3.5 / 3.8 / Inkling templates, a fixed pool of KV slots.
 
 The full list is in [docs/usage.md](docs/usage.md#limitations) and [docs/server.md](docs/server.md#limitations).
 

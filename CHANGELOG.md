@@ -9,6 +9,46 @@ table, labelled with its release). Measurements and setups behind a figure are l
 
 ## Unreleased
 
+- **Native SIMD pre-tiled `GGML_Q4T` (`type = 200`) format & streaming converter (`fc63c3d`, `a8cba61`, `088814d`):**
+  - 4.50 bpw on-disk tiled layout (64 B header + 576 B cache-line-aligned 16×64 tiles, K-interleaved nibbles) for
+    **0 ms load-time repack** and **1-instruction `vpshufb` unpack** on both AVX-512 VNNI (`vpdpbusd`, up to
+    **7,234 GOPS** on 16-vCPU Genoa) and AVX2+F16C (`vpshufb` + `vpsignb` + `vpmaddubsw`, up to **1,794 GOPS**, exact
+    same on-disk bytes). **0-ULP bit-exact** across AVX-512, AVX2, scalar, and all batch sizes (`make q4t-test`,
+    cross-ISA fingerprint `0x0b25f605dd69f352`; full 35B MoE `-b 1 == -b 7 == -b 64` bit-exact across 248,320 logits).
+  - Streaming OpenMP C converter (`tools/convert_q4t.c`, `make convert-q4t`, `--keep-high-prec` default preserves
+    `Q8_0`/`Q6_K`/`Q5_K` verbatim while converting 2–4 bit MoE/trunk tensors; `--all` converts everything) and
+    Lloyd-Max / imatrix Python quantizer (`scripts/quant_q4t.py`, +0.23 dB vs `IQ4_NL` / +0.52 dB with imatrix on real
+    Qwen3.5 BF16 weights). Spec: [docs/q4t-format.md](docs/q4t-format.md).
+- **Qwen4 (`qwen4exp`) lossless 11-format VNNI/AVX2 `--repack` + wide GEMM + `BF16` + AVX2 QSA (`02fee3e`, `e5ff1a5`, `088814d`):**
+  - Load-time lossless 16-row VNNI/AVX2 tile repacking (`src/q4e_repack.h`) covering all 11 dominant `qwen4exp` quant
+    formats (`Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS` — 100%
+    of `UD-IQ4_XS` and `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS`), dropping source page cache per tensor (~1× RAM).
+  - Added AVX-512 `BF16` (`vdpbf16ps`) matmul, shared `H_->up` prequantization, and AVX2 8-wide FMA QSA attention /
+    `expf` / `sigmoid` / `silu`.
+  - **`Qwen4-35B-A3B-UD-IQ4_XS --repack` (12T Genoa VM):** `nb=512` prefill `139.0` → **325–344 tok/s** (**2.47×**
+    over `d856807`, **~5.2×** over pre-pivot), 2.3K QSA prefill **211–228 tok/s**, plain decode **30.7–33.2 tok/s**
+    (+22–32%), MTP verify **3.1×** faster.
+  - **`ISTA-DASLab IQ3_XXS` on Haswell AVX2 (`tripster-2`, 6C/12T vs `ik_llama.cpp` `acb18b1` 59.7 pp512 / 53.9 pp2587 /
+    11.1 tg128):** `Q4T-hp + --repack` (12T) hits **54.5 tok/s** `pp504` (2.68× over 20.3 baseline, beats `ik_llama.cpp`
+    12T's 51.7), **39.7 tok/s** `pp2587` QSA (2.56× over 15.5), and **11.2 tok/s** plain `tg128` (native `Q4T`: **11.7
+    tok/s**, beating `ik_llama.cpp`'s 11.1); `ISTA --repack` hits **49.1 tok/s** `pp504`, **39.3 tok/s** `pp2587`, and
+    **11.2 tok/s** MTP decode (6T).
+  - Verified by `make q4e-simd-test`: **64/64 passed** (21 raw + 11 repacked on both AVX-512 VNNI and AVX2 INT8).
+- **Qwen4 16-bit KV block stride fix (`FOV-3313`), batch-shape bit-exactness, & raw prefill speedup (`3d4b6d0`, `d856807`):**
+  - Fixed `q4e_kv_block` (`src/q4e.h`) 16-bit KV stride past position 256 (`-k f16` vs `-k f32` top-1 99.73%, post-256
+    cos 0.9880).
+  - Made `qwen4exp` `-b 1 == -b 7 == -b 64` 100% bit-exact (`max_abs = 0.000e+00`) and accelerated raw prefill 2.10× via
+    shared-KV AVX-512 QSA attention, 4×4 unpack-once VNNI kernels, and fused HC prequant.
+- **Native 1×-RAM `Q4_0`, `Q4_1`, and `F16` matmul kernels (`e54eb7e`):**
+  - Standard models (`src/q4f16_kern.h`) keep `GGML_Q4_0` (18 B/32), `GGML_Q4_1` (20 B/32), and `GGML_F16` (2 B/elem) in
+    compact 1× file RAM across all matmul roles (eliminating 6.4× `Q4_1` FP32 widening and 2× `Q4_0`/`F16` widening),
+    100% byte-for-byte identical across AVX-512 VNNI, AVX2+F16C, generic scalar, and batch sizes (`tests/kernels/q4f16_test.c`).
+  - Added AVX-512 & AVX2+F16C `F16` matmul kernel to `src/q4e_kern.h`.
+- **Multi-ISA portable binary, Docker images, & global `--kv-disk-max` (`6cdc410`, `cd0960e`, `22c174f`, `ed8db49`, `ae1a9db`):**
+  - `make portable` builds `gwenedeg-portable` embedding 4 stripped x86-64 ISA tiers (`v4-bf16`, `v4-vnni`, `v3`, `v2`)
+    with runtime CPU dispatch (`memfd_create` + `fexecve`).
+  - Multi-stage `Dockerfile` (`gwenedeg` and `--target meta` `gwenedeg-meta`) + [docs/docker.md](docs/docker.md).
+  - Global `--kv-disk-max` eviction across sibling model directories and `context_length` / `max_model_len` on `/v1/models`.
 - **AVX2 Q8_0 kernels (`src/kernels_avx2.h`, `q8-avx2-test`):** Q8_0 GEMV / batched GEMM on
   AVX2 + FMA hosts (Zen 2 / Zen 3), the same packed bytes as q / s, interleaved 8 rows per YMM.
   On a 4-thread znver3 build, `Qwen3-0.6B Q8_0` prefill improves from ~119 to ~213 tok/s

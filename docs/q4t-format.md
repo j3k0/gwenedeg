@@ -29,8 +29,10 @@ Existing GGUF 4-bit formats (`IQ4_XS`, `Q4_K`, `IQ4_NL`) were designed around 1D
 
 ### 2.1 GGUF Tensor Type ID
 - **Type enum**: `GGML_Q4T = 200` (`0xC8`) — collision-free with upstream `ggml` (`0..42`) and `ik_llama.cpp` custom types.
-- **Logical shape**: `[nrows, ncols]` (`M × K`). Tiles are padded to `M_pad = ceil(M / 16) * 16` and `K_pad = ceil(K / 64) * 64` (zero-filled padding).
-- **Total tensor size**: `64 + M_tiles * K_tiles * 576` bytes, where `M_tiles = ceil(M / 16)` and `K_tiles = ceil(K / 64)`.
+- **Logical shape**:
+  - 2D matrix `[ncols, nrows]` (`ne[0] = K`, `ne[1] = M`): `64 + M_tiles * K_tiles * 576` bytes, where `M_tiles = ceil(M / 16)` and `K_tiles = K / 64` (requires `K % 64 == 0`).
+  - 3D MoE tensor `[ncols, nrows, n_experts]` (`ne[0] = K`, `ne[1] = M`, `ne[2] = E`): `E` contiguous self-contained 2D `Q4T` slices (`E * (64 + M_tiles * K_tiles * 576)` bytes). Each expert slice has its own 64-byte `Q4tHeader` (allowing per-expert optimal 16-entry LUTs and 64-byte alignment for every expert slice `e` via `q4e_expert_rows`).
+- **GGUF alignment**: `tools/convert_q4t.c` sets `general.alignment >= 64` so every tensor starts on a 64-byte cache-line boundary for direct `mmap` streaming with **0 ms load-time repack and 1× file RAM**.
 
 ### 2.2 Tensor Header (`Q4tHeader`, 64 bytes, 64-byte aligned)
 
@@ -203,3 +205,21 @@ Evaluated on 6 real BF16 MLP projection tensors from `Qwen3.5-0.8B` (`layers.0..
 | Synthetic Student-t (df=3) | 18.004 dB | 19.547 dB | **20.634 dB** | **+1.087 dB** | **20.79 dB** (+1.17 dB) |
 | Lossless `IQ4_NL → Q4T` conversion | — | — | **∞ dB** (`0.000e+00` max diff) | Exact | — |
 | Lossless `IQ4_XS → Q4T` conversion | — | — | **73.73 dB** (`3.25e-4` rel) | FP16 scale rounding only | — |
+
+---
+
+## 7. End-to-End `Qwen4-35B-A3B` Integration & Benchmarks
+
+`GGML_Q4T = 200` is wired end-to-end into `gwenedeg` (`src/internal.h`, `src/gguf.c`, `src/model.c`, `src/q4e_kern.h`, `src/q4e.h`) with a streaming multi-threaded C converter (`tools/convert_q4t.c`, `make convert-q4t`).
+
+- **Bit-exactness on 35B MoE (`Qwen4-35B-A3B-Q4T`)**: `-m logits` across `-b 1`, `-b 7`, and `-b 64` is **100% bit-identical (`cmp == 0`, 0 ULPs across all 248,320 logits × 15 positions)**.
+- **Zero load-time repack, 1× file RAM**: `UD-IQ4_XS` shard 1 converts `19.11 GiB → 19.12 GiB` in `109.3 s` (16T); `ISTA-DASLab IQ3_XXS` shard 1 converts `14.47 GiB → 19.79 GiB` in `136.1 s` (12T on `tripster-2`).
+- **End-to-end `devbox3` Zen 4 AVX-512 (`OMP_NUM_THREADS=12`, `Qwen4-35B-A3B`, `-b 512`)**:
+
+| Benchmark (`devbox3`, 12T) | `UD-IQ4_XS` (baseline) | **Native `Q4T` (0 ms repack)** | Speedup |
+|---|---:|---:|---:|
+| **`pp504` (prefill)** | `115.0 tok/s` | **`182.0 tok/s`** | **1.58× (+58.3%)** |
+| **`pp2587` (prefill)** | `116.7 tok/s` | **`197.8 tok/s`** | **1.70× (+69.5%)** |
+| **`tg16` (warm decode after pp2587)** | `20.3 tok/s` | **`24.0 tok/s`** | **1.18× (+18.2%)** |
+| **`tg64` (decode)** | `10.1 tok/s` | **`10.7 tok/s`** | **1.06× (+5.9%)** |
+| **`mtp64` (MTP `-D mtp -G 3`)** | `13.8 tok/s` | **`15.1 tok/s`** | **1.09× (+9.4%)** |

@@ -840,7 +840,7 @@ static int q4e_mat_opt(RqModel *m, QuantizedTensor *dst, const char *name, int d
     }
     int fp = fp_type((int)t->type);
     if (!fp && t->type != GGML_Q8_0 && t->type != GGML_Q4_0 && t->type != GGML_Q4_1 &&
-        t->type != GGML_Q5_0 && t->type != GGML_Q5_1 &&
+        t->type != GGML_Q5_0 && t->type != GGML_Q5_1 && t->type != GGML_Q4T &&
         (t->type < GGML_Q2_K || t->type > GGML_Q6_K) && !iq_type((int)t->type)) {
         char msg[200];
         snprintf(msg, sizeof(msg), "tensor %%s has unsupported ggml type %u for qwen4exp", t->type);

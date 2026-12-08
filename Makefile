@@ -265,7 +265,7 @@ q4e-simd-test: $(B)/q4e_simd_test_avx512 $(B)/q4e_simd_test_avx2
 # Q4T SIMD-native pre-tiled 4-bit format (src/q4t_kern.h): AVX-512 VNNI + AVX2 bit-exact tests & benchmarks vs q4e_kern.h
 $(B)/q4t_bench_avx512: tests/kernels/q4t_bench.c src/q4t_kern.h src/q4e_kern.h src/kquants.h src/iquants.h src/iq_grids.h
 	@mkdir -p $(@D)
-	$(CC) $(CFLAGS) -ffp-contract=off -fopenmp $(CPPFLAGS) $< $(LDLIBS) -o $@
+	$(CC) -O3 -march=native -ffp-contract=off -fopenmp $(CPPFLAGS) $< $(LDLIBS) -o $@
 $(B)/q4t_bench_avx2: tests/kernels/q4t_bench.c src/q4t_kern.h src/q4e_kern.h src/kquants.h src/iquants.h src/iq_grids.h
 	@mkdir -p $(@D)
 	$(CC) -O3 -mavx2 -mfma -mf16c -mno-avx512f -ffp-contract=off -fopenmp $(CPPFLAGS) $< $(LDLIBS) -o $@
@@ -275,6 +275,12 @@ q4t-test: $(B)/q4t_bench_avx512 $(B)/q4t_bench_avx2
 q4t-bench: $(B)/q4t_bench_avx512 $(B)/q4t_bench_avx2
 	$(B)/q4t_bench_avx512 --bench
 	$(B)/q4t_bench_avx2 --bench
+
+# Streaming multi-threaded GGUF -> native Q4T converter
+$(B)/convert_q4t: tools/convert_q4t.c src/q4t_kern.h src/kquants.h src/iquants.h src/iq_grids.h
+	@mkdir -p $(@D)
+	$(CC) -O3 -march=native -fopenmp $(CPPFLAGS) $< $(LDLIBS) -o $@
+convert-q4t: $(B)/convert_q4t
 
 # the prefill GEMM of Q2_K and the i-quants (iquants.h: iqx_gemm_item) vs iq_rows and iq_dot, AVX-512 build, on random
 # blocks: bit-identical (tests/kernels/iq_gemm_test -b [TYPES [NB [D [K]]]]: the micro-benchmark, OMP_NUM_THREADS threads)

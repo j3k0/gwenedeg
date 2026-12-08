@@ -34,7 +34,9 @@
 #include <immintrin.h>
 #endif
 
+#ifndef GGML_Q4T
 #define GGML_Q4T         200
+#endif
 #define Q4T_MAGIC_0      'Q'
 #define Q4T_MAGIC_1      '4'
 #define Q4T_MAGIC_2      'T'
@@ -271,7 +273,7 @@ typedef struct {
 
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC push_options
-#pragma GCC optimize("no-associative-math")
+#pragma GCC optimize("no-associative-math", "no-reciprocal-math")
 #endif
 
 static inline void q4t_quant_row_scalar(const float *x, int k, int8_t *qx, float *sx, int32_t *sumx32) {
@@ -415,11 +417,11 @@ static inline void q4t_act_quantize(Q4tAct *A, const float *x, int ldx) {
  *   acc = acc + ((float)dot * ds)     // NO FMA contraction, NO reassociation
  * ============================================================================ */
 
-static void q4t_matmul_scalar_range(const uint8_t *wbuf, const Q4tAct *A,
-                                    float *out, int ldo, int mt0, int mt1) {
+static void q4t_matmul_scalar_range_lim(const uint8_t *wbuf, const Q4tAct *A,
+                                        float *out, int ldo, int mt0, int mt1, int m_lim) {
     const Q4tHeader *H = (const Q4tHeader *)wbuf;
     const Q4tTile *tiles = q4t_tiles(wbuf);
-    const int m = (int)H->nrows;
+    const int m = m_lim < (int)H->nrows ? m_lim : (int)H->nrows;
     const int k = (int)H->ncols;
     const int kt_n = q4t_k_tiles(k);
     const int nb = A->nb;
@@ -482,6 +484,12 @@ static void q4t_matmul_scalar_range(const uint8_t *wbuf, const Q4tAct *A,
     }
 }
 
+static void q4t_matmul_scalar_range(const uint8_t *wbuf, const Q4tAct *A,
+                                    float *out, int ldo, int mt0, int mt1) {
+    const Q4tHeader *H = (const Q4tHeader *)wbuf;
+    q4t_matmul_scalar_range_lim(wbuf, A, out, ldo, mt0, mt1, (int)H->nrows);
+}
+
 /* ============================================================================
  * AVX-512 VNNI (+BW+VL) Microkernels
  *   - GEMV (nb = 1): 16 rows x 1 token, 1 aligned 64B load = 128 weights,
@@ -512,28 +520,28 @@ static inline __attribute__((always_inline)) void q4t_avx512_gemv_strip(
         /* Group 0 (32 cols) */
         __m512i i0 = z512;
         for (int sub = 0; sub < 4; sub++) {
-            __m512i raw = _mm512_load_si512((const void *)T->qs0[sub]);
+            __m512i raw = _mm512_loadu_si512((const void *)T->qs0[sub]);
             __m512i wlo = _mm512_shuffle_epi8(lut_u8, _mm512_and_si512(raw, m0f));
             __m512i whi = _mm512_shuffle_epi8(lut_u8, _mm512_and_si512(_mm512_srli_epi16(raw, 4), m0f));
             i0 = _mm512_dpbusd_epi32(i0, wlo, _mm512_set1_epi32(x32_0[2 * sub + 0]));
             i0 = _mm512_dpbusd_epi32(i0, whi, _mm512_set1_epi32(x32_0[2 * sub + 1]));
         }
         i0 = _mm512_sub_epi32(i0, _mm512_set1_epi32(sumx32[g0] * 128));
-        __m512 d0 = _mm512_cvtph_ps(_mm256_load_si256((const __m256i *)T->d0));
+        __m512 d0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)T->d0));
         __m512 ds0 = _mm512_mul_ps(d0, _mm512_set1_ps(sx[g0]));
         f_acc = _mm512_add_ps(f_acc, _mm512_mul_ps(_mm512_cvtepi32_ps(i0), ds0));
 
         /* Group 1 (32 cols) */
         __m512i i1 = z512;
         for (int sub = 0; sub < 4; sub++) {
-            __m512i raw = _mm512_load_si512((const void *)T->qs1[sub]);
+            __m512i raw = _mm512_loadu_si512((const void *)T->qs1[sub]);
             __m512i wlo = _mm512_shuffle_epi8(lut_u8, _mm512_and_si512(raw, m0f));
             __m512i whi = _mm512_shuffle_epi8(lut_u8, _mm512_and_si512(_mm512_srli_epi16(raw, 4), m0f));
             i1 = _mm512_dpbusd_epi32(i1, wlo, _mm512_set1_epi32(x32_1[2 * sub + 0]));
             i1 = _mm512_dpbusd_epi32(i1, whi, _mm512_set1_epi32(x32_1[2 * sub + 1]));
         }
         i1 = _mm512_sub_epi32(i1, _mm512_set1_epi32(sumx32[g0 + 1] * 128));
-        __m512 d1 = _mm512_cvtph_ps(_mm256_load_si256((const __m256i *)T->d1));
+        __m512 d1 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)T->d1));
         __m512 ds1 = _mm512_mul_ps(d1, _mm512_set1_ps(sx[g0 + 1]));
         f_acc = _mm512_add_ps(f_acc, _mm512_mul_ps(_mm512_cvtepi32_ps(i1), ds1));
     }
@@ -572,7 +580,7 @@ static inline __attribute__((always_inline)) void q4t_avx512_gemm_b##BN_VAL( \
             __m512i ia[BN_VAL]; \
             for (int t = 0; t < BN_VAL; t++) ia[t] = z512; \
             for (int sub = 0; sub < 4; sub++) { \
-                __m512i raw = _mm512_load_si512((const void *)T->qs0[sub]); \
+                __m512i raw = _mm512_loadu_si512((const void *)T->qs0[sub]); \
                 __m512i wlo = _mm512_shuffle_epi8(lut_u8, _mm512_and_si512(raw, m0f)); \
                 __m512i whi = _mm512_shuffle_epi8(lut_u8, _mm512_and_si512(_mm512_srli_epi16(raw, 4), m0f)); \
                 for (int t = 0; t < BN_VAL; t++) { \
@@ -581,7 +589,7 @@ static inline __attribute__((always_inline)) void q4t_avx512_gemm_b##BN_VAL( \
                     ia[t] = _mm512_dpbusd_epi32(ia[t], whi, _mm512_set1_epi32(xp[1])); \
                 } \
             } \
-            __m512 d0 = _mm512_cvtph_ps(_mm256_load_si256((const __m256i *)T->d0)); \
+            __m512 d0 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)T->d0)); \
             for (int t = 0; t < BN_VAL; t++) { \
                 __m512i dot = _mm512_sub_epi32(ia[t], _mm512_set1_epi32(s32[t][g0] * 128)); \
                 __m512 ds = _mm512_mul_ps(d0, _mm512_set1_ps(sxp[t][g0])); \
@@ -593,7 +601,7 @@ static inline __attribute__((always_inline)) void q4t_avx512_gemm_b##BN_VAL( \
             __m512i ia[BN_VAL]; \
             for (int t = 0; t < BN_VAL; t++) ia[t] = z512; \
             for (int sub = 0; sub < 4; sub++) { \
-                __m512i raw = _mm512_load_si512((const void *)T->qs1[sub]); \
+                __m512i raw = _mm512_loadu_si512((const void *)T->qs1[sub]); \
                 __m512i wlo = _mm512_shuffle_epi8(lut_u8, _mm512_and_si512(raw, m0f)); \
                 __m512i whi = _mm512_shuffle_epi8(lut_u8, _mm512_and_si512(_mm512_srli_epi16(raw, 4), m0f)); \
                 for (int t = 0; t < BN_VAL; t++) { \
@@ -602,7 +610,7 @@ static inline __attribute__((always_inline)) void q4t_avx512_gemm_b##BN_VAL( \
                     ia[t] = _mm512_dpbusd_epi32(ia[t], whi, _mm512_set1_epi32(xp[1])); \
                 } \
             } \
-            __m512 d1 = _mm512_cvtph_ps(_mm256_load_si256((const __m256i *)T->d1)); \
+            __m512 d1 = _mm512_cvtph_ps(_mm256_loadu_si256((const __m256i *)T->d1)); \
             for (int t = 0; t < BN_VAL; t++) { \
                 __m512i dot = _mm512_sub_epi32(ia[t], _mm512_set1_epi32(s32[t][g0 + 1] * 128)); \
                 __m512 ds = _mm512_mul_ps(d1, _mm512_set1_ps(sxp[t][g0 + 1])); \
@@ -625,11 +633,11 @@ Q4T_AVX512_GEMM_BLOCK(8)
 Q4T_AVX512_GEMM_BLOCK(4)
 Q4T_AVX512_GEMM_BLOCK(2)
 
-static void q4t_matmul_avx512_range(const uint8_t *wbuf, const Q4tAct *A,
-                                    float *out, int ldo, int mt0, int mt1) {
+static void q4t_matmul_avx512_range_lim(const uint8_t *wbuf, const Q4tAct *A,
+                                        float *out, int ldo, int mt0, int mt1, int m_lim) {
     const Q4tHeader *H = (const Q4tHeader *)wbuf;
     const Q4tTile *tiles = q4t_tiles(wbuf);
-    const int m = (int)H->nrows;
+    const int m = m_lim < (int)H->nrows ? m_lim : (int)H->nrows;
     const int k = (int)H->ncols;
     const int kt_n = q4t_k_tiles(k);
     const int nb = A->nb;
@@ -716,7 +724,7 @@ static inline __attribute__((always_inline)) void q4t_avx2_gemv_half(
         /* Group 0 */
         __m256i i0 = z256;
         for (int sub = 0; sub < 4; sub++) {
-            __m256i raw = _mm256_load_si256((const __m256i *)(T->qs0[sub] + h_off));
+            __m256i raw = _mm256_loadu_si256((const __m256i *)(T->qs0[sub] + h_off));
             __m256i ilo = _mm256_and_si256(raw, m0f);
             __m256i ihi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), m0f);
             __m256i wlo = _mm256_shuffle_epi8(lut_i8, ilo);
@@ -730,14 +738,14 @@ static inline __attribute__((always_inline)) void q4t_avx2_gemv_half(
             i0 = _mm256_add_epi32(i0, _mm256_madd_epi16(p0, ones16));
             i0 = _mm256_add_epi32(i0, _mm256_madd_epi16(p1, ones16));
         }
-        __m256 d0 = _mm256_cvtph_ps(_mm_load_si128((const __m128i *)(T->d0 + d_off)));
+        __m256 d0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(T->d0 + d_off)));
         __m256 ds0 = _mm256_mul_ps(d0, _mm256_set1_ps(sx[g0]));
         f_acc = _mm256_add_ps(f_acc, _mm256_mul_ps(_mm256_cvtepi32_ps(i0), ds0));
 
         /* Group 1 */
         __m256i i1 = z256;
         for (int sub = 0; sub < 4; sub++) {
-            __m256i raw = _mm256_load_si256((const __m256i *)(T->qs1[sub] + h_off));
+            __m256i raw = _mm256_loadu_si256((const __m256i *)(T->qs1[sub] + h_off));
             __m256i ilo = _mm256_and_si256(raw, m0f);
             __m256i ihi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), m0f);
             __m256i wlo = _mm256_shuffle_epi8(lut_i8, ilo);
@@ -751,7 +759,7 @@ static inline __attribute__((always_inline)) void q4t_avx2_gemv_half(
             i1 = _mm256_add_epi32(i1, _mm256_madd_epi16(p0, ones16));
             i1 = _mm256_add_epi32(i1, _mm256_madd_epi16(p1, ones16));
         }
-        __m256 d1 = _mm256_cvtph_ps(_mm_load_si128((const __m128i *)(T->d1 + d_off)));
+        __m256 d1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(T->d1 + d_off)));
         __m256 ds1 = _mm256_mul_ps(d1, _mm256_set1_ps(sx[g0 + 1]));
         f_acc = _mm256_add_ps(f_acc, _mm256_mul_ps(_mm256_cvtepi32_ps(i1), ds1));
     }
@@ -786,7 +794,7 @@ static inline __attribute__((always_inline)) void q4t_avx2_gemm_b##BN_VAL( \
             __m256i ia[BN_VAL]; \
             for (int t = 0; t < BN_VAL; t++) ia[t] = z256; \
             for (int sub = 0; sub < 4; sub++) { \
-                __m256i raw = _mm256_load_si256((const __m256i *)(T->qs0[sub] + h_off)); \
+                __m256i raw = _mm256_loadu_si256((const __m256i *)(T->qs0[sub] + h_off)); \
                 __m256i ilo = _mm256_and_si256(raw, m0f); \
                 __m256i ihi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), m0f); \
                 __m256i wlo = _mm256_shuffle_epi8(lut_i8, ilo); \
@@ -801,7 +809,7 @@ static inline __attribute__((always_inline)) void q4t_avx2_gemm_b##BN_VAL( \
                     ia[t] = _mm256_add_epi32(ia[t], _mm256_madd_epi16(p1, ones16)); \
                 } \
             } \
-            __m256 d0 = _mm256_cvtph_ps(_mm_load_si128((const __m128i *)(T->d0 + d_off))); \
+            __m256 d0 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(T->d0 + d_off))); \
             for (int t = 0; t < BN_VAL; t++) { \
                 __m256 ds = _mm256_mul_ps(d0, _mm256_set1_ps(sxp[t][g0])); \
                 f_acc[t] = _mm256_add_ps(f_acc[t], _mm256_mul_ps(_mm256_cvtepi32_ps(ia[t]), ds)); \
@@ -812,7 +820,7 @@ static inline __attribute__((always_inline)) void q4t_avx2_gemm_b##BN_VAL( \
             __m256i ia[BN_VAL]; \
             for (int t = 0; t < BN_VAL; t++) ia[t] = z256; \
             for (int sub = 0; sub < 4; sub++) { \
-                __m256i raw = _mm256_load_si256((const __m256i *)(T->qs1[sub] + h_off)); \
+                __m256i raw = _mm256_loadu_si256((const __m256i *)(T->qs1[sub] + h_off)); \
                 __m256i ilo = _mm256_and_si256(raw, m0f); \
                 __m256i ihi = _mm256_and_si256(_mm256_srli_epi16(raw, 4), m0f); \
                 __m256i wlo = _mm256_shuffle_epi8(lut_i8, ilo); \
@@ -827,7 +835,7 @@ static inline __attribute__((always_inline)) void q4t_avx2_gemm_b##BN_VAL( \
                     ia[t] = _mm256_add_epi32(ia[t], _mm256_madd_epi16(p1, ones16)); \
                 } \
             } \
-            __m256 d1 = _mm256_cvtph_ps(_mm_load_si128((const __m128i *)(T->d1 + d_off))); \
+            __m256 d1 = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(T->d1 + d_off))); \
             for (int t = 0; t < BN_VAL; t++) { \
                 __m256 ds = _mm256_mul_ps(d1, _mm256_set1_ps(sxp[t][g0 + 1])); \
                 f_acc[t] = _mm256_add_ps(f_acc[t], _mm256_mul_ps(_mm256_cvtepi32_ps(ia[t]), ds)); \
@@ -842,11 +850,11 @@ Q4T_AVX2_GEMM_BLOCK(8)
 Q4T_AVX2_GEMM_BLOCK(4)
 Q4T_AVX2_GEMM_BLOCK(2)
 
-static void q4t_matmul_avx2_range(const uint8_t *wbuf, const Q4tAct *A,
-                                  float *out, int ldo, int mt0, int mt1) {
+static void q4t_matmul_avx2_range_lim(const uint8_t *wbuf, const Q4tAct *A,
+                                      float *out, int ldo, int mt0, int mt1, int m_lim) {
     const Q4tHeader *H = (const Q4tHeader *)wbuf;
     const Q4tTile *tiles = q4t_tiles(wbuf);
-    const int m = (int)H->nrows;
+    const int m = m_lim < (int)H->nrows ? m_lim : (int)H->nrows;
     const int k = (int)H->ncols;
     const int kt_n = q4t_k_tiles(k);
     const int nb = A->nb;
@@ -894,16 +902,74 @@ static void q4t_matmul_avx2_range(const uint8_t *wbuf, const Q4tAct *A,
 
 #endif /* __AVX2__ && __F16C__ */
 
-/* Unified ISA dispatch for row-tile range [mt0, mt1). */
+/* Unified ISA dispatch for row-tile range [mt0, mt1), clamped to m_lim rows. */
+static inline void q4t_matmul_range_lim(const uint8_t *wbuf, const Q4tAct *A,
+                                        float *out, int ldo, int mt0, int mt1, int m_lim) {
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512VL__) && !defined(GWENEDEG_GENERIC)
+    q4t_matmul_avx512_range_lim(wbuf, A, out, ldo, mt0, mt1, m_lim);
+#elif defined(__AVX2__) && defined(__F16C__) && !defined(GWENEDEG_GENERIC)
+    q4t_matmul_avx2_range_lim(wbuf, A, out, ldo, mt0, mt1, m_lim);
+#else
+    q4t_matmul_scalar_range_lim(wbuf, A, out, ldo, mt0, mt1, m_lim);
+#endif
+}
+
 static inline void q4t_matmul_range(const uint8_t *wbuf, const Q4tAct *A,
                                     float *out, int ldo, int mt0, int mt1) {
-#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512VL__) && !defined(GWENEDEG_GENERIC)
-    q4t_matmul_avx512_range(wbuf, A, out, ldo, mt0, mt1);
-#elif defined(__AVX2__) && defined(__F16C__) && !defined(GWENEDEG_GENERIC)
-    q4t_matmul_avx2_range(wbuf, A, out, ldo, mt0, mt1);
-#else
-    q4t_matmul_scalar_range(wbuf, A, out, ldo, mt0, mt1);
-#endif
+    const Q4tHeader *H = (const Q4tHeader *)wbuf;
+    q4t_matmul_range_lim(wbuf, A, out, ldo, mt0, mt1, (int)H->nrows);
+}
+
+/* Arbitrary [i0, i1) row-range dispatch on pre-quantized int8 activations (zero allocation).
+ * Matches q4e_k_dispatch_qx convention: writes out[(size_t)t * ldo + r] for r in [i0, i1). */
+static inline void q4t_matmul_rows_i0i1(const uint8_t *wbuf, int k,
+                                        const int8_t *qx, int qx_stride,
+                                        const float *sx, int sx_stride,
+                                        const int32_t *sumx32,
+                                        float *out, int ldo, int nb, int i0, int i1) {
+    if (i0 >= i1 || nb <= 0) return;
+    Q4tAct A;
+    A.qx = (int8_t *)qx;
+    A.sx = (float *)sx;
+    A.sumx32 = (int32_t *)sumx32;
+    A.nb = nb;
+    A.k = k;
+    A.qx_stride = qx_stride;
+    A.ng_stride = sx_stride;
+
+    if ((i0 & 15) == 0) {
+        int mt0 = i0 >> 4;
+        int mt1 = (i1 + 15) >> 4;
+        q4t_matmul_range_lim(wbuf, &A, out, ldo, mt0, mt1, i1);
+        return;
+    }
+
+    /* Rare unaligned i0: handle partial first tile into stack temp, then aligned tiles */
+    int mt0 = i0 >> 4;
+    int r_base = mt0 << 4;
+    int r_start = i0 - r_base;
+    int r_end = (r_base + 16 < i1) ? 16 : (i1 - r_base);
+    float tbuf[64 * 16];
+    for (int b0 = 0; b0 < nb; b0 += 64) {
+        int bn = nb - b0 < 64 ? nb - b0 : 64;
+        Q4tAct As = A;
+        As.qx = A.qx + (size_t)b0 * A.qx_stride;
+        As.sx = A.sx + (size_t)b0 * A.ng_stride;
+        As.sumx32 = A.sumx32 + (size_t)b0 * A.ng_stride;
+        As.nb = bn;
+        q4t_matmul_range_lim(wbuf, &As, tbuf - r_base, 16, mt0, mt0 + 1, r_base + 16);
+        for (int t = 0; t < bn; t++) {
+            float *dst = out + (size_t)(b0 + t) * ldo + r_base;
+            const float *src = tbuf + (size_t)t * 16;
+            for (int r = r_start; r < r_end; r++) dst[r] = src[r];
+        }
+    }
+    int next_i0 = r_base + 16;
+    if (next_i0 < i1) {
+        int mt_a = next_i0 >> 4;
+        int mt_b = (i1 + 15) >> 4;
+        q4t_matmul_range_lim(wbuf, &A, out, ldo, mt_a, mt_b, i1);
+    }
 }
 
 static inline const char *q4t_active_isa(void) {

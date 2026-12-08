@@ -1,0 +1,232 @@
+{
+  "schema": 1,
+  "updated_at": "2026-12-08",
+  "commit": "e8749cc",
+  "source_url": "https://raw.githubusercontent.com/j3k0/gwenedeg/main/bench/benchmarks.json",
+  "notes": "Canonical current benchmark & measured-speed dataset for fovea.cc/gwenedeg (Overview, /benchmarks/, /models/). Excludes superseded pre-repack 2026-12-06 Zen 2/3/4 runs.",
+
+  "hero": {
+    "model": "Qwen4-35B-A3B",
+    "quant": "UD-IQ4_XS --repack",
+    "prefill_tok_s": 306,
+    "prefill_peak_tok_s": 344,
+    "decode_tok_s": 34.2,
+    "mtp_decode_tok_s": 34.2,
+    "context": "128K",
+    "footnote": "16-vCPU AMD EPYC Genoa (Zen 4) VM, 12 threads, 30 GiB RAM, warm page cache (e8749cc, 2026-12-08)."
+  },
+
+  "qwen4_zen4": {
+    "title": "Qwen4-35B-A3B on Zen 4 AVX-512 VNNI (same-box head-to-head)",
+    "date": "2026-12-08",
+    "host": "AMD EPYC Genoa (Zen 4), 16 vCPUs, 30 GiB RAM, 12 threads, AVX-512 VNNI / VBMI / BF16",
+    "model": "unsloth/Qwen4-35B-A3B-GGUF (UD-IQ4_XS, 19.2 GiB core + 11.5 GB SSD-paged Engram)",
+    "rows": [
+      {
+        "engine": "Gwenedeg",
+        "version": "e8749cc (--repack)",
+        "threads": 12,
+        "pp512_tok_s": 305.8,
+        "pp512_chunk_peak_tok_s": 343.5,
+        "pp2389_qsa_tok_s": 246.0,
+        "tg128_plain_tok_s": 34.2,
+        "tg128_mtp_128k_tok_s": 34.2,
+        "mtp_accept_pct": 69.3,
+        "fits_30gb_ram": true,
+        "note": "Lossless 11-format VNNI tiled repack; drops source page cache per tensor; Engram demand-paged from SSD; 128K q8-dot KV cache."
+      },
+      {
+        "engine": "ik_llama.cpp",
+        "version": "acb18b1 (-fa on -rtr 0)",
+        "threads": 12,
+        "pp512_tok_s": 236.3,
+        "pp2389_qsa_tok_s": 370.1,
+        "tg128_plain_tok_s": 35.7,
+        "tg128_mtp_128k_tok_s": null,
+        "fits_30gb_ram": true,
+        "note": "No repack (-rtr 0). With -rtr 1 enabled, ik_llama.cpp was OOM-killed on this 30 GiB RAM host."
+      },
+      {
+        "engine": "ik_llama.cpp",
+        "version": "acb18b1 (-fa on -rtr 1)",
+        "threads": 12,
+        "pp512_tok_s": null,
+        "pp2389_qsa_tok_s": null,
+        "tg128_plain_tok_s": null,
+        "fits_30gb_ram": false,
+        "note": "OOM-killed (Terminated) during load/repack on 30 GiB RAM."
+      }
+    ]
+  },
+
+  "qwen4_haswell_avx2": {
+    "title": "Qwen4-35B-A3B on Haswell AVX2 (head-to-head vs ik_llama.cpp)",
+    "date": "2026-12-08",
+    "host": "Intel Xeon E5-1650 v3 (Haswell, 6 cores / 12 threads, AVX2 + FMA + F16C, 251 GiB RAM)",
+    "rows": [
+      {
+        "engine": "Gwenedeg",
+        "variant": "Published Q4T-v1 (Lloyd-Max MoE + Q8_0 trunk) + --repack",
+        "hf_repo": "fovea-cc/Qwen4-35B-A3B-Q4T-GGUF",
+        "threads": 12,
+        "pp504_tok_s": 56.9,
+        "pp2587_qsa_tok_s": 41.4,
+        "tg128_plain_tok_s": 9.4,
+        "tg128_mtp_tok_s": 10.7,
+        "ppl_beagle": 9.187,
+        "kl_vs_q8": 0.2189
+      },
+      {
+        "engine": "Gwenedeg",
+        "variant": "Native Q4T (--all, 0 ms repack)",
+        "threads": 12,
+        "pp504_tok_s": 50.5,
+        "pp2587_qsa_tok_s": 26.4,
+        "tg128_plain_tok_s": 11.7,
+        "tg128_mtp_tok_s": 10.0,
+        "note": "Beats ik_llama.cpp plain decode (11.7 vs 11.1 tok/s) with 0 ms load-time repack."
+      },
+      {
+        "engine": "Gwenedeg",
+        "variant": "Q4T-hp + --repack (from ISTA IQ3_XXS)",
+        "threads": 12,
+        "pp504_tok_s": 54.5,
+        "pp2587_qsa_tok_s": 39.7,
+        "tg128_plain_tok_s": 11.2,
+        "tg128_mtp_tok_s": 10.6
+      },
+      {
+        "engine": "Gwenedeg",
+        "variant": "ISTA-DASLab IQ3_XXS + --repack",
+        "threads": 12,
+        "pp504_tok_s": 49.1,
+        "pp2587_qsa_tok_s": 39.3,
+        "tg128_plain_tok_s": 10.4,
+        "tg128_mtp_tok_s": 11.2,
+        "mtp_threads": 6,
+        "ppl_beagle": 10.149,
+        "kl_vs_q8": 0.4291
+      },
+      {
+        "engine": "ik_llama.cpp",
+        "variant": "ISTA-DASLab IQ3_XXS (acb18b1 -fa on -rtr 1)",
+        "threads": 6,
+        "pp504_tok_s": 59.7,
+        "pp2587_qsa_tok_s": 53.9,
+        "tg128_plain_tok_s": 11.1,
+        "tg128_mtp_tok_s": null,
+        "ppl_beagle": 10.149,
+        "kl_vs_q8": 0.4291,
+        "note": "Best at 6 physical cores; drops to 51.7 pp / 5.3 tg at 12 threads."
+      }
+    ]
+  },
+
+  "q4t_quality": {
+    "title": "Qwen4-35B-A3B Quantization Quality (Beagle Ch.1, 590 positions, vs Q8_0)",
+    "date": "2026-12-08",
+    "rows": [
+      { "variant": "Q8_0 (reference)", "shard1_gib": 35.61, "ppl": 9.474, "delta_ppl": 0.0, "kl_vs_q8": 0.0, "top1_pct": 100.0, "cos_mean": 1.0 },
+      { "variant": "Q4T-v1 (Lloyd-Max MoE + Q8_0 trunk)", "shard1_gib": 20.23, "ppl": 9.187, "delta_ppl": -0.287, "kl_vs_q8": 0.2189, "top1_pct": 82.7, "cos_mean": 0.96341 },
+      { "variant": "ISTA-DASLab GSQ-RCO IQ3_XXS", "shard1_gib": 14.47, "ppl": 10.149, "delta_ppl": 0.675, "kl_vs_q8": 0.4291, "top1_pct": 77.5, "cos_mean": 0.92879 }
+    ]
+  },
+
+  "qwen38_27b_server": {
+    "title": "Qwen3.8-27B IQ3_S Server Workloads (Gwenedeg vs llama.cpp vs ik_llama.cpp)",
+    "date": "2026-11-22",
+    "host": "AMD EPYC Genoa (Zen 4), 16 vCPUs, 30 GiB RAM, 14 threads",
+    "model": "Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf (12.1 GB)",
+    "metrics": [
+      { "label": "Decode, 1 client (thinking on)", "unit": "tok/s", "gwenedeg": 17.5, "ik_llama": 9.6, "llama_cpp": 5.2 },
+      { "label": "Decode, 1 client (thinking off)", "unit": "tok/s", "gwenedeg": 21.2, "ik_llama": 11.3, "llama_cpp": 4.9 },
+      { "label": "Decode, 4 clients aggregate (thinking on)", "unit": "tok/s", "gwenedeg": 23.0, "ik_llama": 7.3, "llama_cpp": 5.2 },
+      { "label": "Decode, 4 clients aggregate (thinking off)", "unit": "tok/s", "gwenedeg": 26.2, "ik_llama": 8.6, "llama_cpp": 5.3 },
+      { "label": "Decode, 32K session cold turn", "unit": "tok/s", "gwenedeg": 14.0, "ik_llama": 2.54, "llama_cpp": 3.83 },
+      { "label": "Decode, 32K session follow-up turn", "unit": "tok/s", "gwenedeg": 14.8, "ik_llama": 2.16, "llama_cpp": 3.88 },
+      { "label": "Follow-up turn on 32K session (+2.5K tok)", "unit": "s", "lower_is_better": true, "gwenedeg": 72, "ik_llama": 273, "llama_cpp": 218 },
+      { "label": "Prefill, 0.8–2.5K prompts", "unit": "tok/s", "gwenedeg": 130, "ik_llama": 125, "llama_cpp": 78 },
+      { "label": "Prefill, cold 31.8K prompt", "unit": "tok/s", "gwenedeg": 95, "ik_llama": 103, "llama_cpp": 47 }
+    ]
+  },
+
+  "models_recipes": [
+    {
+      "id": "qwen4-35b-a3b-q4t",
+      "name": "Qwen4-35B-A3B Q4T-v1",
+      "hf_repo": "fovea-cc/Qwen4-35B-A3B-Q4T-GGUF",
+      "min_ram_gib": 32,
+      "disk_gib": 40.5,
+      "default_ctx": 131072,
+      "kv_type": "q8-dot",
+      "docker_cmd": "docker run --rm -p 8080:8080 -v gwenedeg-models:/models jeko/gwenedeg serve qwen4-35b-a3b-q4t",
+      "measured": {
+        "intel_avx2": { "host": "Xeon E5-1650 v3 (12T)", "prefill_tok_s": 56.9, "qsa_prefill_tok_s": 41.4, "decode_tok_s": 9.4, "mtp_decode_tok_s": 10.7, "date": "2026-12-08" }
+      }
+    },
+    {
+      "id": "qwen4-35b-a3b-ud-iq4-xs",
+      "name": "Qwen4-35B-A3B UD-IQ4_XS",
+      "hf_repo": "unsloth/Qwen4-35B-A3B-GGUF",
+      "min_ram_gib": 32,
+      "disk_gib": 30.7,
+      "default_ctx": 131072,
+      "kv_type": "q8-dot",
+      "measured": {
+        "amd_zen4": { "host": "EPYC Genoa VM (12T, --repack)", "prefill_tok_s": 305.8, "prefill_peak_tok_s": 343.5, "qsa_prefill_tok_s": 246.0, "decode_tok_s": 34.2, "mtp_decode_tok_s": 34.2, "date": "2026-12-08" }
+      }
+    },
+    {
+      "id": "qwen3.8-27b-iq3-s",
+      "name": "Qwen3.8-27B IQ3_S (MTP)",
+      "hf_repo": "ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF",
+      "min_ram_gib": 24,
+      "disk_gib": 12.1,
+      "default_ctx": 98304,
+      "kv_type": "q4-dot",
+      "measured": {
+        "amd_zen4": { "host": "EPYC Genoa VM (14T, --repack --act256)", "prefill_tok_s": 130, "decode_tok_s": 17.5, "mtp_decode_tok_s": 21.2, "date": "2026-11-22" },
+        "amd_zen2": { "host": "EPYC 7502P (32C, --repack --act256)", "prefill_tok_s": 34, "mtp_decode_tok_s": 11.4, "date": "2026-12-01" }
+      }
+    },
+    {
+      "id": "qwen3.5-4b-q8",
+      "name": "Qwen3.5-4B Q8_0",
+      "hf_repo": "unsloth/Qwen3.5-4B-GGUF",
+      "min_ram_gib": 8,
+      "disk_gib": 4.5,
+      "default_ctx": 32768,
+      "kv_type": "q8-dot",
+      "docker_cmd": "docker run --rm -p 8080:8080 -v gwenedeg-models:/models jeko/gwenedeg serve qwen3.5-4b",
+      "measured": {
+        "amd_zen4": { "host": "Ryzen 7 7700 (8T)", "prefill_tok_s": 428.8, "decode_tok_s": 11.0, "date": "2026-12-06" }
+      }
+    },
+    {
+      "id": "qwen3.5-0.8b-q8",
+      "name": "Qwen3.5-0.8B Q8_0",
+      "hf_repo": "unsloth/Qwen3.5-0.8B-GGUF",
+      "min_ram_gib": 4,
+      "disk_gib": 0.8,
+      "default_ctx": 32768,
+      "kv_type": "q8-dot",
+      "docker_cmd": "docker run --rm -p 8080:8080 -v gwenedeg-models:/models jeko/gwenedeg serve qwen3.5-0.8b",
+      "measured": {
+        "amd_zen4": { "host": "Ryzen 7 7700 (8T)", "prefill_tok_s": 2449, "decode_tok_s": 59.2, "date": "2026-12-06" }
+      }
+    },
+    {
+      "id": "qwen3-0.6b-q8",
+      "name": "Qwen3-0.6B Q8_0",
+      "hf_repo": "unsloth/Qwen3-0.6B-GGUF",
+      "min_ram_gib": 4,
+      "disk_gib": 0.64,
+      "default_ctx": 32768,
+      "kv_type": "q8-dot",
+      "docker_cmd": "docker run --rm -p 8080:8080 -v gwenedeg-models:/models jeko/gwenedeg serve qwen3-0.6b",
+      "measured": {
+        "amd_zen4": { "host": "Ryzen 7 7700 (8T)", "prefill_tok_s": 2826, "decode_tok_s": 72.4, "date": "2026-12-06" }
+      }
+    }
+  ]
+}

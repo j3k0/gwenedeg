@@ -43,25 +43,34 @@ scripts/download_models.py q8gguf            # Qwen3-0.6B Q8_0 (639 MB)
 
 ## Benchmarks
 
-Full tables, hardware details, and caveats are in [BENCHMARKS.md](BENCHMARKS.md).
+Every table below holds the machine and workload fixed and varies one thing at a time. Full setups and caveats: [BENCHMARKS.md](BENCHMARKS.md).
 
-### Qwen4-35B-A3B (`main`, 2026-12-08)
+### 1. Qwen4-35B-A3B on Zen 4 AVX-512 — engines compared (same box, 12T, 30 GiB RAM, `UD-IQ4_XS`)
 
-| Host & ISA | Model / Mode | Prefill (~512) | 2.4K QSA prefill | Plain decode | MTP decode |
-|---|---|---:|---:|---:|---:|
-| Zen 4 EPYC Genoa (12T, AVX-512 VNNI) | `UD-IQ4_XS --repack` | **325–344 tok/s** | **211–228 tok/s** | **30.7–33.2 tok/s** | 26.3–27.5 tok/s *(3.1× verify)* |
-| Haswell Xeon E5-1650 v3 (12T, AVX2) | `Q4T-v1 --repack` | **56.9 tok/s** | **41.4 tok/s** | **9.4 tok/s** | **10.7 tok/s** |
-| Haswell Xeon E5-1650 v3 (12T, AVX2) | Native `Q4T` (0 ms repack) | 50.5 tok/s | 26.4 tok/s *(6T)* | **11.7 tok/s** | 10.0 tok/s *(6T)* |
-| Haswell Xeon E5-1650 v3 (6T, AVX2) | `ik_llama.cpp` (`-rtr 1`, ref) | 59.7 tok/s | 53.9 tok/s | 11.1 tok/s | — |
+| Engine | `pp512` / `pp504` | `pp2389` QSA | `tg128` plain | `tg128` 128K MTP | Fits 30 GiB RAM |
+|---|---:|---:|---:|---:|---|
+| **Gwenedeg (`--repack`)** | **305.8 tok/s** *(peak 344)* | 246.0 tok/s | 34.2 tok/s | **34.2 tok/s** | **Yes** |
+| `ik_llama.cpp` (`-fa on -rtr 0`) | 236.3 tok/s | **370.1 tok/s** | 35.7 tok/s | — | Yes |
+| `ik_llama.cpp` (`-fa on -rtr 1`) | — | — | — | — | OOM-killed |
 
-### Qwen3.8-27B `IQ3_S` server workloads (14T Zen 4 VM, 2026-11-22)
+### 2. Qwen4-35B-A3B on Haswell AVX2 — quants & engines compared (same box, 6C/12T, 251 GiB RAM)
 
-| Workload | gwenedeg serve (MTP, 8/4-bit KV) | llama.cpp (f16 KV) | ik_llama.cpp (1 slot + MTP) |
+| Engine & Quant | Shard 1 | Beagle PPL / KL vs `Q8_0` | `pp504` | `pp2587` QSA | `tg128` plain | `tg128` MTP |
+|---|---:|---|---:|---:|---:|---:|
+| **Gwenedeg `Q8_0` (`--repack`, 12T)** | 35.6 GiB | `9.474` / `0.000` *(ref)* | **57.8 tok/s** | — | 8.5 tok/s | — |
+| **Gwenedeg `Q4T-v1` (`--repack`, 12T)** | **20.2 GiB** | **`9.187` / `0.219`** | **56.9 tok/s** | **41.4 tok/s** | 9.4 tok/s | **10.7 tok/s** |
+| **Gwenedeg `Q4T` (`--all`, 0 ms repack, 12T)** | 19.8 GiB | — | 50.5 tok/s | 26.4 tok/s *(6T)* | **11.7 tok/s** | 10.0 tok/s *(6T)* |
+| **Gwenedeg `ISTA IQ3_XXS` (`--repack`, 12T)** | 14.5 GiB | `10.149` / `0.429` | 49.1 tok/s | 39.3 tok/s | 10.4 tok/s | **11.2 tok/s** *(6T)* |
+| `ik_llama.cpp` `ISTA IQ3_XXS` (`-rtr 1`, 6T) | 14.5 GiB | `10.149` / `0.429` | **59.7 tok/s** | **53.9 tok/s** | 11.1 tok/s | — |
+
+### 3. Qwen3.8-27B `IQ3_S` server workloads — engines compared (same box, 14T Zen 4 VM)
+
+| Workload | Gwenedeg serve (MTP, 8/4-bit KV) | `ik_llama.cpp` (1 slot + MTP) | `llama.cpp` (`f16` KV) |
 |---|---:|---:|---:|
-| Decode, 1 client (thinking on / off) | **17.5 / 21.2 tok/s** | 5.2 / 4.9 | 9.6 / 11.3 |
-| Decode, 4 clients aggregate (on / off) | **23.0 / 26.2 tok/s** | 5.2 / 5.3 | 7.3 / 8.6 |
-| Decode at 32–37K context | **14.0–14.8 tok/s** | 3.8–3.9 | 2.1–2.5 |
-| Prefill, 0.8–2.5K prompts | **113–130 tok/s** | 68–78 | 117–125 |
+| Decode, 1 client (thinking on / off) | **17.5 / 21.2 tok/s** | 9.6 / 11.3 | 5.2 / 4.9 |
+| Decode, 4 clients aggregate (on / off) | **23.0 / 26.2 tok/s** | 7.3 / 8.6 | 5.2 / 5.3 |
+| Decode at 32–37K context | **14.0–14.8 tok/s** | 2.1–2.5 | 3.8–3.9 |
+| Prefill, 0.8–2.5K prompts | **113–130 tok/s** | 117–125 | 68–78 |
 
 ---
 

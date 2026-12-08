@@ -21,7 +21,9 @@ and hyperparameters from the file.
   - **`GGML_Q4T` (`type = 200`, [docs/q4t-format.md](docs/q4t-format.md)):** a purpose-built 4.50 bpw pre-tiled 16×64 4-bit LUT
     format stored directly in GGUF for **0 ms load-time repack** and **1-instruction `vpshufb` unpack** on both AVX-512 VNNI
     (up to **7.23 TOPS** on 16 vCPUs) and AVX2+F16C (exact same on-disk bytes). Includes a fast streaming C converter
-    (`make convert-q4t`, `--keep-high-prec` default) and a Lloyd-Max / imatrix quantizer (`scripts/quant_q4t.py`).
+    (`make convert-q4t`, `--keep-high-prec` / `--moe-only` with Lloyd-Max LUT fitting), a Python quantizer
+    (`scripts/quant_q4t.py`), and pre-built weights on Hugging Face
+    ([fovea-cc/Qwen4-35B-A3B-Q4T-GGUF](https://huggingface.co/fovea-cc/Qwen4-35B-A3B-Q4T-GGUF)).
   - **Lossless load-time `--repack`:** repacks existing GGUFs (`Q8_0`, `Q4_K`..`Q6_K`, `IQ1_M`..`IQ4_XS` for `qwen4exp`, plus
     `IQ3_S`/`IQ3_XXS` for standard models) into cache-line-aligned 16-row VNNI/AVX2 tiles while dropping source page cache per
     tensor (~1× RAM). On `Qwen4-35B-A3B-UD-IQ4_XS`, `--repack` lifts prefill **2.47×** (`139` → **325–344 tok/s** on 12-thread

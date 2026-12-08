@@ -33,7 +33,28 @@ docker build --target meta -t gwenedeg-meta .
 
 ## Running a single model (`gwenedeg`)
 
-### One-shot CLI test
+### Auto-download & serve (one-liner)
+
+The `runtime` image includes built-in shortcuts that automatically download (resumable, cached in `/models`) and launch ready-tuned models:
+
+```bash
+# Download and serve Qwen4-35B-A3B Q4T (fovea-cc/Qwen4-35B-A3B-Q4T-GGUF)
+# with --repack, 128K q8-dot KV cache, and exact MTP speculative decoding:
+docker run --rm -p 8080:8080 \
+  -v gwenedeg-models:/models \
+  jeko/gwenedeg serve qwen4-35b-a3b-q4t
+
+# List all built-in shortcuts (qwen4-35b-a3b-q4t, qwen3-0.6b, qwen3.5-0.8b, qwen3.5-4b):
+docker run --rm jeko/gwenedeg list-models
+
+# One-shot CLI with auto-download:
+docker run --rm -v gwenedeg-models:/models \
+  jeko/gwenedeg qwen3-0.6b -t 0 -r 0 -n 32 -i "What is the capital of Australia?"
+```
+
+Any extra flags passed after the shortcut override the defaults. Passing a regular file path (`/models/my-model.gguf`) passes straight through to `gwenedeg` unchanged.
+
+### One-shot CLI test (local GGUF)
 
 ```bash
 docker run --rm \

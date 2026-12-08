@@ -13,7 +13,8 @@ logs/
 bench/
 docs/
 tests/
-scripts/
+scripts/*
+!scripts/docker-entrypoint.sh
 third_party/
 *.gguf
 *.bin

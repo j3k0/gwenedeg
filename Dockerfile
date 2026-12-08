@@ -35,11 +35,15 @@ EXPOSE 8420
 ENTRYPOINT ["gwenedeg-meta"]
 
 FROM debian:bookworm-slim AS runtime
-COPY --from=builder /src/gwenedeg-portable /usr/local/bin/gwenedeg
-RUN useradd -r -u 1000 -m gwenedeg \
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        curl ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd -r -u 1000 -m gwenedeg \
     && mkdir -p /models /kv-cache \
-    && chown gwenedeg:gwenedeg /kv-cache
+    && chown gwenedeg:gwenedeg /models /kv-cache
+COPY --from=builder /src/gwenedeg-portable /usr/local/bin/gwenedeg
+COPY --chmod=755 scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 USER gwenedeg
 WORKDIR /
 EXPOSE 8080
-ENTRYPOINT ["gwenedeg"]
+ENTRYPOINT ["docker-entrypoint.sh"]

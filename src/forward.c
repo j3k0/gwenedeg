@@ -1101,14 +1101,14 @@ void rmsnorm(float *o, float *x, float *weight, int size) {
 // Q8_0 dot product of one weight row with one quantized activation row (n values, n/GS groups):
 // exact int32 sum per group of GS, then accumulated in float, group by group in order.
 // Shared by the GEMV (matvec_rows) and the generic GEMM (gemm_item) so both give bit-identical results.
-static inline float dot_q8(const int8_t *wq, const float *ws, const int8_t *xq, const float *xs, int n) { RQ_FP_EXACT
+KQ_EXACT static inline float dot_q8(const int8_t *wq, const float *ws, const int8_t *xq, const float *xs, int n) { RQ_FP_EXACT
     float val = 0;
     for (int j = 0; j <= n - GS; j += GS) {
         int32_t ival = 0;
         for (int k = 0; k < GS; k++)
             ival += xq[j + k] * wq[j + k];
 
-        val += ((float) ival) * ws[j / GS] * xs[j / GS];
+        val += (ws[j / GS] * xs[j / GS]) * (float) ival;
     }
     return val;
 }
@@ -1260,7 +1260,7 @@ static inline void matvec_rows(float *xout, QuantizedTensor *x, const int32_t *c
 // 4-12 KB here) stays in L1 while all nb activation rows stream past it
 #define MB_ROWS 4
 
-NO_FP_CONTRACT static inline void dot_q8_x4(float *o, const int8_t *w0, const float *s0, int k, const int8_t *xq, const float *xs) { RQ_FP_EXACT
+KQ_EXACT NO_FP_CONTRACT static inline void dot_q8_x4(float *o, const int8_t *w0, const float *s0, int k, const int8_t *xq, const float *xs) { RQ_FP_EXACT
     // o[r] = dot_q8(row r of the 4 consecutive W rows at w0, x) for r < 4: each activation value
     // is loaded once for 4 rows (~35% faster than 4 dot_q8 calls). Per output, the same
     // arithmetic in the same order as dot_q8 (see NO_FP_CONTRACT)
@@ -1273,10 +1273,10 @@ NO_FP_CONTRACT static inline void dot_q8_x4(float *o, const int8_t *w0, const fl
             int32_t xv = xq[j + kk];
             a0 += xv * w0[j + kk]; a1 += xv * w1[j + kk]; a2 += xv * w2[j + kk]; a3 += xv * w3[j + kk];
         }
-        v0 += ((float) a0) * s0[j / GS] * xs[j / GS];
-        v1 += ((float) a1) * s1[j / GS] * xs[j / GS];
-        v2 += ((float) a2) * s2[j / GS] * xs[j / GS];
-        v3 += ((float) a3) * s3[j / GS] * xs[j / GS];
+        v0 += (s0[j / GS] * xs[j / GS]) * (float) a0;
+        v1 += (s1[j / GS] * xs[j / GS]) * (float) a1;
+        v2 += (s2[j / GS] * xs[j / GS]) * (float) a2;
+        v3 += (s3[j / GS] * xs[j / GS]) * (float) a3;
     }
     o[0] = v0; o[1] = v1; o[2] = v2; o[3] = v3;
 }

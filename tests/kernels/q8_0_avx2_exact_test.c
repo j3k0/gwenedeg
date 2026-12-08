@@ -17,23 +17,16 @@
 #define NO_FP_CONTRACT
 #endif
 
-NO_FP_CONTRACT static float dot_ref(const int8_t *w, const float *ws, const int8_t *x, const float *xs, int k, int gs, int gemm) {
+NO_FP_CONTRACT static float dot_ref(const int8_t *w, const float *ws, const int8_t *x, const float *xs, int k, int gs) {
     float val = 0;
     for (int g = 0; g < k / gs; g++) {
         int32_t isum = 0;
         for (int j = 0; j < gs; j++) isum += (int32_t)w[g * gs + j] * x[g * gs + j];
+        // one non-FMA chain on every target; volatile intermediates keep the reference's roundings explicit
         float sc = ws[g] * xs[g];
-#ifdef __haswell__
-        if (!gemm) { // the single-row generic dot is FMA there; dot_q8_x4 is not
-            val = fmaf(sc, (float)isum, val);
-            continue;
-        }
-#endif
-        { // explicit intermediate roundings, independent of GCC's scheduling
-            volatile float p = sc * (float)isum;
-            volatile float v = val + p;
-            val = v;
-        }
+        volatile float p = sc * (float)isum;
+        volatile float v = val + p;
+        val = v;
     }
     return val;
 }
@@ -61,7 +54,7 @@ static int test(int d, int k, int gs, int extreme) {
         q8a_gemv_rows(out, x, xs, NULL, pk, k, gs, rb, rb + 1);
         for (int r = 0; r < 16; r++) {
             int row = 16 * rb + r;
-            float ref = dot_ref(q + (size_t)row * k, s + (size_t)row * ng, x, xs, k, gs, 0);
+            float ref = dot_ref(q + (size_t)row * k, s + (size_t)row * ng, x, xs, k, gs);
             if (memcmp(&ref, out + row, 4)) {
                 printf("FAIL gemv d=%d k=%d gs=%d row=%d (%a != %a)\n", d, k, gs, row, out[row], ref);
                 fail = 1;
@@ -89,7 +82,7 @@ static int test(int d, int k, int gs, int extreme) {
         free(xp); free(xsp);
         for (int b = 0; b < nb; b++)
             for (int r = 0; r < d; r++) {
-                float v = dot_ref(q + (size_t)r * k, s + (size_t)r * ng, x + (size_t)b * k, xs + (size_t)b * ng, k, gs, 1);
+                float v = dot_ref(q + (size_t)r * k, s + (size_t)r * ng, x + (size_t)b * k, xs + (size_t)b * ng, k, gs);
                 if (memcmp(&v, out + b * d + r, 4)) {
                     printf("FAIL gemm d=%d k=%d gs=%d nb=%d row=%d (%a != %a)\n", d, k, gs, nb, r, out[b * d + r], v);
                     fail = 1;

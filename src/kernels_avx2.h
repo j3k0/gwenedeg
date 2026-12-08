@@ -84,16 +84,6 @@ Q8A_EXACT static inline __m256 q8a_fold(__m256 acc, __m256 ws, float xs, __m256i
     return _mm256_add_ps(acc, p);
 }
 
-Q8A_EXACT static inline __m256 q8a_fold_gv(__m256 acc, __m256 ws, float xs, __m256i isum) {
-    // GCC contracts the single-row generic dot on Haswell, but not dot_q8_x4 or on znver2/3.
-#ifdef __haswell__
-    __m256 sc = _mm256_mul_ps(ws, _mm256_set1_ps(xs));
-    return _mm256_fmadd_ps(sc, _mm256_cvtepi32_ps(isum), acc);
-#else
-    return q8a_fold(acc, ws, xs, isum);
-#endif
-}
-
 static inline __attribute__((always_inline)) void q8a_tile(const int RB, const int C, const int GSZ,
                                                           const uint8_t *wp, size_t bstride, int ng,
                                                           const int8_t *x, size_t ldx, const float *xs, size_t ldxs,
@@ -183,7 +173,7 @@ static inline __attribute__((always_inline)) void q8a_gemv_blocks(const int GSZ,
                 a = _mm256_add_epi32(a, q8a_step(_mm256_loadu_si256((const __m256i *)(wg + st * 32)),
                                                   xq + (size_t)g * GSZ + 4 * st));
             __m256 ws = _mm256_load_ps((const float *)(wg + Q8A_ROWS * GSZ));
-            f = q8a_fold_gv(f, ws, xs[g], a);
+            f = q8a_fold(f, ws, xs[g], a);
         }
         _mm256_storeu_ps(out + (size_t)rb * Q8A_ROWS, f);
     }

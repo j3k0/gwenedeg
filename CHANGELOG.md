@@ -49,6 +49,9 @@ table, labelled with its release). Measurements and setups behind a figure are l
     with runtime CPU dispatch (`memfd_create` + `fexecve`).
   - Multi-stage `Dockerfile` (`gwenedeg` and `--target meta` `gwenedeg-meta`) + [docs/docker.md](docs/docker.md).
   - Global `--kv-disk-max` eviction across sibling model directories and `context_length` / `max_model_len` on `/v1/models`.
+- **Q8_0 exactness across targets:** one non-FMA fold for Q8A GEMV and GEMM; generic `dot_q8` /
+  `dot_q8_x4` are contraction-free and spell out the same `(ws * xs) * isum` association. This keeps decode and
+  batched passes bit-identical on Haswell as well as Zen; Haswell's generic-dot FMA no longer changes output by path.
 - **AVX2 Q8_0 kernels (`src/kernels_avx2.h`, `q8-avx2-test`):** Q8_0 GEMV / batched GEMM on
   AVX2 + FMA hosts (Zen 2 / Zen 3), the same packed bytes as q / s, interleaved 8 rows per YMM.
   On a 4-thread znver3 build, `Qwen3-0.6B Q8_0` prefill improves from ~119 to ~213 tok/s

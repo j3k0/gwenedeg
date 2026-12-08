@@ -85,17 +85,20 @@ static int type_row_bytes(uint32_t type, uint64_t ne0, uint64_t *rb_out) {
 }
 
 static int should_convert(const char *name, uint64_t nlen, uint32_t n_dims,
-                          const uint64_t ne[4], uint32_t type, int keep_high_prec) {
-    if (n_dims != 2 && n_dims != 3) return 0;
+                          const uint64_t ne[4], uint32_t type, int mode) {
+    /* mode: 0 = --all, 1 = --keep-high-prec (default), 2 = --moe-only (3D MoE experts only, ideal for Q8_0 -> Q4T-v1) */
+    if (mode == 2) {
+        if (n_dims != 3) return 0;
+    } else {
+        if (n_dims != 2 && n_dims != 3) return 0;
+    }
     if ((ne[0] % 64) != 0) return 0;
     /* Only convert quantized types (leave F32/F16/BF16/I32/Q4T untouched) */
     int is_q = (type == GGML_Q4_0 || type == GGML_Q4_1 || type == GGML_Q5_0 || type == GGML_Q5_1 ||
                 type == GGML_Q8_0 || (type >= GGML_Q2_K && type <= GGML_Q6_K) || iq_type((int)type));
     if (!is_q) return 0;
-    /* By default (--keep-high-prec), preserve >4-bit tensors (Q8_0/Q6_K/Q5_K/Q5_0/Q5_1) verbatim
-       to retain ~0.999+ logit cosine and full MTP acceptance while converting all 2-4 bit MoE/trunk weights. */
-    if (keep_high_prec && (type == GGML_Q8_0 || type == GGML_Q6_K || type == GGML_Q5_K ||
-                           type == GGML_Q5_0 || type == GGML_Q5_1))
+    if (mode == 1 && (type == GGML_Q8_0 || type == GGML_Q6_K || type == GGML_Q5_K ||
+                      type == GGML_Q5_0 || type == GGML_Q5_1))
         return 0;
 
     /* Keep embeddings and output head verbatim (row-indexed lookup / full logit precision) */
@@ -243,11 +246,93 @@ static void quant_row_fp32_lut(const float *y, int k, const int8_t lut[16],
     }
 }
 
+/* Fit a per-tensor optimal 16-entry int8 Lloyd-Max LUT on up to 65536 group-normalized samples. */
+static void fit_lloyd_max_lut(uint32_t type, const uint8_t *src, size_t rb,
+                              int d, int k, uint64_t n_slices, int8_t out_lut[16]) {
+    enum { MAX_SAMPLES = 65536 };
+    float *samp = (float *)malloc(MAX_SAMPLES * sizeof(float));
+    float *ybuf = (float *)malloc((size_t)k * sizeof(float));
+    if (!samp || !ybuf) {
+        free(samp); free(ybuf);
+        memcpy(out_lut, q4t_default_lut, 16);
+        return;
+    }
+    int nsamp = 0;
+    uint64_t total_rows = (uint64_t)d * n_slices;
+    int ng = k / 32;
+    uint64_t want_rows = (uint64_t)(MAX_SAMPLES / (k > 0 ? k : 1)) + 1;
+    uint64_t step = total_rows / (want_rows > 0 ? want_rows : 1);
+    if (step < 1) step = 1;
+    for (uint64_t row_idx = 0; row_idx < total_rows && nsamp < MAX_SAMPLES; row_idx += step) {
+        dequant_any_row(type, src + row_idx * rb, k, ybuf);
+        for (int g = 0; g < ng && nsamp < MAX_SAMPLES; g++) {
+            const float *yg = ybuf + (size_t)g * 32;
+            float amax = 0.0f;
+            for (int j = 0; j < 32; j++) {
+                float a = fabsf(yg[j]);
+                if (a > amax) amax = a;
+            }
+            if (amax <= 1e-12f) continue;
+            float sc = 127.0f / amax;
+            for (int j = 0; j < 32 && nsamp < MAX_SAMPLES; j++)
+                samp[nsamp++] = yg[j] * sc;
+        }
+    }
+    free(ybuf);
+    if (nsamp < 256) {
+        free(samp);
+        memcpy(out_lut, q4t_default_lut, 16);
+        return;
+    }
+    float c[16];
+    for (int i = 0; i < 16; i++) c[i] = (float)q4t_default_lut[i];
+    for (int it = 0; it < 12; it++) {
+        float mids[15];
+        for (int i = 0; i < 15; i++) mids[i] = 0.5f * (c[i] + c[i + 1]);
+        double sum[16] = { 0 };
+        int cnt[16] = { 0 };
+        for (int s = 0; s < nsamp; s++) {
+            float v = samp[s];
+            int lo = 0, hi = 15;
+            while (lo < hi) {
+                int mid = (lo + hi) >> 1;
+                if (v > mids[mid]) lo = mid + 1;
+                else hi = mid;
+            }
+            sum[lo] += (double)v;
+            cnt[lo]++;
+        }
+        for (int i = 0; i < 16; i++)
+            if (cnt[i] > 0) c[i] = (float)(sum[i] / (double)cnt[i]);
+    }
+    free(samp);
+    /* Rescale so max(|c|) == 127, round to strictly increasing int8 in [-127, 127] */
+    float cm = 0.0f;
+    for (int i = 0; i < 16; i++) if (fabsf(c[i]) > cm) cm = fabsf(c[i]);
+    float sc = cm > 1e-6f ? (127.0f / cm) : 1.0f;
+    int vals[16];
+    for (int i = 0; i < 16; i++) {
+        int v = (int)lroundf(c[i] * sc);
+        if (v < -127) v = -127;
+        if (v > 127)  v = 127;
+        vals[i] = v;
+    }
+    for (int i = 1; i < 16; i++)
+        if (vals[i] <= vals[i - 1]) vals[i] = vals[i - 1] + 1;
+    if (vals[15] > 127) {
+        vals[15] = 127;
+        for (int i = 14; i >= 0; i--)
+            if (vals[i] >= vals[i + 1]) vals[i] = vals[i + 1] - 1;
+    }
+    for (int i = 0; i < 16; i++) out_lut[i] = (int8_t)vals[i];
+}
+
 /* Convert one 2D slice [d, k] of `type` into a Q4T buffer `dst` (size = q4t_tensor_bytes(d, k)). */
 static void convert_slice_to_q4t(uint32_t type, const uint8_t *src, size_t rb,
-                                 int d, int k, uint8_t *dst) {
-    const int8_t *lut = (type == GGML_IQ3_XXS || type == GGML_IQ3_S) ? q4t_iq3xxs_lut : q4t_default_lut;
-    q4t_init_header(dst, d, k, (type == GGML_IQ3_XXS || type == GGML_IQ3_S) ? q4t_iq3xxs_lut : NULL);
+                                 int d, int k, const int8_t *custom_lut, uint8_t *dst) {
+    const int8_t *lut = custom_lut ? custom_lut
+                      : (type == GGML_IQ3_XXS || type == GGML_IQ3_S) ? q4t_iq3xxs_lut : q4t_default_lut;
+    q4t_init_header(dst, d, k, lut);
 
     int ng = k / 32;
     #pragma omp parallel for schedule(static) if (d >= 64)
@@ -368,16 +453,19 @@ static void write_zeros(FILE *f, size_t n) {
 }
 
 int main(int argc, char **argv) {
-    int keep_high_prec = 1;
+    int mode = 1; /* 0 = --all, 1 = --keep-high-prec, 2 = --moe-only */
+    int use_lloyd = 1;
     const char *in_path = NULL, *out_path = NULL;
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--all") == 0) { keep_high_prec = 0; continue; }
-        if (strcmp(argv[i], "--keep-high-prec") == 0) { keep_high_prec = 1; continue; }
+        if (strcmp(argv[i], "--all") == 0) { mode = 0; continue; }
+        if (strcmp(argv[i], "--keep-high-prec") == 0) { mode = 1; continue; }
+        if (strcmp(argv[i], "--moe-only") == 0) { mode = 2; continue; }
+        if (strcmp(argv[i], "--no-lloyd") == 0) { use_lloyd = 0; continue; }
         if (!in_path) in_path = argv[i];
         else if (!out_path) out_path = argv[i];
     }
     if (!in_path || !out_path) {
-        fprintf(stderr, "Usage: %s [--keep-high-prec|--all] <input.gguf> <output.q4t.gguf>\n", argv[0]);
+        fprintf(stderr, "Usage: %s [--keep-high-prec|--moe-only|--all] [--no-lloyd] <input.gguf> <output.q4t.gguf>\n", argv[0]);
         return 1;
     }
     double t_start = now_sec();
@@ -451,7 +539,7 @@ int main(int argc, char **argv) {
         }
         ts[i].in_rb = rb;
         ts[i].in_size = rb * ts[i].ne[1] * ts[i].ne[2] * ts[i].ne[3];
-        ts[i].convert = should_convert(ts[i].name, ts[i].name_len, ts[i].n_dims, ts[i].ne, ts[i].in_type, keep_high_prec);
+        ts[i].convert = should_convert(ts[i].name, ts[i].name_len, ts[i].n_dims, ts[i].ne, ts[i].in_type, mode);
         if (ts[i].convert) {
             ts[i].out_type = GGML_Q4T;
             uint64_t slice_sz = q4t_tensor_bytes((int)ts[i].ne[1], (int)ts[i].ne[0]);
@@ -546,13 +634,21 @@ int main(int argc, char **argv) {
             size_t slice_in = (size_t)ts[i].in_rb * (size_t)d;
             size_t slice_out = q4t_tensor_bytes(d, k);
 
+            int8_t fitted_lut[16];
+            const int8_t *lut_ptr = NULL;
+            if (use_lloyd && ts[i].in_type != GGML_IQ4_NL && ts[i].in_type != GGML_IQ4_XS &&
+                ts[i].in_type != GGML_IQ3_XXS && ts[i].in_type != GGML_IQ3_S) {
+                fit_lloyd_max_lut(ts[i].in_type, src, (size_t)ts[i].in_rb, d, k, (uint64_t)n_exp, fitted_lut);
+                lut_ptr = fitted_lut;
+            }
+
             if (n_exp == 1) {
                 if (slice_out > buf_cap) {
                     free(q4t_buf);
                     buf_cap = (slice_out + 63) & ~(size_t)63;
                     q4t_buf = (uint8_t *)aligned_alloc(64, buf_cap);
                 }
-                convert_slice_to_q4t(ts[i].in_type, src, (size_t)ts[i].in_rb, d, k, q4t_buf);
+                convert_slice_to_q4t(ts[i].in_type, src, (size_t)ts[i].in_rb, d, k, lut_ptr, q4t_buf);
                 write_all(out, q4t_buf, slice_out);
             } else {
                 /* 3D MoE tensor: convert in chunks of up to 32 experts in parallel to bound RAM */
@@ -569,7 +665,7 @@ int main(int argc, char **argv) {
                     for (int ei = 0; ei < en; ei++) {
                         int e = e0 + ei;
                         convert_slice_to_q4t(ts[i].in_type, src + (size_t)e * slice_in,
-                                             (size_t)ts[i].in_rb, d, k,
+                                             (size_t)ts[i].in_rb, d, k, lut_ptr,
                                              q4t_buf + (size_t)ei * slice_out);
                     }
                     write_all(out, q4t_buf, (size_t)en * slice_out);

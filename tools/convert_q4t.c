@@ -85,13 +85,18 @@ static int type_row_bytes(uint32_t type, uint64_t ne0, uint64_t *rb_out) {
 }
 
 static int should_convert(const char *name, uint64_t nlen, uint32_t n_dims,
-                          const uint64_t ne[4], uint32_t type) {
+                          const uint64_t ne[4], uint32_t type, int keep_high_prec) {
     if (n_dims != 2 && n_dims != 3) return 0;
     if ((ne[0] % 64) != 0) return 0;
     /* Only convert quantized types (leave F32/F16/BF16/I32/Q4T untouched) */
     int is_q = (type == GGML_Q4_0 || type == GGML_Q4_1 || type == GGML_Q5_0 || type == GGML_Q5_1 ||
                 type == GGML_Q8_0 || (type >= GGML_Q2_K && type <= GGML_Q6_K) || iq_type((int)type));
     if (!is_q) return 0;
+    /* By default (--keep-high-prec), preserve >4-bit tensors (Q8_0/Q6_K/Q5_K/Q5_0/Q5_1) verbatim
+       to retain ~0.999+ logit cosine and full MTP acceptance while converting all 2-4 bit MoE/trunk weights. */
+    if (keep_high_prec && (type == GGML_Q8_0 || type == GGML_Q6_K || type == GGML_Q5_K ||
+                           type == GGML_Q5_0 || type == GGML_Q5_1))
+        return 0;
 
     /* Keep embeddings and output head verbatim (row-indexed lookup / full logit precision) */
     char nbuf[256];
@@ -363,12 +368,18 @@ static void write_zeros(FILE *f, size_t n) {
 }
 
 int main(int argc, char **argv) {
-    if (argc < 3) {
-        fprintf(stderr, "Usage: %s <input.gguf> <output.q4t.gguf>\n", argv[0]);
+    int keep_high_prec = 1;
+    const char *in_path = NULL, *out_path = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--all") == 0) { keep_high_prec = 0; continue; }
+        if (strcmp(argv[i], "--keep-high-prec") == 0) { keep_high_prec = 1; continue; }
+        if (!in_path) in_path = argv[i];
+        else if (!out_path) out_path = argv[i];
+    }
+    if (!in_path || !out_path) {
+        fprintf(stderr, "Usage: %s [--keep-high-prec|--all] <input.gguf> <output.q4t.gguf>\n", argv[0]);
         return 1;
     }
-    const char *in_path = argv[1];
-    const char *out_path = argv[2];
     double t_start = now_sec();
 
     int fd = open(in_path, O_RDONLY);
@@ -440,7 +451,7 @@ int main(int argc, char **argv) {
         }
         ts[i].in_rb = rb;
         ts[i].in_size = rb * ts[i].ne[1] * ts[i].ne[2] * ts[i].ne[3];
-        ts[i].convert = should_convert(ts[i].name, ts[i].name_len, ts[i].n_dims, ts[i].ne, ts[i].in_type);
+        ts[i].convert = should_convert(ts[i].name, ts[i].name_len, ts[i].n_dims, ts[i].ne, ts[i].in_type, keep_high_prec);
         if (ts[i].convert) {
             ts[i].out_type = GGML_Q4T;
             uint64_t slice_sz = q4t_tensor_bytes((int)ts[i].ne[1], (int)ts[i].ne[0]);

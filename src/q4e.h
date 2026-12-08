@@ -356,6 +356,32 @@ static inline __m512 q4e_sigmoid_v16(__m512 x) {
     const __m512 one = _mm512_set1_ps(1.0f);
     return _mm512_div_ps(one, _mm512_add_ps(one, q4e_expf_v16(_mm512_sub_ps(_mm512_setzero_ps(), x))));
 }
+#elif defined(__AVX2__) && defined(__FMA__)
+static inline __m256 q4e_expf_v8(__m256 x) {
+    const __m256 lo = _mm256_set1_ps(-80.0f), hi = _mm256_set1_ps(80.0f);
+    x = _mm256_max_ps(lo, _mm256_min_ps(hi, x));
+    const __m256 log2e = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 ln2_hi = _mm256_set1_ps(0.693145751953125f);
+    const __m256 ln2_lo = _mm256_set1_ps(1.428606765330187045e-6f);
+    __m256 n = _mm256_round_ps(_mm256_mul_ps(x, log2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r = _mm256_fnmadd_ps(n, ln2_hi, x);
+    r = _mm256_fnmadd_ps(n, ln2_lo, r);
+    __m256 p = _mm256_set1_ps(1.9875691500e-4f);
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.3981999507e-3f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(8.3334519073e-3f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(4.1665795894e-2f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.6666665459e-1f));
+    p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(5.0000001201e-1f));
+    p = _mm256_fmadd_ps(p, _mm256_mul_ps(r, r), _mm256_add_ps(r, _mm256_set1_ps(1.0f)));
+    __m256i ni = _mm256_cvtps_epi32(n);
+    __m256 pow2n = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(ni, _mm256_set1_epi32(127)), 23));
+    return _mm256_mul_ps(p, pow2n);
+}
+
+static inline __m256 q4e_sigmoid_v8(__m256 x) {
+    const __m256 one = _mm256_set1_ps(1.0f);
+    return _mm256_div_ps(one, _mm256_add_ps(one, q4e_expf_v8(_mm256_sub_ps(_mm256_setzero_ps(), x))));
+}
 #endif
 
 static inline void q4e_hc_mix_row(const float *xnb, const float *gtb, float *out, int D, int hc, float inv_hc) {
@@ -369,6 +395,16 @@ static inline void q4e_hc_mix_row(const float *xnb, const float *gtb, float *out
             sum = _mm512_fmadd_ps(_mm512_loadu_ps(xnb + idx), q4e_sigmoid_v16(_mm512_loadu_ps(gtb + idx)), sum);
         }
         _mm512_storeu_ps(out + i, _mm512_mul_ps(sum, vinv));
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
+    __m256 vinv = _mm256_set1_ps(inv_hc);
+    for (; i + 8 <= D; i += 8) {
+        __m256 sum = _mm256_setzero_ps();
+        for (int st = 0; st < hc; st++) {
+            size_t idx = (size_t)st * D + i;
+            sum = _mm256_fmadd_ps(_mm256_loadu_ps(xnb + idx), q4e_sigmoid_v8(_mm256_loadu_ps(gtb + idx)), sum);
+        }
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(sum, vinv));
     }
 #endif
     for (; i < D; i++) {
@@ -388,6 +424,12 @@ static inline void q4e_silu_mul_row(const float *g, const float *u, float *ho, i
         __m512 vg = _mm512_loadu_ps(g + j);
         __m512 vu = _mm512_loadu_ps(u + j);
         _mm512_storeu_ps(ho + j, _mm512_mul_ps(_mm512_mul_ps(vg, q4e_sigmoid_v16(vg)), vu));
+    }
+#elif defined(__AVX2__) && defined(__FMA__)
+    for (; j + 8 <= n; j += 8) {
+        __m256 vg = _mm256_loadu_ps(g + j);
+        __m256 vu = _mm256_loadu_ps(u + j);
+        _mm256_storeu_ps(ho + j, _mm256_mul_ps(_mm256_mul_ps(vg, q4e_sigmoid_v8(vg)), vu));
     }
 #endif
     for (; j < n; j++) ho[j] = q4e_silu(g[j]) * u[j];
@@ -804,6 +846,17 @@ static inline void q4e_att_dense_block(const float *qh, const float *kf, const f
             vsc = _mm512_fmadd_ps(_mm512_set1_ps(qh[d]), _mm512_loadu_ps(kbp + (size_t)d * ATT_T), vsc);
         vsc = _mm512_mul_ps(vsc, _mm512_set1_ps(scale));
         _mm512_storeu_ps(sc_arr, vsc);
+#elif defined(__AVX2__) && defined(__FMA__)
+        __m256 vsc0 = _mm256_setzero_ps(), vsc1 = _mm256_setzero_ps();
+        for (int d = 0; d < hd; d++) {
+            __m256 vq = _mm256_set1_ps(qh[d]);
+            const float *kd = kbp + (size_t)d * ATT_T;
+            vsc0 = _mm256_fmadd_ps(vq, _mm256_loadu_ps(kd), vsc0);
+            vsc1 = _mm256_fmadd_ps(vq, _mm256_loadu_ps(kd + 8), vsc1);
+        }
+        __m256 vs = _mm256_set1_ps(scale);
+        _mm256_storeu_ps(sc_arr, _mm256_mul_ps(vsc0, vs));
+        _mm256_storeu_ps(sc_arr + 8, _mm256_mul_ps(vsc1, vs));
 #else
         for (int j = 0; j < nt; j++) {
             float sc = 0.0f;
@@ -823,6 +876,18 @@ static inline void q4e_att_dense_block(const float *qh, const float *kf, const f
             _mm512_storeu_ps(p_arr, vp);
             l_add = _mm512_reduce_add_ps(vp);
         } else
+#elif defined(__AVX2__) && defined(__FMA__)
+        if (nt == ATT_T) {
+            __m256 vnm = _mm256_set1_ps(nm);
+            __m256 vp0 = q4e_expf_v8(_mm256_sub_ps(_mm256_loadu_ps(sc_arr), vnm));
+            __m256 vp1 = q4e_expf_v8(_mm256_sub_ps(_mm256_loadu_ps(sc_arr + 8), vnm));
+            _mm256_storeu_ps(p_arr, vp0);
+            _mm256_storeu_ps(p_arr + 8, vp1);
+            __m256 vs8 = _mm256_add_ps(vp0, vp1);
+            __m128 vs4 = _mm_add_ps(_mm256_castps256_ps128(vs8), _mm256_extractf128_ps(vs8, 1));
+            __m128 vs2 = _mm_add_ps(vs4, _mm_movehl_ps(vs4, vs4));
+            l_add = _mm_cvtss_f32(_mm_add_ss(vs2, _mm_shuffle_ps(vs2, vs2, 1)));
+        } else
 #endif
         {
             for (int j = 0; j < nt; j++) {
@@ -841,6 +906,20 @@ static inline void q4e_att_dense_block(const float *qh, const float *kf, const f
             for (int j = 0; j < nt; j++)
                 va = _mm512_fmadd_ps(_mm512_set1_ps(p_arr[j]), _mm512_loadu_ps(vf + (size_t)(t0 + j) * hd + d), va);
             _mm512_storeu_ps(acc + d, va);
+        }
+        for (; d < hd; d++) {
+            float a = acc[d] * e_old;
+            for (int j = 0; j < nt; j++) a += p_arr[j] * vf[(size_t)(t0 + j) * hd + d];
+            acc[d] = a;
+        }
+#elif defined(__AVX2__) && defined(__FMA__)
+        __m256 ve = _mm256_set1_ps(e_old);
+        int d = 0;
+        for (; d + 8 <= hd; d += 8) {
+            __m256 va = _mm256_mul_ps(_mm256_loadu_ps(acc + d), ve);
+            for (int j = 0; j < nt; j++)
+                va = _mm256_fmadd_ps(_mm256_set1_ps(p_arr[j]), _mm256_loadu_ps(vf + (size_t)(t0 + j) * hd + d), va);
+            _mm256_storeu_ps(acc + d, va);
         }
         for (; d < hd; d++) {
             float a = acc[d] * e_old;

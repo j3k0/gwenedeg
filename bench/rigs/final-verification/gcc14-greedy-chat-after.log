@@ -1,0 +1,28 @@
+test processes: at most 4 at a time (GWENEDEG_TEST_PROCS)
+== greedy
+PASS  greedy/chat  avx2-gcc13
+PASS  greedy/chat_thinking  avx2-gcc13
+PASS  greedy/chat_system  avx2-gcc13
+PASS  greedy/generate  avx2-gcc13
+PASS  greedy/generate@b5  avx2-gcc13
+PASS  greedy/gguf_chat  avx2-gcc13
+PASS  greedy/gguf_generate  avx2-gcc13
+PASS  greedy/q4_chat  avx2-gcc13
+PASS  greedy/q4_generate  avx2-gcc13
+PASS  greedy/f32_generate  avx2-gcc13
+PASS  greedy/bf16_generate  avx2-gcc13
+PASS  greedy/seeded_chunks  chat -t 0.8 -s 42, -b 1/5: identical
+PASS  greedy/seeded_chat  chat -t 0.8 -p 0.9 -s 42; avx2-gcc13
+PASS  greedy/seeded_generate  generate -t 1.5 -p 0.95 -s 7; avx2-gcc13
+   (10.6 s)
+== chat
+PASS  chat/multiturn_golden  3 turns
+PASS  chat/multiturn_memory  turn 2 reply 'Hello! Your name is Ada, and your favorite color is green. 😊'
+PASS  chat/multiturn  3 turns, 3 in the cache, 122 tokens, 60 sampled positions: logits bit-identical to -m logits on the whole conversation
+PASS  chat/thinking  2 turns, 2 in the cache, 266 tokens, 233 sampled positions: logits bit-identical to -m logits on the whole conversation
+PASS  chat/context_full  6 turns, 3 in the cache, 92 tokens, 19 sampled positions: logits bit-identical to -m logits on the whole conversation
+PASS  chat/long_context  1 turns, 1 in the cache, 411 tokens, 12 sampled positions: logits bit-identical to -m logits on the whole conversation
+PASS  chat/long_context_generic  generic build (4 threads): cache ids and sampled logits bit-identical
+   (21.3 s)
+
+Summary: 21 passed, 0 failed, 0 xfail, 0 xpass, 32.2 s (OMP_NUM_THREADS=6)

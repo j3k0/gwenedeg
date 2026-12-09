@@ -1,0 +1,40 @@
+{
+ "git_rev": "87272e1b95d8",
+ "target": "znver2",
+ "threads": 6,
+ "gcc13": {
+  "passed": 1932,
+  "failed": 4,
+  "failures": [
+   "server/admit_qwen35/admit/no_max_tokens_waits",
+   "server/admit_chunk_qwen3/admit_chunk/swap_prefill_draft_save",
+   "server/admit_chunk_qwen3/admit_chunk/swap_prefill_draft_load",
+   "spec_server/mtp_generic/server/start"
+  ]
+ },
+ "gcc14_before_reference_corpus": {
+  "passed": 1923,
+  "failed": 13,
+  "failures": [
+   "greedy/chat_thinking",
+   "greedy/chat_system",
+   "greedy/generate",
+   "greedy/generate@b5",
+   "greedy/gguf_generate",
+   "greedy/f32_generate",
+   "greedy/seeded_chat",
+   "greedy/seeded_generate",
+   "chat/multiturn_golden",
+   "server/admit_chunk_qwen3/admit_chunk/cancel_swapped",
+   "server/admit_chunk_qwen3/admit_chunk/swap_prefill_draft_save",
+   "server/admit_chunk_qwen3/admit_chunk/swap_prefill_draft_load",
+   "spec_server/mtp_generic/server/start"
+  ]
+ },
+ "isolated": {
+  "mtp_generic": "13/13",
+  "qwen3_admit_chunk": "23/23",
+  "qwen35_admit": "15/15"
+ },
+ "gcc14_greedy_chat_after_reference_corpus": "21/21"
+}

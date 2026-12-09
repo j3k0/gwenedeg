@@ -1,0 +1,26 @@
+{
+ "no_key_status": 401,
+ "parallel2": true,
+ "parallel2_running_at_admission": [
+  1,
+  2
+ ],
+ "parallel2_decode_overlap_s": 12.14,
+ "parallel2_gen_tokens": [
+  64,
+  64
+ ],
+ "parallel2_same_as_alone": true,
+ "prefix_reuse_cache_n": 740,
+ "prefix_reuse_same_answer": true,
+ "stream_chunks": 34,
+ "stream_done": true,
+ "tool_call": true,
+ "kv_disk_files": 13,
+ "kv_disk_restore_cache_n": 740,
+ "kv_disk_restore_same_answer": true,
+ "kv_disk_restore_same_as_cached": true,
+ "ok_features": true,
+ "bit_exact_across_batch_shapes": true,
+ "ok": true
+}

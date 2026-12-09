@@ -6,6 +6,7 @@
 #include "internal.h"
 #include "inkling_model.h" // Inkling-2 (arch inkling2_loop): the ink_* loader below
 #include "q4e_model.h"     // Qwen3.8-Flash-Next (arch qwen4exp): the q4e_* loader below
+#include "q4t_kern.h"      // Q4T header validation at load
 #define Q4E_REPACK_PACK_ONLY
 #include "q4e_repack.h"    // lossless 16-row VNNI-tiled repackers for qwen4exp (--repack)
 #undef Q4E_REPACK_PACK_ONLY
@@ -850,6 +851,14 @@ static int q4e_mat_opt(RqModel *m, QuantizedTensor *dst, const char *name, int d
         gguf_fail(g, msg, name);
     }
     if (t->size == UINT64_MAX) gguf_fail(g, "tensor %s: rows are not a whole number of blocks", name);
+    if (t->type == GGML_Q4T) {
+        if (!strcmp(name, "token_embd.weight"))
+            gguf_fail(g, "tensor %s: Q4T is not supported for embeddings", name);
+        size_t slice = q4t_tensor_bytes(d, k);
+        for (int i = 0; i < (e ? e : 1); i++)
+            if (!q4t_header_ok(t->data + (size_t)i * slice, (uint32_t)d, (uint32_t)k))
+                gguf_fail(g, "tensor %s: invalid Q4T header (magic/version/shape/flags/LUT/reserved)", name);
+    }
     dst->b = t->data;
     dst->type = (int)t->type;
     return 1;
@@ -1035,6 +1044,7 @@ static void q4e_weights(RqModel *m, int copy) {
         const GgufTensor *pt = gguf_tensor(g, "per_layer_token_embd.weight");
         if (!pt || pt->n_dims != 2 || pt->ne[0] != (uint64_t)q->ple_head_dim || (int64_t)pt->ne[1] < q->ple_rows)
             gguf_fail(g, "tensor per_layer_token_embd.weight missing or wrong shape%s", NULL);
+        if (pt->type == GGML_Q4T) gguf_fail(g, "tensor per_layer_token_embd.weight: Q4T is not supported for embeddings%s", NULL);
         q->ple_rows = (int64_t)pt->ne[1];
         q->ple_embd.b = pt->data;
         q->ple_embd.type = (int)pt->type;

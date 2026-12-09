@@ -53,6 +53,9 @@ table, labelled with its release). Measurements and setups behind a figure are l
     with runtime CPU dispatch (`memfd_create` + `fexecve`).
   - Multi-stage `Dockerfile` (`gwenedeg` and `--target meta` `gwenedeg-meta`) + [docs/docker.md](docs/docker.md).
   - Global `--kv-disk-max` eviction across sibling model directories and `context_length` / `max_model_len` on `/v1/models`.
+- **Q4T loader hardening:** dequantization now takes the model's column count instead of trusting the file header;
+  every Q4T tensor / MoE expert header is validated at load (magic, version, shape, flags, LUT and reserved bytes),
+  and Q4T embeddings are rejected. An ASan/UBSan crafted-header regression runs in `make test`.
 - **Qwen4 dense-attention correctness:** the shared-KV dense QSA path keeps per-key online softmax
   (the 16-key tiled softmax changed real tool calls to `[]`). Tool calling, parallel-vs-alone, cached-prefix and
   KV-disk smoke checks pass on real Qwen4-35B-A3B AVX2 and AVX-512 (IQ3_XXS); prefill is ~13% slower than the

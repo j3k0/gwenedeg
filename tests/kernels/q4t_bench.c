@@ -220,7 +220,7 @@ static int run_correctness_tests(void) {
         float max_diff = 0.0f;
         for (int r = 0; r < m; r++) {
             iq_dequant_row(GGML_IQ4_NL, iq4nl + (size_t)r * rb, k, ref);
-            q4t_dequant_row(q4t, r, got);
+            q4t_dequant_row(q4t, r, k, got);
             for (int c = 0; c < k; c++) {
                 float d = fabsf(ref[c] - got[c]);
                 if (d > max_diff) max_diff = d;
@@ -298,7 +298,7 @@ static int run_correctness_tests(void) {
                 double sq_err = 0.0, sq_ref = 0.0;
                 int tn = nb < 4 ? nb : 4;
                 for (int r = 0; r < m; r++) {
-                    q4t_dequant_row(wbuf, r, wrow);
+                    q4t_dequant_row(wbuf, r, k, wrow);
                     for (int t = 0; t < tn; t++) {
                         double dot = 0.0;
                         const float *xt = x + (size_t)t * k;

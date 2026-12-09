@@ -227,11 +227,22 @@ static inline void q4t_pack_row_from_iq4_nl(uint8_t *buf, int r, int k, const ui
     q4t_pack_row_q4(buf, r, k, d_f16, idx);
 }
 
-/* Dequantize row r of a Q4T tensor to FP32 (for reference verification & embeddings). */
-static inline void q4t_dequant_row(const uint8_t *buf, int r, float *y) {
+/* Validate one tensor / expert-slice header against the model's shape. memcpy also permits an unaligned mapping. */
+static inline int q4t_header_ok(const uint8_t *buf, uint32_t nrows, uint32_t ncols) {
+    Q4tHeader H;
+    memcpy(&H, buf, sizeof(H));
+    if (H.magic[0] != Q4T_MAGIC_0 || H.magic[1] != Q4T_MAGIC_1 || H.magic[2] != Q4T_MAGIC_2 ||
+        H.magic[3] != Q4T_MAGIC_3 || H.version != Q4T_VERSION || H.nrows != nrows || H.ncols != ncols ||
+        (H.flags & ~Q4T_FLAG_CUSTOM_LUT)) return 0;
+    for (int i = 0; i < 16; i++) if (H.lut[i] < -127) return 0;
+    for (int i = 0; i < 32; i++) if (H.reserved[i]) return 0;
+    return 1;
+}
+
+/* Dequantize row r to exactly the caller's k floats. k comes from the model, never from the file header. */
+static inline void q4t_dequant_row(const uint8_t *buf, int r, int k, float *y) {
     const Q4tHeader *H = (const Q4tHeader *)buf;
     const Q4tTile *tiles = q4t_tiles(buf);
-    int k = (int)H->ncols;
     int kt_n = q4t_k_tiles(k);
     int mt = r / Q4T_TILE_M;
     int rm = r % Q4T_TILE_M;

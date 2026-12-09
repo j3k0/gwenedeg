@@ -35,7 +35,7 @@ scripts/download_models.py q8gguf            # Qwen3-0.6B Q8_0 (639 MB)
 
 - **Fast on Qwen4-35B-A3B.** Lossless 16-row VNNI/AVX2 tiled `--repack` for 11 GGUF quant formats plus our own **experimental `Q4T`** format (4.50 bpw, `GGML_Q4T = 200`; the on-disk format may change before v1.1, with 0 ms load-time repack and 1-instruction `vpshufb` unpack).
 - **Exact MTP speculative decoding.** Uses the model's built-in MTP head (`blk.40` on Qwen4, `blk.64` on Qwen3.8-27B), a draft model, or prompt lookup — output is bit-identical to plain decoding.
-- **Bit-exact determinism within one build.** Same logits regardless of thread count, prefill chunk size (`-b 1 == -b 7 == -b 64`), or batch composition. Different compilers, compiler versions, or ISAs can change the last bits; per-ISA/GCC test references live in `tests/golden/`.
+- **Bit-exact determinism within one build.** Same logits regardless of thread count, prefill chunk size (`-b 1 == -b 7 == -b 64`), or batch composition. Different compilers, compiler versions, ISAs, or libc/libm implementations can change the last bits; per-ISA/GCC test references live in `tests/golden/`.
 - **Small memory footprint.** 8-bit / 4-bit KV caches (`q8`, `q4`, `q4k4`), disk-backed KV persistence (`--kv-disk`), and SSD-paged Engram tables for Qwen4 (~1.5 GiB KV at 128K context).
 - **Zero-dependency server.** OpenAI-compatible `/v1/chat/completions` with streaming, continuous batching, prefix reuse, tool calls, constrained JSON decoding, and memory-aware admission.
 

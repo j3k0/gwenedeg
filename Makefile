@@ -33,7 +33,7 @@ HDR = $(wildcard src/*.h)
 Q8  = models/Qwen3-0.6B-q8.bin
 B   = build
 
-.PHONY: all debug generic portable clean test test-isa test-vnni test-cc-major test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq3s-avx2-test q8-avx2-test q4f16-test q4e-simd-test iq-gemm-test iq64-test moe-test moe-bench ink-moe-test v4h-bench flat-bench api-test tools-test ink-chat-test ink-load-test ink-parse-test ink-serve-check ink-api-test ink-shape-test bench-batch bench-verify long-ctx bench-long bench-mtp ink-bench spec-sweep teacher-force mem-probe bf16dp-test FORCE
+.PHONY: all debug generic portable clean test test-isa test-vnni test-cc-major test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq3s-avx2-test q8-avx2-test q4f16-test q4t-security-test q4e-simd-test iq-gemm-test iq64-test moe-test moe-bench ink-moe-test v4h-bench flat-bench api-test tools-test ink-chat-test ink-load-test ink-parse-test ink-serve-check ink-api-test ink-shape-test bench-batch bench-verify long-ctx bench-long bench-mtp ink-bench spec-sweep teacher-force mem-probe bf16dp-test FORCE
 
 all: gwenedeg
 
@@ -287,6 +287,12 @@ $(B)/q4t_bench_avx2: tests/kernels/q4t_bench.c src/q4t_kern.h src/q4e_kern.h src
 q4t-test: $(B)/q4t_bench_avx512 $(B)/q4t_bench_avx2
 	$(B)/q4t_bench_avx512 --test
 	$(B)/q4t_bench_avx2 --test
+
+$(B)/q4t_security_test: tests/kernels/q4t_security_test.c src/q4t_kern.h
+	@mkdir -p $(@D)
+	$(CC) -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer $(CPPFLAGS) $< $(LDLIBS) -o $@
+q4t-security-test: $(B)/q4t_security_test
+	ASAN_OPTIONS=detect_leaks=0 $(B)/q4t_security_test
 q4t-bench: $(B)/q4t_bench_avx512 $(B)/q4t_bench_avx2
 	$(B)/q4t_bench_avx512 --bench
 	$(B)/q4t_bench_avx2 --bench

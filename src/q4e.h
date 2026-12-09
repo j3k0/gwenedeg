@@ -666,7 +666,7 @@ static inline void q4e_mat_raw(int type, const uint8_t *wb, size_t rb, int k, co
     if (q4e_k_dispatch(type, wb, rb, k, x, ldx, out, ldo, nb, i0, i1)) return;
     if (type == GGML_Q4T) {
         for (int i = i0; i < i1; i++) {
-            q4t_dequant_row(wb, i, tmp);
+            q4t_dequant_row(wb, i, k, tmp);
             for (int t = 0; t < nb; t++)
                 out[(size_t)t * ldo + i] = rq_dot16(tmp, x + (size_t)t * ldx, k);
         }

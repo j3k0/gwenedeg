@@ -877,6 +877,12 @@ def test_kernels(a, res, tmp):
     if not any(os.path.exists(path) for path in avx2):
         print("      (AVX2 kernels skipped: no build/iq3s_avx2_test; make iq3s-avx2-test q8-avx2-test, x86-64)")
 
+    q4t_security = os.path.join(ROOT, "build", "q4t_security_test")
+    if os.path.exists(q4t_security):
+        p = subprocess.run([q4t_security], capture_output=True, env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0"))
+        res.report(p.returncode == 0, "kernels/q4t_security",
+                   (p.stdout + p.stderr).decode(errors="replace").strip()[-400:])
+
     for label, binary in [("native", "q4f16_test"), ("avx2", "q4f16_test_avx2"), ("generic", "q4f16_test_generic")]:
         path = os.path.join(ROOT, "build", binary)
         if not os.path.exists(path):

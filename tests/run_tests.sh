@@ -86,6 +86,7 @@ done
 set -- "${ARGS[@]+"${ARGS[@]}"}"
 if [[ $LONG == 1 ]]; then make -s -j8 long-ctx; fi
 TEST_ISA="${GWENEDEG_TEST_ISA:-$(make -s test-isa)}"
+export GWENEDEG_TEST_ISA="$TEST_ISA" # (server_test.py reads the ISA-specific timing / reasoning budgets)
 TEST_REF_SET="${GWENEDEG_TEST_REF_SET:-$TEST_ISA}"
 if [[ "$TEST_ISA" == avx2 && -z "${GWENEDEG_TEST_REF_SET:-}" ]]; then TEST_REF_SET="avx2-gcc$(make -s test-cc-major)"; fi
 exec "${PY[@]}" tests/check.py --gwenedeg "$GWENEDEG_BIN" --generic "${GWENEDEG_GENERIC:-}" --model "$MODEL" --gguf "$GGUF" --q4 "$Q4" \

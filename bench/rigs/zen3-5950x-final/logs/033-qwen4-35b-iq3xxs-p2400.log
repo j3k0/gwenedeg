@@ -1,0 +1,168 @@
+# 2026-12-09T17:07:53Z rc=0 39.5 s
+# OMP_NUM_THREADS=16 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf -c 8192 -n 16 -t 0 -r 0 -b 512 --page-cache keep -i /* runq serve's engine (serve.h): one thread runs every Job on one compute context, with continuous
+ * batching: each engine step is one rq_forward_batch pass over (a) the next token(s) of every decoding
+ * job (one row each; a constrained job's forced tokens ride along with its sampled one) and (b) prompt
+ * chunks of jobs being prefilled, within a token budget per pass (--chunk while other jobs decode, -b
+ * when none does); then rq_sample_batch with each job's sampler settings and token mask. Jobs join at
+ * the next step (FIFO admission, at most --parallel running) and leave when done, cancelled or failed;
+ * the connection threads only queue Jobs and read their output, so /health and queueing never wait on
+ * a pass.
+ *
+ * Bit-identity: a sequence's logits do not depend on the other rows of a pass, on the chunking or the
+ * thread count (runq.h), and each job has its own sequence (slot) with its own RNG, so a request gives
+ * the same output whatever it is batched with (tests/server_test.py, group batch).
+ *
+ * KV memory: a pool of sequences (slots, --slots, bounded by --kv-mem, each counted with its KV cache and, for
+ * Qwen3.5, its recurrent state and checkpoints: rq_seq_mem) of -c positions each (address space, touched as
+ * used). A running job owns one; idle ones keep their tokens as prefix caches. A new
+ * job takes the idle slot sharing the longest token prefix with its prompt if that is a real reuse
+ * (>= 32 tokens or half the prompt), truncates it to that prefix and prefills only the rest; if a busy
+ * slot (another running job) shares a longer prefix, it is copied (rq_seq_copy: the same bits) into the
+ * least recently used idle slot instead; if a job being prefilled will share a longer prefix than
+ * anything cached (e.g. LiteLLM's rubric for a burst of classifications), the new job waits until that
+ * part is prefilled and then copies it. Otherwise the least recently used idle slot is taken (LRU
+ * eviction). The whole prompt cached: its last token is prefilled again, for the logits. Slot affinity: an idle
+ * slot that would lose more tokens than it keeps (it shares only a prefix, e.g. the system prompt with a new
+ * session or with a compaction's next request) is not truncated: the prefix is copied into the least recently
+ * used other idle slot, so that the conversation it holds finds it whole at its next request.
+ *
+ * Disk tier (--kv-disk, below "the disk tier"): a slot whose tokens a job would discard is saved to a file first, and
+ * a prompt that continues a saved sequence further than any slot gets it loaded into a slot first (admit plans the
+ * I/O, the engine thread does it between passes without mu); the files outlive the process.
+ *
+ * Qwen3.5 / 3.8 (hybrid: the recurrent state cannot be rewound, a slot keeps only checkpointed lengths): each job
+ * asks for checkpoints where its conversation's next requests leave the cache (ck_plan_job, --checkpoints per slot,
+ * default 4): the prompt's assistant header (a reply sent back differently from what was generated: an empty
+ * reasoning re-tokenized, a stop string), the end of the system block (the system prompt and the tools: shared by
+ * every request of the agent, kept through a compaction), Qwen3.5's turn start (its template drops the turn's
+ * reasoning at the next user query) and the reply's end (ck_reply_end: a retry or a branch after the reply). The
+ * slot's other checkpoints are dropped first (rq_seq_checkpoint_drop), so the lowest-first replacement of new ones
+ * never takes these. An agent's next turn then prefills only its new tokens (scripts/replay_sessions.py).
+ *
+ * Generation, per job (as Step 9's one-job loop did it): the RNG is seeded per request and draws once
+ * per prompt token but the last, as the CLI's chat does for a first turn (rq_generate), however much of
+ * the prompt was cached: a seeded request gives the same text as `runq -m chat -s SEED` on the same
+ * single-turn conversation. Then sample / feed until an end token (not fed), max tokens, a stop string,
+ * the end of the context, a cancel (client gone), the deadline or the shutdown's grace period. With a
+ * json_schema constraint (constrain.c) the forced tokens are appended without a forward pass of their
+ * own: the initial ones go into the prompt's prefill, the ones after a decision are fed with the next
+ * pass (a segment of several rows), and the last run never if the output is then complete.
+ */
+#ifndef _WIN32
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <pthread.h>
+#include <time.h>
+#include <unistd.h>
+#include "serve.h"
+
+enum { R_PREFILL = 1, R_DECODE = 2 };
+
+typedef struct Run Run;
+
+typedef struct {
+    RqSeq *seq;
+    RqSeq *dseq;          // speculation: the draft model's sequence (follows seq's tokens; NULL: no draft model)
+    double used;          // last use (LRU)
+    Run *run;             // the running job on it, or NULL: idle (a prefix cache)
+    unsigned char *allow; // constrained decoding: the token mask (V bytes, all 0 between steps)
+    int *list;            // the allowed tokens set in allow
+    float *lcopy;         // logprobs: the raw logits of the step (sampling modifies them)
+    unsigned gen, dk_gen; // the disk tier: the contents' generation (+1 per job, per load), the last one saved (or
+                          // given up on, or loaded): gen != dk_gen means the disk has not seen these tokens
+} Slot;
+
+// the disk tier: a saved sequence, <id>.rqseq (+ <id>.draft.rqseq: the draft's, dlen positions, 0: none)
+typedef struct {
+    int id, dlen;
+    int *tok;             // its tokens (f.len)
+    RqSeqFile f;
+    long long bytes;      // both files
+    double used;          // last save / load / hit (rq_now's clock; the mtime's at the start)
+} DiskEnt;
+
+
+struct Engine {
+    RqModel *m;
+    RqCtx *c;
+    Slot *slot;
+    int nslot, parallel, maxb;
+    EngineOpts o;
+    RqSeqMem sm;          // the memory of one slot (rq_seq_mem: KV cache of ctx positions, recurrent state, checkpoints)
+    const char *mem_src;  // where the pool's budget came from (engine_describe)
+    ConVocab *vocab;
+    int V, eos, think_start, think_end, chat; // chat: the template variant (RQ_CHAT_*)
+    int hybrid;                               // Qwen3.5's linear layers: a copy keeps only a checkpointed length
+    int ckn;                                  // their checkpoints per slot (--checkpoints)
+    int t_im_start, t_system, t_user, t_assistant, t_nl, t_toolresp; // the chat tokens ck_plan_job looks for
+    Run **run;            // running jobs, in admission order
+    int nrun;
+    // per pass
+    RqSegment *seg;
+    Run **segrun;
+    float *logits;        // parallel x V
+    RqSeq **sseq;
+    RqSampling *scfg;
+    int *stok;
+    Run **srun;
+    // speculation (S8 / G7): the draft model and its context, the cost models, the guesses per pass at most (all jobs),
+    // the sampling rounds' rows, the draft passes' segments, the acceptance seen (server-wide: the model's guesses,
+    // the lookup's per match length; checked / accepted, decayed)
+    RqModel *dm;
+    RqCtx *dc;
+    int dhybrid;
+    RqSeqMem dsm;         // the memory of a slot's draft sequence
+    double spec_res;      // bytes kept out of the pool for the verify rows' transient checkpoints
+    RqPassCost tcost, dcost; // as the planner uses them: the calibrated ones (tcal, dcal) x the measured / predicted ratio
+    RqPassCost tcal, dcal;
+    double tlr, dlr;      // log of that ratio, a moving average over the passes (target, draft)
+    int gmax, dmaxb;
+    float *slg, *dlogits;
+    RqSegment *dseg;
+    Run **dsegrun;
+    struct Cand *cand;
+    double pm[2], pl[RQ_LOOKUP_LMAX + 1][2];
+    unsigned long long sp_passes, sp_rows, sp_guess[3], sp_acc[3], d_passes, d_rows;
+    double t_draft, t_cal;
+    int since_model;      // passes since the policy last chose the model for a job (its drafts are kept in sync while recent)
+    // the queue (shared with the connection threads, under mu)
+    pthread_t th;
+    int started;
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    Job **q;
+    int qn;
+    int running;          // nrun as published for /health
+    int stop;
+    double grace_until;
+    unsigned long long passes, rows;
+    // the disk tier (EngineOpts.kv_disk): the directory, its lock, the saved sequences, their bytes and the budget; the
+    // I/O admission planned (under mu: admit), done by the engine thread without mu (dk_run)
+    char *dk_dir;
+    int dk_lock, ndk, dk_cap, dk_next;
+    DiskEnt *dk;
+    long long dk_bytes;
+    double dk_max;
+    struct { int spill, slot, load, L; } plan; // (slots / entry id, -1: none)
+    unsigned long long dk_saves, dk_loads;
+    double dk_save_s, dk_load_s;
+    int *rv;              // --admit bound: the idle slots a reclaim may take (nslot)
+    double job_max;       // the lease of a -c job that speculates with the defaults (the startup's check)
+    // step 3's live budget: MemAvailable as last read (-1: none, then the static budget only), when; the test hook's file
+    // (RUNQ_TEST_MEMAVAILABLE: bytes, read at each use); the last warning; /health's snapshot (under mu)
+    double ma, ma_t, ma_warn, ma_res; // (ma_res: the slots' resident memory at that reading: mem_avail)
+    const char *ma_file;
+    int kcap;             // --admit bound, Qwen3.5 / 3.8: a request's guesses at most (engine_submit; the most one -c job holds)
+    Job *mwj;             // the job refused for memory in this step's admissions (NULL: none; only compared)
+    EngineMem pub;
+
+Summarize the code above in one sentence.
+--- stdout
+This is the header of `runq`'s server engine (`serve.h
+
+--- stderr
+
+[timing] prompt: 2587 tok in 37.601 s (68.8 tok/s) | generated: 16 tok in 1.508 s (10.6 tok/s)
+

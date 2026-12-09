@@ -1,0 +1,39 @@
+# 2026-12-09T17:03:38Z rc=0 15.8 s
+# OMP_NUM_THREADS=16 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -c 4096 -n 128 -t 0 -r 0 -b 512 --page-cache keep -i /* runq serve's engine (serve.h): one thread runs every Job on one compute context, with continuous
+ * batching: each engine step is one rq_forward_batch pass over (a) the next token(s) of every decoding
+ * job (one row each; a constrained job's forced tokens ride along with its sampled one) and (b) prompt
+ * chunks of jobs being prefilled, within a token budget per pass (--chunk while other jobs decode, -b
+ * when none does); then rq_sample_batch with each job's sampler settings and token mask. Jobs join at
+ * the next step (FIFO admission, at most --parallel running) and leave when done, cancelled or failed;
+ * the connection threads only queue Jobs and read their output, so /health and queueing never wait on
+ * a pass.
+ *
+ * Bit-identity: a sequence's logits do not depend on the other rows of a pass, on the chunking or the
+ * thread count (runq.h), and each job has its own sequence (slot) with its own RNG, so a request gives
+ * the same output whatever it is batched with (tests/server_test.py, group batch).
+ *
+ * KV memory: a pool of sequences (slots, --slots, bounded by --kv-mem, each counted with its KV cache and, for
+ * Qwen3.5, its recurrent state and checkpoints: rq_seq_mem) of -c positions each (address space, touched as
+ * used). A running job owns one; idle ones keep their tokens as prefix caches. A new
+ * job takes the idle slot sharing the longest token prefix with its prompt if that is a real reuse
+ * (>= 32 tokens or half the prompt), truncates it to that prefix and prefills only the rest; if a busy
+ * slot (another running job) shares a longer prefix, it is copied (rq_seq_copy: the same bits) into the
+ * least recently used idle slot instead; if a job being prefilled will share a longer prefix than
+ * anything cached (e.g. LiteLLM's rubric for a burst of classifications), the new job waits until that
+ * part is prefilled and then copies it. Otherwise the least recently used idle slot is taken (LRU
+
+Explain the code above in detail, part by part.
+--- stdout
+This code is a **header file comment block** (`serve.h`) for a high-performance, concurrent inference engine called **`runq`**. It describes the architecture of a system designed to serve Large Language Models (LLMs) efficiently using continuous batching and advanced KV cache management.
+
+Here is a detailed, part-by-part explanation of the logic and design decisions described in the text.
+
+### 1. Core Execution Model
+> *"...one thread runs every Job on one compute context, with continuous batching..."*
+
+*   **Single-Threaded Engine Loop:** Unlike systems that might use multiple threads for different requests, this engine
+
+--- stderr
+
+[timing] prompt: 504 tok in 4.869 s (103.5 tok/s) | generated: 128 tok in 10.563 s (12.1 tok/s)
+

@@ -1,0 +1,60 @@
+# 2026-12-09T15:59:51Z rc=0 826.5 s
+#  /usr/bin/python3 /root/gwenedeg/scripts/download_models.py 3.5-0.8b-q3km 3.5-0.8b-q4km 3.5-0.8b-q8 3.5-4b-q8 3.8-27b-iq3s-mtp 3.8-27b-q4km hf q4e-35b-iq3xxs q4e-35b-iq4xs q4km q8gguf
+--- stdout
+[3.5-0.8b-q3km] unsloth/Qwen3.5-0.8B-GGUF @ 6ab461498e2023f6e3c1baea90a8f0fe38ab64d0 -> /root/gwenedeg/models/Qwen3.5-0.8B-GGUF
+  fetch   Qwen3.5-0.8B-Q3_K_M.gguf (470.2 MB)
+  ok      Qwen3.5-0.8B-Q3_K_M.gguf
+[3.5-0.8b-q4km] unsloth/Qwen3.5-0.8B-GGUF @ 6ab461498e2023f6e3c1baea90a8f0fe38ab64d0 -> /root/gwenedeg/models/Qwen3.5-0.8B-GGUF
+  fetch   Qwen3.5-0.8B-Q4_K_M.gguf (532.5 MB)
+  ok      Qwen3.5-0.8B-Q4_K_M.gguf
+[3.5-0.8b-q8] unsloth/Qwen3.5-0.8B-GGUF @ 6ab461498e2023f6e3c1baea90a8f0fe38ab64d0 -> /root/gwenedeg/models/Qwen3.5-0.8B-GGUF
+  fetch   Qwen3.5-0.8B-Q8_0.gguf (811.8 MB)
+  ok      Qwen3.5-0.8B-Q8_0.gguf
+[3.5-4b-q8] unsloth/Qwen3.5-4B-GGUF @ e87f176479d0855a907a41277aca2f8ee7a09523 -> /root/gwenedeg/models/Qwen3.5-4B-GGUF
+  fetch   Qwen3.5-4B-Q8_0.gguf (4482.4 MB)
+  ok      Qwen3.5-4B-Q8_0.gguf
+[3.8-27b-iq3s-mtp] ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF @ d562806dbafae37109975e970aae91b43e73b440 -> /root/gwenedeg/models/Qwen3.8-27B-GSQ-RCO-GGUF
+  fetch   Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf (12120.0 MB)
+  ok      Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf
+[3.8-27b-q4km] unsloth/Qwen3.8-27B-GGUF @ 4a03c640833598c0fb5ddd11e846135e906eb764 -> /root/gwenedeg/models/Qwen3.8-27B-GGUF
+  fetch   Qwen3.8-27B-Q4_K_M.gguf (17106.8 MB)
+  ok      Qwen3.8-27B-Q4_K_M.gguf
+[hf] Qwen/Qwen3-0.6B @ c1899de289a04d12100db370d81485cdf75e47ca -> /root/gwenedeg/models/Qwen3-0.6B
+  fetch   LICENSE (0.0 MB)
+  ok      LICENSE
+  fetch   README.md (0.0 MB)
+  ok      README.md
+  fetch   config.json (0.0 MB)
+  ok      config.json
+  fetch   generation_config.json (0.0 MB)
+  ok      generation_config.json
+  fetch   merges.txt (1.7 MB)
+  ok      merges.txt
+  fetch   tokenizer_config.json (0.0 MB)
+  ok      tokenizer_config.json
+  fetch   vocab.json (2.8 MB)
+  ok      vocab.json
+  fetch   tokenizer.json (11.4 MB)
+  ok      tokenizer.json
+  fetch   model.safetensors (1503.3 MB)
+  ok      model.safetensors
+[q4e-35b-iq3xxs] unsloth/Qwen4-35B-A3B-GGUF @ 85a51187d937d87d799be9a10fa30732ee31432c -> /root/gwenedeg/models/Qwen4-35B-A3B-GGUF
+  fetch   UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf (17215.0 MB)
+  ok      UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf
+  fetch   UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf (11520.3 MB)
+  ok      UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf
+[q4e-35b-iq4xs] unsloth/Qwen4-35B-A3B-GGUF @ 85a51187d937d87d799be9a10fa30732ee31432c -> /root/gwenedeg/models/Qwen4-35B-A3B-GGUF
+  fetch   UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf (20516.3 MB)
+  ok      UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf
+  link    UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf -> /root/gwenedeg/models/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf
+  ok      UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf (already present)
+[q4km] unsloth/Qwen3-0.6B-GGUF @ 50968a4468ef4233ed78cd7c3de230dd1d61a56b -> /root/gwenedeg/models/Qwen3-0.6B-GGUF
+  fetch   Qwen3-0.6B-Q4_K_M.gguf (396.7 MB)
+  ok      Qwen3-0.6B-Q4_K_M.gguf
+[q8gguf] unsloth/Qwen3-0.6B-GGUF @ 50968a4468ef4233ed78cd7c3de230dd1d61a56b -> /root/gwenedeg/models/Qwen3-0.6B-GGUF
+  fetch   Qwen3-0.6B-Q8_0.gguf (639.4 MB)
+  ok      Qwen3-0.6B-Q8_0.gguf
+done
+
+--- stderr
+

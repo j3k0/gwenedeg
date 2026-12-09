@@ -1,0 +1,23 @@
+{
+ "make_test": {
+  "rc": 2,
+  "seconds": 2852,
+  "passed": 1948,
+  "failed": 1,
+  "failures": [
+   "server/queue/cancel_on_disconnect_stream"
+  ],
+  "skipped_notes": [],
+  "tail": "uto: 0/4\nPASS  spec_cli/chat_one_turn  stdout + chat dumps (cache ids, sampled logits) == plain; accepted/drafted -G 3: 34/36, -G 8 --tau 0.5: 41/47, --lookup 4: 2/8, -G 3 --lookup 8 --lookup-min 3: 34/36, -G 3 --lookup 3 --spec auto: 2/2\nPASS  spec_cli/gen_copy  stdout == plain; accepted/drafted --lookup 8: 40/40 (7.83 tok/pass), -G 3 --lookup 8 --lookup-min 3: 40/40 (7.83 tok/pass)\nPASS  spec_cli/gen_greedy_generic  stdout == plain; accepted/drafted -G 3: 43/43\nPASS  spec_cli/chat_greedy_generic  stdout + chat dumps (cache ids, sampled logits) == plain; accepted/drafted -G 8 --tau 0.5: 25/33\nPASS  spec_cli/gen_copy_generic  stdout == plain; accepted/drafted -G 3 --lookup 8 --lookup-min 3: 40/40 (7.83 tok/pass)\nPASS  spec_cli/q35_chat_think  stdout + chat dumps (cache ids, sampled logits) == plain; accepted/drafted -G 3: 66/80, -G 8 --tau 0.5: 75/75, --lookup 4: 24/48, -G 3 --lookup 8 --lookup-min 3: 66/95, -G 3 --lookup 3 --spec auto: 11/22\nPASS  spec_cli/q35_gen_seeded  stdout == plain; accepted/drafted -G 3: 18/57, -G 8 --tau 0.5: 14/24, --lookup 4: 0/4, -G 3 --lookup 8 --lookup-min 3: 18/57, -G 3 --lookup 3 --spec auto: 0/2\nPASS  spec_cli/g0  -G 0 -D DRAFT == no -D: stdout, stderr (the [timing] line's numbers aside)\nPASS  spec_cli/refused_vocab  -D Qwen3.5 for Qwen3: exit status 1, \"-D models/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf: the draft model's vocabulary has 248320 tokens, the target's 151936: not usable as a draft\"\nPASS  spec_cli/refused_no_draft  -G 3 without -D: exit status 1\nPASS  spec_cli/bad_tau  --tau 2: exit status 1\nPASS  spec_cli/bad_lookup  --lookup 31: exit status 1; --lookup -1: exit status 1; --lookup 4 --lookup-min 1: exit status 1; --lookup x: exit status 1; --spec maybe: exit status 1\nPASS  spec_cli/refused_lookup_g  --lookup 4 -G 3 without -D: exit status 1\n   (0.0 s)\n\nSummary: 1948 passed, 1 failed, 0 xfail, 0 xpass, 2833.0 s (OMP_NUM_THREADS=8)\n  FAILED: server/queue/cancel_on_disconnect_stream\nmake: *** [Makefile:410: test] Error 1\n"
+ },
+ "models_test": {
+  "tags": [
+   "3.5-4b-q8",
+   "3.8-27b-q4km"
+  ],
+  "rc": 1,
+  "seconds": 751,
+  "tail": "/render/r1_tools_developer_low  [qwen3.8] -r 1 -e low: 554 tokens (request with tools), = HF's apply_chat_template\nFAIL  models/3.8-27b-q4km/greedy  '<think>\\nWe need answer user\\'s question: \"What is the capital of Australia? Answer in one sentence.\" Simple. Final one'  <- golden '<think>\\nWe need to answer user: \"What is the capital of Australia? Answer in one sentence.\" Simple. Final one sentence'\nPASS  models/3.8-27b-q4km/logits_ref/chat  15 positions: cos pos0 1.0000, mean 0.99994 min 0.99983, top1 15/15\nPASS  models/3.8-27b-q4km/logits_ref/code  25 positions: cos pos0 1.0000, mean 0.99995 min 0.99990, top1 25/25\nPASS  models/3.8-27b-q4km/logits_ref/en  15 positions: cos pos0 1.0000, mean 0.99997 min 0.99995, top1 15/15\nPASS  models/3.8-27b-q4km/logits_ref/long2  7 positions: cos mean 0.99981 min 0.99954, top1 7/7\nPASS  models/3.8-27b-q4km/logits_ref/cos_pooled  0.99994 over 59 positions (min 0.997)\nPASS  models/3.8-27b-q4km/batched/en_b7  -b 7 vs -b 1: bit-identical\nPASS  models/3.8-27b-q4km/batched/en_b64  -b 64 vs -b 1: bit-identical\nPASS  models/3.8-27b-q4km/batched/all_b64  -b 64 vs -b 1: bit-identical\nPASS  models/3.8-27b-q4km/batched/long2_b512  -b 512 vs -b 64 (297 tokens): bit-identical\nPASS  models/3.8-27b-q4km/threads/all_b64  8 vs 3 threads: bit-identical\nPASS  models/3.8-27b-q4km/kernels/en_b1  AVX-512 vs generic: bit-identical\nPASS  models/3.8-27b-q4km/kernels/en_b7  AVX-512 vs generic: bit-identical\n      3.8-27b-q4km: api_test skipped (memory)\nPASS  models/3.8-27b-q4km/server/models  id 'Qwen3.8-27B-Q4_K_M', chat template qwen3.8 in the log: True\nPASS  models/3.8-27b-q4km/server/greedy_thinking  reasoning 109 chars, content 0 chars (24 tokens)\nPASS  models/3.8-27b-q4km/server/constrained  '{\"tier\": \"SIMPLE\"}'\n      (3.8-27b-q4km: 206.5 s)\n   (750.4 s)\n\nSummary: 139 passed, 3 failed, 0 xfail, 0 xpass, 750.4 s (OMP_NUM_THREADS=8)\n  FAILED: models/3.5-4b-q8/greedy\n  FAILED: models/3.5-4b-q8/server/greedy_eq_cli\n  FAILED: models/3.8-27b-q4km/greedy\n"
+ },
+ "step_seconds": 3603
+}

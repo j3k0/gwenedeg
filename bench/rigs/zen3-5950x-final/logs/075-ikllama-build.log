@@ -1,0 +1,200 @@
+# 2026-12-09T18:03:23Z rc=0 216.1 s
+#  cmake --build /var/tmp/rig-engines/ikllama/build -j32 --target llama-bench llama-server
+--- stdout
+[  0%] Generating build details from Git
+[  2%] Building C object ggml/src/CMakeFiles/ggml.dir/ggml-alloc.c.o
+[  2%] Building C object ggml/src/CMakeFiles/ggml.dir/ggml.c.o
+[  2%] Building CXX object ggml/src/CMakeFiles/ggml.dir/iqk/iqk_kda.cpp.o
+-- Found Git: /usr/bin/git (found version "2.47.3")
+[  2%] Building CXX object ggml/src/CMakeFiles/ggml.dir/iqk/fa/iqk_fa_512_512.cpp.o
+[  2%] Building CXX object ggml/src/CMakeFiles/ggml.dir/ggml-moe-prefetch.cpp.o
+[  2%] Building CXX object ggml/src/CMakeFiles/ggml.dir/ggml-backend.cpp.o
+[  4%] Building C object ggml/src/CMakeFiles/ggml.dir/ggml-quants.c.o
+[  6%] Building CXX object ggml/src/CMakeFiles/ggml.dir/iqk/fa/iqk_fa_576_512.cpp.o
+[  6%] Building CXX object ggml/src/CMakeFiles/ggml.dir/iqk/iqk_mul_mat.cpp.o
+[  6%] Building CXX object ggml/src/CMakeFiles/ggml.dir/iqk/iqk_flash_attn.cpp.o
+[  6%] Building CXX object ggml/src/CMakeFiles/ggml.dir/iqk/fa/iqk_fa_192_192.cpp.o
+[  8%] Building CXX object ggml/src/CMakeFiles/ggml.dir/iqk/fa/iqk_fa_320_256.cpp.o
+[  8%] Building CXX object ggml/src/CMakeFiles/ggml.dir/iqk/fa/iqk_fa_192_128.cpp.o
+[  8%] Building CXX object ggml/src/CMakeFiles/ggml.dir/iqk/iqk_gemm_ktquants.cpp.o
+[  8%] Building CXX object ggml/src/CMakeFiles/ggml.dir/iqk/fa/iqk_fa_96_96.cpp.o
+[  8%] Building CXX object ggml/src/CMakeFiles/ggml.dir/iqk/fa/iqk_fa_256_256.cpp.o
+[ 10%] Building CXX object ggml/src/CMakeFiles/ggml.dir/iqk/iqk_gemm_floats.cpp.o
+[ 12%] Building CXX object ggml/src/CMakeFiles/ggml.dir/iqk/fa/iqk_fa_128_128.cpp.o
+[ 12%] Building CXX object ggml/src/CMakeFiles/ggml.dir/iqk/iqk_gemm_kquants.cpp.o
+[ 12%] Building CXX object ggml/src/CMakeFiles/ggml.dir/iqk/iqk_cpu_ops.cpp.o
+[ 12%] Building CXX object ggml/src/CMakeFiles/ggml.dir/iqk/fa/iqk_fa_64_64.cpp.o
+[ 12%] Building CXX object ggml/src/CMakeFiles/ggml.dir/iqk/iqk_gemm_iquants.cpp.o
+[ 14%] Building CXX object ggml/src/CMakeFiles/ggml.dir/iqk/iqk_quantize.cpp.o
+[ 14%] Building CXX object ggml/src/CMakeFiles/ggml.dir/iqk/iqk_gemm_1bit.cpp.o
+[ 14%] Building CXX object ggml/src/CMakeFiles/ggml.dir/iqk/iqk_gemm_legacy_quants.cpp.o
+[ 16%] Building CXX object ggml/src/CMakeFiles/ggml.dir/iqk/iqk_gemm_iqk_quants.cpp.o
+[ 16%] Building CXX object common/CMakeFiles/build_info.dir/build-info.cpp.o
+[ 16%] Built target build_info
+[ 16%] Linking CXX shared library libggml.so
+[ 16%] Built target ggml
+[ 16%] Building CXX object src/CMakeFiles/llama.dir/llama-spec-features.cpp.o
+[ 16%] Building CXX object src/CMakeFiles/llama.dir/llama-dsv4.cpp.o
+[ 18%] Building CXX object src/CMakeFiles/llama.dir/llama.cpp.o
+[ 20%] Building CXX object src/CMakeFiles/llama.dir/llama-dflash.cpp.o
+[ 20%] Building CXX object src/CMakeFiles/llama.dir/llama-spec-features-dflash.cpp.o
+[ 20%] Building CXX object src/CMakeFiles/llama.dir/llama-mmap.cpp.o
+[ 20%] Building CXX object src/CMakeFiles/llama.dir/llama-grammar.cpp.o
+[ 22%] Building CXX object src/CMakeFiles/llama.dir/llama-sampling.cpp.o
+[ 22%] Building CXX object src/CMakeFiles/llama.dir/llama-vocab.cpp.o
+[ 24%] Building CXX object src/CMakeFiles/llama.dir/llama-load-tensors.cpp.o
+[ 24%] Building CXX object src/CMakeFiles/llama.dir/llama-model-loader.cpp.o
+[ 24%] Building CXX object src/CMakeFiles/llama.dir/llama-build-context.cpp.o
+[ 26%] Building CXX object src/CMakeFiles/llama.dir/llama-model.cpp.o
+[ 30%] Building CXX object src/CMakeFiles/llama.dir/llama-kda.cpp.o
+[ 30%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_llama.cpp.o
+[ 30%] Building CXX object src/CMakeFiles/llama.dir/llama-quantize.cpp.o
+[ 30%] Building CXX object src/CMakeFiles/llama.dir/llama-delta-net.cpp.o
+[ 30%] Building CXX object src/CMakeFiles/llama.dir/llama-moe-cache.cpp.o
+[ 30%] Building CXX object src/CMakeFiles/llama.dir/llama-reload.cpp.o
+[ 30%] Building CXX object src/CMakeFiles/llama.dir/unicode.cpp.o
+[ 32%] Building CXX object src/CMakeFiles/llama.dir/llama-arch.cpp.o
+[ 32%] Building CXX object src/CMakeFiles/llama.dir/llama-hparams.cpp.o
+[ 32%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_baichuan.cpp.o
+[ 32%] Building CXX object src/CMakeFiles/llama.dir/unicode-data.cpp.o
+[ 32%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_muse_glimmer.cpp.o
+[ 32%] Building CXX object src/CMakeFiles/llama.dir/unicode-script-data.cpp.o
+[ 32%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_grok.cpp.o
+[ 32%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_deci.cpp.o
+[ 36%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_mistral3.cpp.o
+[ 34%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_falcon.cpp.o
+[ 34%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_xverse.cpp.o
+[ 36%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_ricursive.cpp.o
+[ 38%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_dbrx.cpp.o
+[ 38%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_starcoder.cpp.o
+[ 38%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_starcoder2.cpp.o
+[ 38%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_refact.cpp.o
+[ 40%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_bert.cpp.o
+[ 40%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_inkling2.cpp.o
+[ 40%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_bloom.cpp.o
+[ 42%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_mpt.cpp.o
+[ 42%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_stablelm.cpp.o
+[ 42%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_seedoss.cpp.o
+[ 44%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_laguna.cpp.o
+[ 44%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_k2horizon.cpp.o
+[ 44%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_step5.cpp.o
+[ 46%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_step35.cpp.o
+[ 46%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_qwen.cpp.o
+[ 46%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_qwen2.cpp.o
+[ 46%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_qwen3.cpp.o
+[ 48%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_mellum.cpp.o
+[ 48%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_maple.cpp.o
+[ 48%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_qwen3next.cpp.o
+[ 51%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_lfm2.cpp.o
+[ 51%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_lfm3.cpp.o
+[ 51%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_qwen4exp.cpp.o
+[ 53%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_qwen35.cpp.o
+[ 53%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_phi2.cpp.o
+[ 53%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_phi3.cpp.o
+[ 55%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_plamo.cpp.o
+[ 55%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_gpt2.cpp.o
+[ 55%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_codeshell.cpp.o
+[ 55%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_orion.cpp.o
+[ 57%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_internlm2.cpp.o
+[ 57%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_minicpm.cpp.o
+[ 57%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_gemma.cpp.o
+[ 59%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_gemma2.cpp.o
+[ 59%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_gemma3.cpp.o
+[ 59%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_gemma4.cpp.o
+[ 61%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_dflash.cpp.o
+[ 61%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_mamba.cpp.o
+[ 61%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_nemotron_h.cpp.o
+[ 63%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_command_r.cpp.o
+[ 63%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_olmo.cpp.o
+[ 63%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_openelm.cpp.o
+[ 63%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_gptneox.cpp.o
+[ 65%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_arctic.cpp.o
+[ 65%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_deepseek2.cpp.o
+[ 65%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_deepseek4.cpp.o
+[ 67%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_openpangu.cpp.o
+[ 67%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_glm4.cpp.o
+[ 67%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_bitnet.cpp.o
+[ 69%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_cohere2.cpp.o
+[ 69%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_cohere2_moe.cpp.o
+[ 71%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_jais.cpp.o
+[ 71%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_chatglm.cpp.o
+[ 71%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_t5.cpp.o
+[ 71%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_dots1.cpp.o
+[ 71%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_ernie45.cpp.o
+[ 73%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_hunyuan.cpp.o
+[ 73%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_mimo2.cpp.o
+[ 73%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_flint.cpp.o
+[ 75%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_openai.cpp.o
+[ 75%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_bailingmoe2.cpp.o
+[ 75%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_bailingmoe3.cpp.o
+[ 77%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_glm5next.cpp.o
+[ 77%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_raon1.cpp.o
+[ 77%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_xing4.cpp.o
+[ 79%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_minimaxm2.cpp.o
+[ 79%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_minimaxm3.cpp.o
+[ 79%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_smollm3.cpp.o
+[ 81%] Building CXX object src/CMakeFiles/llama.dir/graphs/build_spark2_5.cpp.o
+[ 81%] Linking CXX shared library libllama.so
+[ 81%] Built target llama
+[ 81%] Building CXX object common/CMakeFiles/common.dir/chat-auto-parser-generator.cpp.o
+[ 81%] Building CXX object common/CMakeFiles/common.dir/chat-diff-analyzer.cpp.o
+[ 83%] Building CXX object common/CMakeFiles/common.dir/common.cpp.o
+[ 83%] Building CXX object common/CMakeFiles/common.dir/sampling.cpp.o
+[ 85%] Building CXX object common/CMakeFiles/common.dir/chat-auto-parser-helpers.cpp.o
+[ 85%] Building CXX object common/CMakeFiles/common.dir/console.cpp.o
+[ 85%] Building CXX object common/CMakeFiles/common.dir/chat-peg-parser.cpp.o
+[ 87%] Building CXX object common/CMakeFiles/common.dir/train.cpp.o
+[ 87%] Building CXX object common/CMakeFiles/common.dir/json-schema-to-grammar.cpp.o
+[ 87%] Building CXX object common/CMakeFiles/common.dir/suffix-tree.cpp.o
+[ 87%] Building CXX object common/CMakeFiles/common.dir/llguidance.cpp.o
+[ 89%] Building CXX object common/CMakeFiles/common.dir/log.cpp.o
+[ 89%] Building CXX object common/CMakeFiles/common.dir/json-partial.cpp.o
+[ 89%] Building CXX object common/CMakeFiles/common.dir/ngram-map.cpp.o
+[ 89%] Building CXX object common/CMakeFiles/common.dir/ngram-mod.cpp.o
+[ 89%] Building CXX object common/CMakeFiles/common.dir/spec-tuner.cpp.o
+[ 91%] Building CXX object common/CMakeFiles/common.dir/ngram-cache.cpp.o
+[ 91%] Building CXX object common/CMakeFiles/common.dir/peg-parser.cpp.o
+[ 91%] Building CXX object common/CMakeFiles/common.dir/speculative.cpp.o
+[ 93%] Building CXX object common/CMakeFiles/common.dir/regex-partial.cpp.o
+[ 93%] Building CXX object common/CMakeFiles/common.dir/reasoning-budget.cpp.o
+[ 95%] Building CXX object common/CMakeFiles/common.dir/unicode.cpp.o
+[ 97%] Building CXX object common/CMakeFiles/common.dir/jinja/lexer.cpp.o
+[ 97%] Building CXX object common/CMakeFiles/common.dir/chat.cpp.o
+[ 97%] Building CXX object common/CMakeFiles/common.dir/jinja/parser.cpp.o
+[100%] Building CXX object common/CMakeFiles/common.dir/jinja/value.cpp.o
+[100%] Building CXX object common/CMakeFiles/common.dir/jinja/string.cpp.o
+[100%] Building CXX object common/CMakeFiles/common.dir/jinja/runtime.cpp.o
+[100%] Building CXX object common/CMakeFiles/common.dir/jinja/caps.cpp.o
+[100%] Linking CXX static library libcommon.a
+[100%] Built target common
+[100%] Building CXX object examples/llama-bench/CMakeFiles/llama-bench.dir/llama-bench.cpp.o
+[100%] Linking CXX executable ../../bin/llama-bench
+[100%] Built target llama-bench
+[  0%] Built target build_info
+[  1%] Building CXX object vendor/cpp-httplib/CMakeFiles/cpp-httplib.dir/httplib.cpp.o
+[ 16%] Built target ggml
+[ 74%] Built target llama
+[ 74%] Building CXX object examples/mtmd/CMakeFiles/mtmd.dir/mtmd.cpp.o
+[ 74%] Building CXX object examples/mtmd/CMakeFiles/mtmd.dir/mtmd-helper.cpp.o
+[ 76%] Building CXX object examples/mtmd/CMakeFiles/mtmd.dir/mtmd-audio.cpp.o
+[ 76%] Building CXX object examples/mtmd/CMakeFiles/mtmd.dir/clip.cpp.o
+[ 92%] Built target common
+[ 94%] Linking CXX shared library libmtmd.so
+[ 94%] Built target mtmd
+[ 94%] Linking CXX static library libcpp-httplib.a
+[ 94%] Built target cpp-httplib
+[ 94%] Generating loading.html.hpp
+[ 94%] Generating index.html.gz.hpp
+[ 96%] Generating index_llamacpp.html.gz.hpp
+[ 96%] Building CXX object examples/server/CMakeFiles/llama-server.dir/server.cpp.o
+[ 98%] Building CXX object examples/server/CMakeFiles/llama-server.dir/server-queue.cpp.o
+[ 98%] Building CXX object examples/server/CMakeFiles/llama-server.dir/server-chat.cpp.o
+[100%] Building CXX object examples/server/CMakeFiles/llama-server.dir/server-common.cpp.o
+[100%] Building CXX object examples/server/CMakeFiles/llama-server.dir/server-task.cpp.o
+[100%] Building CXX object examples/server/CMakeFiles/llama-server.dir/server-context.cpp.o
+[100%] Building CXX object examples/server/CMakeFiles/llama-server.dir/server-decision.cpp.o
+[100%] Linking CXX executable ../../bin/llama-server
+[100%] Built target llama-server
+
+--- stderr
+

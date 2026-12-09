@@ -1,0 +1,413 @@
+{
+ "qwen4-35b-iq4xs": {
+  "cold_micro": {
+   "prompt_tok": 504,
+   "prefill_s": 6.548,
+   "prefill_tps": 77.0,
+   "gen_tok": 128,
+   "decode_s": 10.842,
+   "decode_tps": 11.8,
+   "wall_s": 17.8,
+   "cmd": "OMP_NUM_THREADS=16 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -c 4096 -n 128 -t 0 -r 0 -b 512 --page-cache keep -i '/* runq serve'\\''s engine (serve.h): one thread runs every J...'"
+  },
+  "micro": {
+   "prompt_tok": 504,
+   "prefill_s": 4.772,
+   "prefill_tps": 105.6,
+   "gen_tok": 128,
+   "decode_s": 10.572,
+   "decode_tps": 12.1,
+   "wall_s": 15.7,
+   "cmd": "OMP_NUM_THREADS=16 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -c 4096 -n 128 -t 0 -r 0 -b 512 --page-cache keep -i '/* runq serve'\\''s engine (serve.h): one thread runs every J...'",
+   "all_prefill_tps": [
+    105.6,
+    103.5
+   ],
+   "all_decode_tps": [
+    12.1,
+    12.1
+   ]
+  },
+  "prefill_800": {
+   "prompt_tok": 792,
+   "prefill_s": 7.738,
+   "prefill_tps": 102.4,
+   "gen_tok": 16,
+   "decode_s": 1.331,
+   "decode_tps": 12.0,
+   "wall_s": 9.5,
+   "cmd": "OMP_NUM_THREADS=16 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -c 4096 -n 16 -t 0 -r 0 -b 512 --page-cache keep -i '/* runq serve'\\''s engine (serve.h): one thread runs every J...'",
+   "all_prefill_tps": [
+    102.0,
+    102.4
+   ],
+   "all_decode_tps": [
+    11.8,
+    12.0
+   ]
+  },
+  "prefill_2400_qsa": {
+   "prompt_tok": 2587,
+   "prefill_s": 33.723,
+   "prefill_tps": 76.7,
+   "gen_tok": 16,
+   "decode_s": 1.492,
+   "decode_tps": 10.7,
+   "wall_s": 35.7,
+   "cmd": "OMP_NUM_THREADS=16 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -c 8192 -n 16 -t 0 -r 0 -b 512 --page-cache keep -i '/* runq serve'\\''s engine (serve.h): one thread runs every J...'",
+   "all_prefill_tps": [
+    76.5,
+    76.7
+   ],
+   "all_decode_tps": [
+    10.6,
+    10.7
+   ]
+  },
+  "mtp_128k": {
+   "prompt_tok": 22,
+   "prefill_s": 0.424,
+   "prefill_tps": 51.9,
+   "gen_tok": 64,
+   "decode_s": 4.305,
+   "decode_tps": 14.9,
+   "wall_s": 5.0,
+   "cmd": "OMP_NUM_THREADS=16 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -c 131072 -n 64 -t 0 -r 0 -b 512 --page-cache keep -k q8-dot -D mtp -G 6 --tau 0.5 -i 'Explain how CPU caches work, in detail....'",
+   "drafted": 32,
+   "accepted": 25,
+   "accept_pct": 78.1,
+   "tok_per_pass": 1.68,
+   "all_prefill_tps": [
+    47.4,
+    51.9
+   ],
+   "all_decode_tps": [
+    14.6,
+    14.9
+   ]
+  }
+ },
+ "qwen4-35b-iq3xxs": {
+  "cold_micro": {
+   "prompt_tok": 504,
+   "prefill_s": 6.867,
+   "prefill_tps": 73.4,
+   "gen_tok": 128,
+   "decode_s": 11.025,
+   "decode_tps": 11.6,
+   "wall_s": 18.3,
+   "cmd": "OMP_NUM_THREADS=16 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf -c 4096 -n 128 -t 0 -r 0 -b 512 --page-cache keep -i '/* runq serve'\\''s engine (serve.h): one thread runs every J...'"
+  },
+  "micro": {
+   "prompt_tok": 504,
+   "prefill_s": 5.685,
+   "prefill_tps": 88.7,
+   "gen_tok": 128,
+   "decode_s": 10.723,
+   "decode_tps": 11.9,
+   "wall_s": 16.8,
+   "cmd": "OMP_NUM_THREADS=16 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf -c 4096 -n 128 -t 0 -r 0 -b 512 --page-cache keep -i '/* runq serve'\\''s engine (serve.h): one thread runs every J...'",
+   "all_prefill_tps": [
+    88.7,
+    87.6
+   ],
+   "all_decode_tps": [
+    11.9,
+    11.9
+   ]
+  },
+  "prefill_800": {
+   "prompt_tok": 792,
+   "prefill_s": 9.138,
+   "prefill_tps": 86.7,
+   "gen_tok": 16,
+   "decode_s": 1.352,
+   "decode_tps": 11.8,
+   "wall_s": 10.9,
+   "cmd": "OMP_NUM_THREADS=16 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf -c 4096 -n 16 -t 0 -r 0 -b 512 --page-cache keep -i '/* runq serve'\\''s engine (serve.h): one thread runs every J...'",
+   "all_prefill_tps": [
+    86.0,
+    86.7
+   ],
+   "all_decode_tps": [
+    11.7,
+    11.8
+   ]
+  },
+  "prefill_2400_qsa": {
+   "prompt_tok": 2587,
+   "prefill_s": 37.601,
+   "prefill_tps": 68.8,
+   "gen_tok": 16,
+   "decode_s": 1.508,
+   "decode_tps": 10.6,
+   "wall_s": 39.5,
+   "cmd": "OMP_NUM_THREADS=16 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf -c 8192 -n 16 -t 0 -r 0 -b 512 --page-cache keep -i '/* runq serve'\\''s engine (serve.h): one thread runs every J...'",
+   "all_prefill_tps": [
+    68.4,
+    68.8
+   ],
+   "all_decode_tps": [
+    10.4,
+    10.6
+   ]
+  },
+  "mtp_128k": {
+   "prompt_tok": 22,
+   "prefill_s": 0.405,
+   "prefill_tps": 54.4,
+   "gen_tok": 64,
+   "decode_s": 4.087,
+   "decode_tps": 15.7,
+   "wall_s": 4.8,
+   "cmd": "OMP_NUM_THREADS=16 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf -c 131072 -n 64 -t 0 -r 0 -b 512 --page-cache keep -k q8-dot -D mtp -G 6 --tau 0.5 -i 'Explain how CPU caches work, in detail....'",
+   "drafted": 33,
+   "accepted": 27,
+   "accept_pct": 81.8,
+   "tok_per_pass": 1.78,
+   "all_prefill_tps": [
+    48.6,
+    54.4
+   ],
+   "all_decode_tps": [
+    15.3,
+    15.7
+   ]
+  }
+ },
+ "qwen38-27b-iq3s": {
+  "micro": {
+   "prompt_tok": 504,
+   "prefill_s": 16.067,
+   "prefill_tps": 31.4,
+   "gen_tok": 128,
+   "decode_s": 47.877,
+   "decode_tps": 2.7,
+   "wall_s": 72.2,
+   "cmd": "OMP_NUM_THREADS=16 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen3.8-27B-GSQ-RCO-GGUF/Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf -c 4096 -n 128 -t 0 -r 0 -b 512 --page-cache keep --repack -i '/* runq serve'\\''s engine (serve.h): one thread runs every J...'",
+   "all_prefill_tps": [
+    31.4,
+    31.3
+   ],
+   "all_decode_tps": [
+    2.7,
+    2.7
+   ]
+  },
+  "prefill_1500": {
+   "prompt_tok": 1533,
+   "prefill_s": 50.291,
+   "prefill_tps": 30.5,
+   "gen_tok": 16,
+   "decode_s": 5.961,
+   "decode_tps": 2.7,
+   "wall_s": 62.9,
+   "cmd": "OMP_NUM_THREADS=16 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen3.8-27B-GSQ-RCO-GGUF/Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf -c 4096 -n 16 -t 0 -r 0 -b 512 --page-cache keep --repack -i '/* runq serve'\\''s engine (serve.h): one thread runs every J...'",
+   "all_prefill_tps": [
+    30.5,
+    30.5
+   ],
+   "all_decode_tps": [
+    2.7,
+    2.7
+   ]
+  },
+  "mtp_98k": {
+   "prompt_tok": 22,
+   "prefill_s": 0.795,
+   "prefill_tps": 27.7,
+   "gen_tok": 64,
+   "decode_s": 13.422,
+   "decode_tps": 4.8,
+   "wall_s": 21.0,
+   "cmd": "OMP_NUM_THREADS=16 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen3.8-27B-GSQ-RCO-GGUF/Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf -c 98304 -n 64 -t 0 -r 0 -b 512 --page-cache keep --repack -k q4-dot -D mtp -G 6 --tau 0.5 -i 'Explain how CPU caches work, in detail....'",
+   "drafted": 60,
+   "accepted": 36,
+   "accept_pct": 60.0,
+   "tok_per_pass": 2.37,
+   "all_prefill_tps": [
+    27.7,
+    27.0
+   ],
+   "all_decode_tps": [
+    4.8,
+    4.8
+   ]
+  }
+ },
+ "qwen38-27b-q4km": {
+  "micro": {
+   "prompt_tok": 504,
+   "prefill_s": 16.368,
+   "prefill_tps": 30.8,
+   "gen_tok": 128,
+   "decode_s": 58.604,
+   "decode_tps": 2.2,
+   "wall_s": 79.4,
+   "cmd": "OMP_NUM_THREADS=16 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_K_M.gguf -c 4096 -n 128 -t 0 -r 0 -b 512 --page-cache keep -i '/* runq serve'\\''s engine (serve.h): one thread runs every J...'",
+   "all_prefill_tps": [
+    30.8,
+    30.3
+   ],
+   "all_decode_tps": [
+    2.2,
+    2.2
+   ]
+  },
+  "prefill_1500": {
+   "prompt_tok": 1533,
+   "prefill_s": 50.948,
+   "prefill_tps": 30.1,
+   "gen_tok": 16,
+   "decode_s": 7.296,
+   "decode_tps": 2.2,
+   "wall_s": 61.0,
+   "cmd": "OMP_NUM_THREADS=16 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_K_M.gguf -c 4096 -n 16 -t 0 -r 0 -b 512 --page-cache keep -i '/* runq serve'\\''s engine (serve.h): one thread runs every J...'",
+   "all_prefill_tps": [
+    30.1,
+    30.1
+   ],
+   "all_decode_tps": [
+    2.2,
+    2.2
+   ]
+  },
+  "mtp_98k": {
+   "prompt_tok": 22,
+   "prefill_s": 0.858,
+   "prefill_tps": 25.6,
+   "gen_tok": 64,
+   "decode_s": 12.747,
+   "decode_tps": 5.0,
+   "wall_s": 16.4,
+   "cmd": "OMP_NUM_THREADS=16 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_K_M.gguf -c 98304 -n 64 -t 0 -r 0 -b 512 --page-cache keep -k q4-dot -D mtp -G 6 --tau 0.5 -i 'Explain how CPU caches work, in detail....'",
+   "drafted": 73,
+   "accepted": 43,
+   "accept_pct": 58.9,
+   "tok_per_pass": 3.2,
+   "all_prefill_tps": [
+    25.6,
+    25.0
+   ],
+   "all_decode_tps": [
+    5.0,
+    5.0
+   ]
+  }
+ },
+ "qwen35-4b-q8": {
+  "micro": {
+   "prompt_tok": 504,
+   "prefill_s": 5.383,
+   "prefill_tps": 93.6,
+   "gen_tok": 128,
+   "decode_s": 16.991,
+   "decode_tps": 7.5,
+   "wall_s": 23.6,
+   "cmd": "OMP_NUM_THREADS=16 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q8_0.gguf -c 4096 -n 128 -t 0 -r 0 -b 512 --page-cache keep -i '/* runq serve'\\''s engine (serve.h): one thread runs every J...'",
+   "all_prefill_tps": [
+    93.6,
+    94.0
+   ],
+   "all_decode_tps": [
+    7.5,
+    7.5
+   ]
+  },
+  "prefill_1500": {
+   "prompt_tok": 1533,
+   "prefill_s": 17.163,
+   "prefill_tps": 89.3,
+   "gen_tok": 16,
+   "decode_s": 2.104,
+   "decode_tps": 7.6,
+   "wall_s": 20.1,
+   "cmd": "OMP_NUM_THREADS=16 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q8_0.gguf -c 4096 -n 16 -t 0 -r 0 -b 512 --page-cache keep -i '/* runq serve'\\''s engine (serve.h): one thread runs every J...'",
+   "all_prefill_tps": [
+    89.1,
+    89.3
+   ],
+   "all_decode_tps": [
+    7.5,
+    7.6
+   ]
+  }
+ },
+ "qwen35-0.8b-q8": {
+  "micro": {
+   "prompt_tok": 504,
+   "prefill_s": 0.863,
+   "prefill_tps": 584.0,
+   "gen_tok": 128,
+   "decode_s": 3.23,
+   "decode_tps": 39.6,
+   "wall_s": 4.3,
+   "cmd": "OMP_NUM_THREADS=16 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf -c 4096 -n 128 -t 0 -r 0 -b 512 --page-cache keep -i '/* runq serve'\\''s engine (serve.h): one thread runs every J...'",
+   "all_prefill_tps": [
+    525.0,
+    584.0
+   ],
+   "all_decode_tps": [
+    39.2,
+    39.6
+   ]
+  },
+  "prefill_1500": {
+   "prompt_tok": 1533,
+   "prefill_s": 2.893,
+   "prefill_tps": 530.0,
+   "gen_tok": 16,
+   "decode_s": 0.406,
+   "decode_tps": 39.5,
+   "wall_s": 3.5,
+   "cmd": "OMP_NUM_THREADS=16 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen3.5-0.8B-GGUF/Qwen3.5-0.8B-Q8_0.gguf -c 4096 -n 16 -t 0 -r 0 -b 512 --page-cache keep -i '/* runq serve'\\''s engine (serve.h): one thread runs every J...'",
+   "all_prefill_tps": [
+    518.9,
+    530.0
+   ],
+   "all_decode_tps": [
+    39.1,
+    39.5
+   ]
+  }
+ },
+ "qwen3-0.6b-q8": {
+  "micro": {
+   "prompt_tok": 499,
+   "prefill_s": 0.824,
+   "prefill_tps": 605.9,
+   "gen_tok": 128,
+   "decode_s": 2.619,
+   "decode_tps": 48.9,
+   "wall_s": 3.6,
+   "cmd": "OMP_NUM_THREADS=16 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf -c 4096 -n 128 -t 0 -r 0 -b 512 --page-cache keep -i '/* runq serve'\\''s engine (serve.h): one thread runs every J...'",
+   "all_prefill_tps": [
+    605.9,
+    602.6
+   ],
+   "all_decode_tps": [
+    48.9,
+    48.6
+   ]
+  },
+  "prefill_1500": {
+   "prompt_tok": 1487,
+   "prefill_s": 3.522,
+   "prefill_tps": 422.2,
+   "gen_tok": 16,
+   "decode_s": 0.384,
+   "decode_tps": 41.6,
+   "wall_s": 4.0,
+   "cmd": "OMP_NUM_THREADS=16 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen3-0.6B-GGUF/Qwen3-0.6B-Q8_0.gguf -c 4096 -n 16 -t 0 -r 0 -b 512 --page-cache keep -i '/* runq serve'\\''s engine (serve.h): one thread runs every J...'",
+   "all_prefill_tps": [
+    416.1,
+    422.2
+   ],
+   "all_decode_tps": [
+    41.4,
+    41.6
+   ]
+  }
+ },
+ "step_seconds": 1067
+}

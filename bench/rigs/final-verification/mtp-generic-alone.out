@@ -1,0 +1,15 @@
+PASS spec/greedy  8 settings + streamed == plain (and the plain server); 0/913 guesses accepted
+PASS spec/seeded  4 settings + streamed == plain (and the plain server); 0/270 guesses accepted
+PASS spec/thinking  4 settings + streamed == plain (and the plain server); 0/342 guesses accepted
+PASS spec/concurrent_auto  4 at once ['auto', 'auto', 'auto', 'auto'] == each alone, plain (and the plain server's); 0/0 accepted
+PASS spec/next_turn_cache  False: cached 0 (the plain server: 0); {'mode': 'fixed', 'k': 1, 'lookup': 0}: cached 60 (the plain server: 60); {'mode': 'fixed', 'k': 3, 'lookup': 0}: cached 0 (the plain server: 0); {'mode': 'fixed', 'k': 8, 'tau': 0.5, 'lookup': 0}: cached 0 (the plain server: 0); == the plain server's
+PASS spec/mtp_followed  after a "speculative": false turn (its mtp_approx none): == plain True, cached 85, mtp_approx 0; after a constrained turn (its mtp_approx 0): == plain True, cached 85, mtp_approx 0
+PASS spec/mtp_copy  from a running job, then from an idle slot (slot affinity): B: copied True, cached 66, mtp_approx 0, == plain True; C: copied True, cached 66, mtp_approx 0, == plain True
+PASS spec/mtp_cancel  closed after 5 chunks; the retry: cached 14, mtp_approx 0, == plain True
+PASS spec/mtp_approx  42 replies, 0 with approximate rows (restarts at a divergence)
+PASS spec/mtp_startup_line  gwenedeg serve: speculative decoding auto: draft mtp (blk.8, vocab 100000; weights 0.01 GiB) (k <= 3, tau 0), lookup 3 guesses (match >= by cost); costs: target 37.08 ms + 1.548 / 0.723 us x position (a segment's first / further rows; measured), f(2/4/8/16) 1.99 / 3.96 / 7.93 / 15.96; draft 11.58 ms
+PASS shutdown/sigterm  exit status 0
+PASS spec/mtp_invariant  no '[engine] bug:' line
+PASS spec/mtp_lockstep  42 dumped jobs (replies with mtp_approx 0: 42), each == a fresh lockstep run (KV cache bitwise; 42 with the kept state and a probe row)
+server tests: 13 passed, 0 failed
+[server_test] servers at once: max 1

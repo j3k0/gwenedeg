@@ -1,0 +1,17 @@
+PASS admit/startup_line  short lease 237.0 MiB, -c job 327.1 MiB: --kv-mem 971.7 MiB (a -c job + 3 short ones: 1038.1)
+PASS admit/refused  gwenedeg serve: --admit bound: a job of -c 4096 positions, speculating needs 0.32 GiB (KV cache and recurrent state), more than the pool's 0.16 GiB (--kv-mem)
+PASS admit/three_short_bitwise  queue_ms [616, 0, 616], mem_wait_ms [0.0, 0.0, 0.0], /health running 3 with requests queued: True (max (3, 2)); == alone: [True, True, True]
+PASS admit/no_max_tokens_waits  queue_ms 11538 (mem_wait_ms 11322, lease 0.320 GiB), stop, == alone: True, logged: True, /health waiting_for_memory 1: True
+PASS admit/strict_fifo  admissions by prompt tokens [31, 31, 31, 27, 36, 31] (the waiting one: 27, behind it: 36); queue_ms 11788; long mem_wait_ms 11322, required wait >= 10922; == alone: True
+PASS admit/stop  exit 0
+PASS admit/nothing_running  queue_ms 7, mem_wait_ms 0.0, 2 slot(s) reclaimed for it
+PASS admit/guesses_capped  speculative {'k': 16, 'lookup': 16}: lease 0.3195 GiB (default 0.3195), == default: True, {'mode': 'auto', 'passes': 1, 'model': {'passes': 0, 'drafted': 0, 'accepted': 0}, 'lookup': {'passes': 0, 'drafted': 0, 'accepted': 0}, 'draft_rows': 0, 'refed': 0}
+PASS admit/stop_tight  exit 0
+PASS admit/reclaim_disk  2 slot(s) reclaimed after a save; X's next turn 908 of 927 cached (its prompt 901), == fresh: True
+PASS admit/stop_tight_disk  exit 0
+PASS admit/health_mem  {'budget': 8.0, 'live': 930.8226, 'committed': 0.0002, 'resident': 0.0002, 'waiting_for_memory': 0}
+PASS admit/live_budget  holding: committed 0.296 > resident 0.000 GiB; MemAvailable 0: {'budget': 8.0, 'live': -0.7555, 'committed': 0.2963, 'resident': 0.0407, 'waiting_for_memory': 1}; raised: mem_wait_ms 49 of queue_ms 581, == alone: True
+PASS admit/guesses_fit  lookup 8: lease 0.4198 GiB (default 0.2317), == plain: True
+PASS admit/stop_live  exit 0
+server tests: 15 passed, 0 failed
+[server_test] servers at once: max 1

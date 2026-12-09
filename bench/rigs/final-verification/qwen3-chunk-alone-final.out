@@ -1,0 +1,28 @@
+PASS admit_chunk/refused  gwenedeg serve: --admit chunk needs --kv-disk DIR: a request is swapped out to DIR when the oldest one's lease needs its memory
+ | the memory budget's 1000000.00 GiB + 1 GiB kept free under /var/tmp/gwenedeg-admitc-p89elzqc/kv/b1af4d35e692a30a-f16/swap, it has 366.73 GiB (with the disk tier's files); free space or lower --kv-mem
+ | gwenedeg serve: --admit-yield needs --admit chunk (a request yields its seat at a lease's end)
+
+PASS admit_chunk/startup   at admission; a renewal denied: the request is parked, and swapped out to /var/tmp/gwenedeg-admitc-p89elzqc/kv/b1af4d35e692a30a-f16/swap (366.73 GiB free) if the oldest one's renewal needs its memory; /health mem {'budget': 4.0, 'live': 930.3226, 'committed': 0.0001, 'resident': 0.0001, 'waiting_for_memory': 0, 'parked': 0, 'swapped_out': 0}
+PASS admit_chunk/oldest_0  renewals 22, paused_ms 0.0, swaps 0, == alone: True; running 4, parked or swapped out at once 3 of 3, swapped out at once 3 (3 files)
+PASS admit_chunk/greedy  speculative {'mode': 'fixed', 'k': 3, 'lookup': 0}: prompt 210, 90 tokens, length; renewals 5, paused_ms 8226, swaps 1, swap_ms 268; == alone: True
+PASS admit_chunk/seeded  speculative {'mode': 'fixed', 'lookup': 8, 'lookup_min': 2}: prompt 216, 80 tokens, length; renewals 4, paused_ms 8934, swaps 1, swap_ms 447; == alone: True
+PASS admit_chunk/thinking  speculative False: prompt 220, 65 tokens, stop; renewals 4, paused_ms 7986, swaps 1, swap_ms 681; == alone: True
+PASS admit_chunk/no_admission_while_parked  queued while parked: True; admitted after the swap-ins: True; mem_wait_ms 8764; == alone: True
+PASS admit_chunk/oldest_1  renewals 22, paused_ms 0.0, swaps 0, == alone: True; running 4, parked or swapped out at once 3 of 3, swapped out at once 3 (3 files)
+PASS admit_chunk/thinking_seeded  speculative {'mode': 'fixed', 'k': 3, 'lookup': 0}: prompt 203, 65 tokens, stop; renewals 4, paused_ms 7446, swaps 1, swap_ms 277; == alone: True
+PASS admit_chunk/stop_string  speculative {'mode': 'fixed', 'lookup': 8, 'lookup_min': 2}: prompt 228, 30 tokens, stop; renewals 2, paused_ms 10499, swaps 1, swap_ms 435; == alone: True
+PASS admit_chunk/json_schema  speculative False: prompt 232, 27 tokens, stop; renewals 1, paused_ms 10584, swaps 1, swap_ms 603; == alone: True
+PASS admit_chunk/cancel_parked  parked 1, keep-alives meanwhile 5, swap files 0 -> 0; after the close: running 1, parked 0, swapped out 0; the oldest == alone: True
+PASS admit_chunk/cancel_swapped  swapped 1, keep-alives meanwhile 85, swap files 1 -> 0; after the close: running 1, parked 0, swapped out 0; the oldest == alone: True
+PASS admit_chunk/stop  exit 0, swap files left []
+PASS admit_chunk/restart_empties_swap  swap dir ['/var/tmp/gwenedeg-admitc-p89elzqc/kv/b1af4d35e692a30a-f16/swap'], files []
+PASS admit_chunk/liveness  swapped out at once 2; finish ['length', 'length', 'length'] (alone ['length', 'length', 'length']), the oldest first: True; paused_ms [0, 0, 0], swaps [0, 1, 1]; == alone: [True, True, True]; keep-alives in a row during a swap 12; warned: True
+PASS admit_chunk/stop_liveness  exit 0
+PASS admit_chunk/swap_prefill_draft_save  swapped out at once 2; mid-prefill swaps [(2094, 2430)]; swaps: long 1, young 1; == alone: oldest True, young True, long True; [engine] job 8: the draft's sequence could not be swapped out (file read / write failed): reset at the swap-in (only the speed changes)
+PASS admit_chunk/swap_prefill_draft_load  swapped out at once 2; mid-prefill swaps [(2094, 2430)]; swaps: long 1, young 1; == alone: oldest True, young True, long True; [engine] job 11: the draft's sequence could not be swapped back in (file read / write failed): reset (only the speed changes)
+PASS admit_chunk/stop_prefill  exit 0
+PASS admit_chunk/yield  startup: True; yields in turn [3, 4, 3, 4, 3, 4, 3, 4] (7 turns); yields [4, 4], paused_ms [7345, 4438], renewals [9, 9], swaps [0, 0]; /health yielded 1; == alone: [True, True]
+PASS admit_chunk/yield_swapped  startup: True; yields in turn [5, 6, 5, 6, 5, 6, 5, 6] (7 turns); yields [4, 4], paused_ms [7860, 5166], renewals [9, 9], swaps [4, 4]; /health yielded 1; == alone: [True, True]
+PASS admit_chunk/stop_yield  exit 0
+server tests: 23 passed, 0 failed
+[server_test] servers at once: max 1

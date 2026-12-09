@@ -1068,7 +1068,7 @@ static void repack_report(const char *path, RqModelOpts o) {
             if (round == 1 && q == 0) continue; // (the file's: once between the rounds)
             int bits = i < 0 ? 0 : r[i].bits;
             if (!repack_measure(path, o, bits, &t1, &t4, &w, err, sizeof(err))) {
-                if (i >= 0 && !r[i].ok) snprintf(r[i].err, sizeof(r[i].err), "%s", err);
+                if (i >= 0 && !r[i].ok) snprintf(r[i].err, sizeof(r[i].err), "%.*s", (int)sizeof(r[i].err) - 1, err);
                 continue;
             }
             double *a1 = i < 0 ? &c1 : &r[i].t1, *a4 = i < 0 ? &c4 : &r[i].t4;

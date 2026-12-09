@@ -466,7 +466,7 @@ static int parse_spec(App *a, const Js *root, Job *j, ReqErr *e) {
             get_int(sp, "lookup_min", 0, RQ_LOOKUP_LMAX, &lm, e) || get_num(sp, "tau", 0, 1, &tau, e)) {
             char m2[sizeof(e->msg)];
             snprintf(m2, sizeof(m2), "speculative.%s", e->msg + 1); // ('k' must be ... -> speculative.k' must ...)
-            snprintf(e->msg, sizeof(e->msg), "'%s", m2);
+            snprintf(e->msg, sizeof(e->msg), "'%.*s", (int)sizeof(e->msg) - 2, m2);
             e->param = "speculative";
             return -1;
         }

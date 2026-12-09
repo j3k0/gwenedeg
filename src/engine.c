@@ -1137,7 +1137,7 @@ static void dk_purge(Engine *e, double want) {
             dir_scan(p, 0, &newest);
             if (wall - newest < DK_STALE || (best[0] && newest >= bt)) continue;
             int fd = open(p, O_RDONLY | O_DIRECTORY | O_CLOEXEC); // (its lock: free now?)
-            char q[4096];
+            char q[4096 + 512]; // p can be PATH_MAX; leave room for /lock or a 255-byte filename
             snprintf(q, sizeof(q), "%s/lock", p);
             int lk = fd >= 0 ? open(q, O_RDWR | O_CLOEXEC) : -1, freed = lk >= 0 && !flock(lk, LOCK_EX | LOCK_NB);
             if (lk >= 0) close(lk);
@@ -1493,7 +1493,7 @@ static int dk_open(Engine *e, char *err, size_t errlen) {
             double used = !stat(p, &st) ? now - (wall - (double)st.st_mtime) : now - wall;
             dk_add(e, (int)id, used);
         } else if (end != s && !strcmp(end, ".draft.rqseq")) {
-            char q[4096];
+            char q[4096 + 512]; // p can be PATH_MAX; leave room for /lock or a 255-byte filename
             snprintf(q, sizeof(q), "%s/%ld.rqseq", e->dk_dir, id);
             if (access(q, F_OK)) unlink(p); // (an orphan)
         }

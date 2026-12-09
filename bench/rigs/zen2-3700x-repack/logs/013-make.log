@@ -1,0 +1,42 @@
+# 2026-12-09T22:33:55Z rc=0 45.9 s
+#  make -j16 gwenedeg gwenedeg-generic
+--- stdout
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -c src/model.c -o build/native/model.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -c src/gguf.c -o build/native/gguf.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -c src/forward.c -o build/native/forward.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -c src/tokenizer.c -o build/native/tokenizer.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -c src/sampler.c -o build/native/sampler.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -c src/chat.c -o build/native/chat.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -c src/threads.c -o build/native/threads.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -c src/spec.c -o build/native/spec.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -c src/seqfile.c -o build/native/seqfile.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -c src/json.c -o build/native/json.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -c src/constrain.c -o build/native/constrain.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -c src/http.c -o build/native/http.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -c src/engine.c -o build/native/engine.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -c src/serve.c -o build/native/serve.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -c src/tools.c -o build/native/tools.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -c src/chat_ink.c -o build/native/chat_ink.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -c src/cli.c -o build/native/cli.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/model.c -o build/generic/model.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/gguf.c -o build/generic/gguf.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/forward.c -o build/generic/forward.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/tokenizer.c -o build/generic/tokenizer.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/sampler.c -o build/generic/sampler.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/chat.c -o build/generic/chat.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/threads.c -o build/generic/threads.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/spec.c -o build/generic/spec.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/seqfile.c -o build/generic/seqfile.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/json.c -o build/generic/json.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/constrain.c -o build/generic/constrain.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/http.c -o build/generic/http.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/engine.c -o build/generic/engine.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/serve.c -o build/generic/serve.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/tools.c -o build/generic/tools.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/chat_ink.c -o build/generic/chat_ink.o
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 -DGWENEDEG_GENERIC -c src/cli.c -o build/generic/cli.o
+gcc -Ofast -march=native build/generic/model.o build/generic/gguf.o build/generic/forward.o build/generic/tokenizer.o build/generic/sampler.o build/generic/chat.o build/generic/threads.o build/generic/spec.o build/generic/seqfile.o build/generic/json.o build/generic/constrain.o build/generic/http.o build/generic/engine.o build/generic/serve.o build/generic/tools.o build/generic/chat_ink.o build/generic/cli.o -lm -lpthread -o gwenedeg-generic
+gcc -Ofast -march=native build/native/model.o build/native/gguf.o build/native/forward.o build/native/tokenizer.o build/native/sampler.o build/native/chat.o build/native/threads.o build/native/spec.o build/native/seqfile.o build/native/json.o build/native/constrain.o build/native/http.o build/native/engine.o build/native/serve.o build/native/tools.o build/native/chat_ink.o build/native/cli.o -lm -lpthread -o gwenedeg
+
+--- stderr
+

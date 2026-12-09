@@ -1,0 +1,14 @@
+# 2026-12-09T22:38:47Z rc=0 16.1 s
+# OMP_NUM_THREADS=8 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -c 131072 -n 64 -t 0 -r 0 -b 512 --page-cache keep --repack -k q8-dot -D mtp -G 6 --tau 0.5 -i Explain how CPU caches work, in detail.
+--- stdout
+# CPU Caches: A Detailed Explanation
+
+## The Fundamental Problem
+
+Modern CPUs execute instructions at speeds that dramatically outpace the ability of main memory (DRAM) to supply data. A CPU core might operate at 3–5 GHz, meaning it can begin a new instruction every ~0.2–0.3
+
+--- stderr
+
+[timing] prompt: 22 tok in 0.543 s (40.5 tok/s) | generated: 64 tok in 5.174 s (12.4 tok/s)
+[timing] speculative: draft mtp (blk.40, vocab 100000), k 6, tau 0.5: 38 passes, 29 drafted, 25 accepted (86.2%), 1.68 tok/pass | draft 0.784 s (67 steps), verify 4.369 s | mtp rows 92 (approx 0)
+

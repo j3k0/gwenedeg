@@ -1,7 +1,7 @@
 {
  "schema": 2,
  "updated_at": "2026-12-09",
- "commit": "a86d394",
+ "commit": "f5c070b",
  "source_url": "https://raw.githubusercontent.com/j3k0/gwenedeg/main/bench/benchmarks.json",
  "notes": "Canonical current benchmark & recipe dataset for fovea.cc/gwenedeg. rig_sweep is the final a0596bf verification run. Historical 2026-12-06 Zen 2/3/4 runs are superseded. Unmeasured CPU entries remain marked estimated: true.",
  "hero": {
@@ -1410,6 +1410,55 @@
       }
      }
     ]
+   }
+  ],
+  "benchmarking_note": "Qwen4 rows in the original three-rig tables are un-repacked baselines. See qwen4_repack_zen2 for the requested repacked fast-path measurements; existing faster Zen 4 repack/Q4T sections are preserved."
+ },
+ "qwen4_repack_zen2": {
+  "title": "Qwen4 --repack speed-up on Ryzen 7 3700X (Zen 2)",
+  "date": "2026-12-09",
+  "commit": "f5c070b",
+  "host": "AMD Ryzen 7 3700X, 8 physical cores, AVX2, 62.7 GiB RAM, NVMe",
+  "threads": 8,
+  "baseline_source": "bench/rigs/zen2-3700x-final/gwenedeg.json",
+  "repack_source": "bench/rigs/zen2-3700x-repack/gwenedeg.json",
+  "note": "Separate fresh 3700X auction boxes, same engine code and model files. Repack is the supported fast path. The existing Zen 4 Q4T hero and qwen4_zen4 repack table are unchanged. Q4T-v1 was not re-measured on Zen 2.",
+  "rows": [
+   {
+    "model": "Qwen4-35B-A3B UD-IQ4_XS",
+    "warm_512_unrepacked_tps": 53.3,
+    "warm_512_repacked_tps": 86.5,
+    "warm_512_speedup": 1.62,
+    "cold_512_unrepacked_tps": 39.3,
+    "cold_512_repacked_tps": 82.2,
+    "cold_512_speedup": 2.09,
+    "qsa_2389_unrepacked_tps": 38.7,
+    "qsa_2389_repacked_tps": 54.1,
+    "qsa_2389_speedup": 1.4,
+    "decode_unrepacked_tps": 10.4,
+    "decode_repacked_tps": 10.1,
+    "mtp_128k_unrepacked_tps": 13.1,
+    "mtp_128k_repacked_tps": 13.3,
+    "mtp_128k_repacked_accept_pct": 86.2,
+    "repacked_cmd": "OMP_NUM_THREADS=8 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen4-35B-A3B-GGUF/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf -c 4096 -n 128 -t 0 -r 0 -b 512 --page-cache keep --repack -i '/* runq serve'\\''s engine (serve.h): one thread runs every J...'"
+   },
+   {
+    "model": "Qwen4-35B-A3B UD-IQ3_XXS",
+    "warm_512_unrepacked_tps": 50.3,
+    "warm_512_repacked_tps": 87.0,
+    "warm_512_speedup": 1.73,
+    "cold_512_unrepacked_tps": 40.5,
+    "cold_512_repacked_tps": 82.1,
+    "cold_512_speedup": 2.03,
+    "qsa_2389_unrepacked_tps": 37.5,
+    "qsa_2389_repacked_tps": 55.0,
+    "qsa_2389_speedup": 1.47,
+    "decode_unrepacked_tps": 9.6,
+    "decode_repacked_tps": 9.8,
+    "mtp_128k_unrepacked_tps": 12.8,
+    "mtp_128k_repacked_tps": 12.8,
+    "mtp_128k_repacked_accept_pct": 80.6,
+    "repacked_cmd": "OMP_NUM_THREADS=8 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf -c 4096 -n 128 -t 0 -r 0 -b 512 --page-cache keep --repack -i '/* runq serve'\\''s engine (serve.h): one thread runs every J...'"
    }
   ]
  }

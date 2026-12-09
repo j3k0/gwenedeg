@@ -1,0 +1,13 @@
+# 2026-12-09T22:51:51Z rc=0 30.6 s
+# OMP_NUM_THREADS=8 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen3.8-27B-GSQ-RCO-GGUF/Qwen3.8-27B-GSQ-RCO-IQ3_S-mtp.gguf -c 98304 -n 64 -t 0 -r 0 -b 512 --page-cache keep --repack -k q4-dot -D mtp -G 6 --tau 0.5 -i Explain how CPU caches work, in detail.
+--- stdout
+CPU caches are small, high-speed memory structures located on the CPU die (or very close to it) that store copies of data from frequently used locations in main memory (RAM). Their primary purpose is to reduce the average time to access data by exploiting the principle of **locality of reference**.
+
+Below is a detailed
+
+--- stderr
+[repack] IQ3_S (144), IQ3_XXS (78) as 4-bit codes: +1.37 GiB, weights 12.23 GiB
+
+[timing] prompt: 22 tok in 1.651 s (13.3 tok/s) | generated: 64 tok in 15.307 s (4.2 tok/s)
+[timing] speculative: draft mtp (blk.64, vocab 100000), k 6, tau 0.5: 27 passes, 60 drafted, 36 accepted (60.0%), 2.37 tok/pass | draft 1.754 s (84 steps), verify 13.441 s | mtp rows 120 (approx 0)
+

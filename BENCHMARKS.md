@@ -213,6 +213,8 @@ fetched and checked. Raw data: `bench/rigs/*-final/` and the canonical `bench/be
 
 llama.cpp `527b671` and ik_llama.cpp `d6960b3`, `-DGGML_NATIVE=ON`, `llama-bench -p 512 -n 128 -r 2 -fa on`.
 gwenedeg: `-t 0 -r 0 --page-cache keep`, best of 2 warm runs. MTP: 64 tokens at 128K (Qwen4) or 98K (27B).
+The Qwen4 rows in these three tables are the **un-repacked baseline**; the Zen 2 `--repack` fast-path supplement below
+shows the speed-up. The existing Zen 4 `--repack` and Q4T tables above are unchanged.
 
 ### AMD Ryzen 7 7700 8-Core (`zen4-7700-final`)
 
@@ -255,6 +257,20 @@ gwenedeg: `-t 0 -r 0 --page-cache keep`, best of 2 warm runs. MTP: 64 tokens at 
 | Qwen3.5-4B Q8_0 | 40.2 | 6.8 | 39.2 (1,500) | — | 66.3 / 6.8 | 101.3 / 7.2 | — |
 | Qwen3.5-0.8B Q8_0 | 261.4 | 34.7 | 250.0 (1,500) | — | 403.2 / 35.5 | 598.2 / 37.3 | — |
 | Qwen3-0.6B Q8_0 | 273.3 | 42.1 | 205.3 (1,500) | — | 469.4 / 50.0 | 668.2 / 47.3 | — |
+
+### Zen 2 Qwen4 `--repack` supplement (`f5c070b`)
+
+A second fresh Ryzen 7 3700X ran the same Qwen4 commands with `--repack` on all physical cores. The baseline and
+repacked runs are kept separate rather than mixing them into the cross-engine table. Raw logs:
+`bench/rigs/zen2-3700x-repack/`; canonical data: `bench/benchmarks.json` → `qwen4_repack_zen2`.
+
+| model | warm ~512, raw → repack | cold ~512, raw → repack | 2,389 QSA, raw → repack | decode, raw → repack |
+|---|---:|---:|---:|---:|
+| Qwen4-35B-A3B UD-IQ4_XS | 53.3 → **86.5 tok/s (1.62×)** | 39.3 → **82.2 (2.09×)** | 38.7 → **54.1 (1.40×)** | 10.4 → 10.1 |
+| Qwen4-35B-A3B UD-IQ3_XXS | 50.3 → **87.0 tok/s (1.73×)** | 40.5 → **82.1 (2.03×)** | 37.5 → **55.0 (1.47×)** | 9.6 → 9.8 |
+
+Decode is memory-bound and unchanged within noise. Q4T-v1 was not re-measured on Zen 2; the faster existing Q4T
+hero remains the canonical Q4T measurement.
 
 
 ## Rented rigs: Zen 2, Zen 3, Zen 4 vs llama.cpp and ik_llama.cpp (2026-12-06 / 07)

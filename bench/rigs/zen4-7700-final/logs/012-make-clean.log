@@ -1,0 +1,7 @@
+# 2026-12-09T14:08:01Z rc=0 0.0 s
+#  make clean
+--- stdout
+rm -rf gwenedeg gwenedeg-debug gwenedeg-generic gwenedeg-portable gwenedeg-debug.dSYM tests/kernels/kq_neon_test tests/kernels/iq_neon_test build
+
+--- stderr
+

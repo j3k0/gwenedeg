@@ -1,0 +1,20 @@
+{
+ "sets": [
+  "3.5-0.8b-q3km",
+  "3.5-0.8b-q4km",
+  "3.5-0.8b-q8",
+  "3.5-4b-q8",
+  "3.8-27b-iq3s-mtp",
+  "3.8-27b-q4km",
+  "hf",
+  "q4e-35b-iq3xxs",
+  "q4e-35b-iq4xs",
+  "q4km",
+  "q8gguf"
+ ],
+ "rc": 0,
+ "seconds": 952,
+ "tail": "tch   vocab.json (2.8 MB)\n  ok      vocab.json\n  fetch   tokenizer.json (11.4 MB)\n  ok      tokenizer.json\n  fetch   model.safetensors (1503.3 MB)\n  ok      model.safetensors\n[q4e-35b-iq3xxs] unsloth/Qwen4-35B-A3B-GGUF @ 85a51187d937d87d799be9a10fa30732ee31432c -> /root/gwenedeg/models/Qwen4-35B-A3B-GGUF\n  fetch   UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf (17215.0 MB)\n  ok      UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf\n  fetch   UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf (11520.3 MB)\n  ok      UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf\n[q4e-35b-iq4xs] unsloth/Qwen4-35B-A3B-GGUF @ 85a51187d937d87d799be9a10fa30732ee31432c -> /root/gwenedeg/models/Qwen4-35B-A3B-GGUF\n  fetch   UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf (20516.3 MB)\n  ok      UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf\n  link    UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf -> /root/gwenedeg/models/Qwen4-35B-A3B-GGUF/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS-00002-of-00002.gguf\n  ok      UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00002-of-00002.gguf (already present)\n[q4km] unsloth/Qwen3-0.6B-GGUF @ 50968a4468ef4233ed78cd7c3de230dd1d61a56b -> /root/gwenedeg/models/Qwen3-0.6B-GGUF\n  fetch   Qwen3-0.6B-Q4_K_M.gguf (396.7 MB)\n  ok      Qwen3-0.6B-Q4_K_M.gguf\n[q8gguf] unsloth/Qwen3-0.6B-GGUF @ 50968a4468ef4233ed78cd7c3de230dd1d61a56b -> /root/gwenedeg/models/Qwen3-0.6B-GGUF\n  fetch   Qwen3-0.6B-Q8_0.gguf (639.4 MB)\n  ok      Qwen3-0.6B-Q8_0.gguf\ndone\n",
+ "bin": true,
+ "step_seconds": 1006
+}

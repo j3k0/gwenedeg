@@ -7,7 +7,13 @@ and the README can be updated without re-measuring anything.
 Numbers live in [README.md](README.md#headline-numbers) (current, one set) and [BENCHMARKS.md](BENCHMARKS.md) (every
 table, labelled with its release). Measurements and setups behind a figure are linked from each.
 
-## Unreleased
+## v0.6 — 2026-12-09
+
+Production readiness, Q4T hardening and the final Zen 2 / Zen 3 / Zen 4 sweep. Final results live in
+`bench/benchmarks.json` (`rig_sweep`) and `bench/rigs/*-final/`: Zen 4 7700 **1969/1969 tests**,
+Zen 3 5950X 1948/1949 and Zen 2 3700X 1947/1949, with every failing timing check passing in an isolated rerun
+(66/66 and 15/15). All three builds have zero warnings, all Qwen4 smoke checks pass, and `q4e-simd-test` is
+21/21 + 21/21. Q4T remains experimental.
 
 - **Experimental native SIMD pre-tiled `GGML_Q4T` (`type = 200`) format & streaming converter (the on-disk format may change before v1.1): (`fc63c3d`, `a8cba61`, `088814d`):**
   - 4.50 bpw on-disk tiled layout (64 B header + 576 B cache-line-aligned 16×64 tiles, K-interleaved nibbles) for

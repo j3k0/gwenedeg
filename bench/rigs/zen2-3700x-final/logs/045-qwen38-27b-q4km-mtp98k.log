@@ -1,0 +1,12 @@
+# 2026-12-09T20:28:30Z rc=0 18.9 s
+# OMP_NUM_THREADS=8 /root/gwenedeg/gwenedeg /root/gwenedeg/models/Qwen3.8-27B-GGUF/Qwen3.8-27B-Q4_K_M.gguf -c 98304 -n 64 -t 0 -r 0 -b 512 --page-cache keep -k q4-dot -D mtp -G 6 --tau 0.5 -i Explain how CPU caches work, in detail.
+--- stdout
+CPU caches are small, high-speed memory blocks located on the CPU chip itself. They exist to bridge the massive speed gap between the CPU (which operates in nanoseconds) and main memory (RAM), which operates in tens of nanoseconds.
+
+Here is a detailed explanation of how CPU caches work, covering their hierarchy,
+
+--- stderr
+
+[timing] prompt: 22 tok in 1.606 s (13.7 tok/s) | generated: 64 tok in 14.155 s (4.5 tok/s)
+[timing] speculative: draft mtp (blk.64, vocab 100000), k 6, tau 0.5: 20 passes, 73 drafted, 43 accepted (58.9%), 3.20 tok/pass | draft 1.995 s (85 steps), verify 12.037 s | mtp rows 128 (approx 0)
+

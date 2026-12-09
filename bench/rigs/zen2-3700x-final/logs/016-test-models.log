@@ -1,0 +1,159 @@
+# 2026-12-09T20:03:01Z rc=1 1025.9 s
+# TMPDIR=/var/tmp bash tests/run_tests.sh --models --model-tags 3.5-4b-q8,3.8-27b-q4km
+--- stdout
+test processes: no cap (MemAvailable 61.4 GiB; GWENEDEG_TEST_PROCS=N sets it)
+== models
+PASS  models/3.5-4b-q8/render/r0_one_turn  [qwen3.5] -r 0: 14 tokens, = HF's apply_chat_template
+PASS  models/3.5-4b-q8/render/r0_system  [qwen3.5] -r 0: 28 tokens, = HF's apply_chat_template
+PASS  models/3.5-4b-q8/render/r0_multi_turn  [qwen3.5] -r 0: 39 tokens (gwenedeg's documented form, not HF's)
+PASS  models/3.5-4b-q8/render/r0_reasoning_history  [qwen3.5] -r 0: 58 tokens (gwenedeg's documented form, not HF's)
+PASS  models/3.5-4b-q8/render/r0_unicode  [qwen3.5] -r 0: 32 tokens, = HF's apply_chat_template
+PASS  models/3.5-4b-q8/render/r0_spaces  [qwen3.5] -r 0: 41 tokens (gwenedeg's documented form, not HF's)
+PASS  models/3.5-4b-q8/render/r1_one_turn  [qwen3.5] -r 1: 12 tokens, = HF's apply_chat_template
+PASS  models/3.5-4b-q8/render/r1_system  [qwen3.5] -r 1: 26 tokens, = HF's apply_chat_template
+PASS  models/3.5-4b-q8/render/r1_multi_turn  [qwen3.5] -r 1: 33 tokens, = HF's apply_chat_template
+PASS  models/3.5-4b-q8/render/r1_reasoning_history  [qwen3.5] -r 1: 41 tokens, = HF's apply_chat_template
+PASS  models/3.5-4b-q8/render/r1_unicode  [qwen3.5] -r 1: 30 tokens, = HF's apply_chat_template
+PASS  models/3.5-4b-q8/render/r1_spaces  [qwen3.5] -r 1: 35 tokens, = HF's apply_chat_template
+PASS  models/3.5-4b-q8/render/r0_tools_one_turn  [qwen3.5] -r 0: 525 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.5-4b-q8/render/r0_tools_no_system  [qwen3.5] -r 0: 518 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.5-4b-q8/render/r0_tools_empty_system  [qwen3.5] -r 0: 518 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.5-4b-q8/render/r0_tool_round_trip  [qwen3.5] -r 0: 583 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.5-4b-q8/render/r0_tool_calls_multi  [qwen3.5] -r 0: 835 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.5-4b-q8/render/r0_tool_reasoning  [qwen3.5] -r 0: 640 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.5-4b-q8/render/r0_tool_history_no_tools  [qwen3.5] -r 0: 75 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.5-4b-q8/render/r0_tool_response_user  [qwen3.5] -r 0: 574 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.5-4b-q8/render/r0_tool_think_text  [qwen3.5] -r 0: 585 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.5-4b-q8/render/r1_tools_one_turn  [qwen3.5] -r 1: 523 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.5-4b-q8/render/r1_tools_no_system  [qwen3.5] -r 1: 516 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.5-4b-q8/render/r1_tools_empty_system  [qwen3.5] -r 1: 516 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.5-4b-q8/render/r1_tool_round_trip  [qwen3.5] -r 1: 581 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.5-4b-q8/render/r1_tool_calls_multi  [qwen3.5] -r 1: 833 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.5-4b-q8/render/r1_tool_reasoning  [qwen3.5] -r 1: 638 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.5-4b-q8/render/r1_tool_history_no_tools  [qwen3.5] -r 1: 73 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.5-4b-q8/render/r1_tool_response_user  [qwen3.5] -r 1: 572 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.5-4b-q8/render/r1_tool_think_text  [qwen3.5] -r 1: 583 tokens (request with tools), = HF's apply_chat_template
+FAIL  models/3.5-4b-q8/greedy  'ustralia does not have a single capital city; instead, it has three capitals: Canberra (the national capital), the state'  <- golden 'Australia does not have a single capital city; instead, it has three capitals: Canberra (the capital of the Commonwealth of'
+PASS  models/3.5-4b-q8/logits_q8_hf/chat  15 positions: cos pos0 0.9999, mean 0.99984 min 0.99922, top1 15/15
+PASS  models/3.5-4b-q8/logits_q8_hf/code  25 positions: cos pos0 0.9999, mean 0.99992 min 0.99985, top1 25/25
+PASS  models/3.5-4b-q8/logits_q8_hf/en  15 positions: cos pos0 0.9999, mean 0.99988 min 0.99971, top1 15/15
+PASS  models/3.5-4b-q8/logits_q8_hf/long2  7 positions: cos mean 0.99926 min 0.99836, top1 7/7
+PASS  models/3.5-4b-q8/logits_q8_hf/cos_pooled  0.99981 over 59 positions (min 0.997)
+PASS  models/3.5-4b-q8/logits_ref/chat  15 positions: cos pos0 0.9999, mean 0.99987 min 0.99912, top1 15/15
+PASS  models/3.5-4b-q8/logits_ref/code  25 positions: cos pos0 0.9999, mean 0.99994 min 0.99987, top1 25/25
+PASS  models/3.5-4b-q8/logits_ref/en  15 positions: cos pos0 0.9999, mean 0.99992 min 0.99977, top1 15/15
+PASS  models/3.5-4b-q8/logits_ref/long2  7 positions: cos mean 0.99937 min 0.99847, top1 7/7
+PASS  models/3.5-4b-q8/logits_ref/cos_pooled  0.99985 over 59 positions (min 0.997)
+PASS  models/3.5-4b-q8/batched/en_b7  -b 7 vs -b 1: bit-identical
+PASS  models/3.5-4b-q8/batched/en_b64  -b 64 vs -b 1: bit-identical
+PASS  models/3.5-4b-q8/batched/all_b64  -b 64 vs -b 1: bit-identical
+PASS  models/3.5-4b-q8/batched/long2_b512  -b 512 vs -b 64 (297 tokens): bit-identical
+PASS  models/3.5-4b-q8/threads/all_b64  8 vs 3 threads: bit-identical
+PASS  models/3.5-4b-q8/kernels/en_b1  AVX-512 vs generic: bit-identical
+PASS  models/3.5-4b-q8/kernels/en_b7  AVX-512 vs generic: bit-identical
+PASS  models/3.5-4b-q8/kernels/en_b64  AVX-512 vs generic: bit-identical
+PASS  models/3.5-4b-q8/api_digest_generic  8 batched passes (batched decode rows, ...): AVX-512 == generic
+PASS  models/3.5-4b-q8/api  api_test (batched decode rows == alone, mixed passes, ...): 34/34 passed
+PASS  models/3.5-4b-q8/server/models  id 'Qwen3.5-4B-Q8_0', chat template qwen3.5 in the log: True
+FAIL  models/3.5-4b-q8/server/greedy_eq_cli  'Australia does not have a single capital city; instead, it has three capitals: Canberra (the national capital), the state' vs the CLI 'Australia does not have a single capital city; instead, it has three capitals: Canberra (the capital of the Commonwealth of'
+PASS  models/3.5-4b-q8/server/constrained  '{"tier": "SIMPLE"}'
+      (3.5-4b-q8: 697.6 s)
+PASS  models/3.8-27b-q4km/render/r0_one_turn  [qwen3.8] -r 0: 14 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r0_system  [qwen3.8] -r 0: 28 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r0_multi_turn  [qwen3.8] -r 0: 39 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r0_reasoning_history  [qwen3.8] -r 0: 54 tokens, = HF's with reasoning_content
+PASS  models/3.8-27b-q4km/render/r0_unicode  [qwen3.8] -r 0: 32 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r0_spaces  [qwen3.8] -r 0: 41 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r0_developer  [qwen3.8] -r 0: 23 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r0_two_systems  [qwen3.8] -r 0: 28 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r0_empty_system  [qwen3.8] -r 0: 14 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_one_turn  [qwen3.8] -r 1: 54 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_system  [qwen3.8] -r 1: 64 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_multi_turn  [qwen3.8] -r 1: 79 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_reasoning_history  [qwen3.8] -r 1: 90 tokens, = HF's with reasoning_content
+PASS  models/3.8-27b-q4km/render/r1_unicode  [qwen3.8] -r 1: 72 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_spaces  [qwen3.8] -r 1: 77 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_developer  [qwen3.8] -r 1: 59 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_two_systems  [qwen3.8] -r 1: 64 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_empty_system  [qwen3.8] -r 1: 54 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_one_turn_medium  [qwen3.8] -r 1 -e medium: 12 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_system_medium  [qwen3.8] -r 1 -e medium: 26 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_multi_turn_medium  [qwen3.8] -r 1 -e medium: 37 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_reasoning_history_medium  [qwen3.8] -r 1 -e medium: 52 tokens, = HF's with reasoning_content
+PASS  models/3.8-27b-q4km/render/r1_unicode_medium  [qwen3.8] -r 1 -e medium: 30 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_spaces_medium  [qwen3.8] -r 1 -e medium: 39 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_developer_medium  [qwen3.8] -r 1 -e medium: 21 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_two_systems_medium  [qwen3.8] -r 1 -e medium: 26 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_empty_system_medium  [qwen3.8] -r 1 -e medium: 12 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_one_turn_low  [qwen3.8] -r 1 -e low: 42 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_system_low  [qwen3.8] -r 1 -e low: 52 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_multi_turn_low  [qwen3.8] -r 1 -e low: 67 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_reasoning_history_low  [qwen3.8] -r 1 -e low: 78 tokens, = HF's with reasoning_content
+PASS  models/3.8-27b-q4km/render/r1_unicode_low  [qwen3.8] -r 1 -e low: 60 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_spaces_low  [qwen3.8] -r 1 -e low: 65 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_developer_low  [qwen3.8] -r 1 -e low: 47 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_two_systems_low  [qwen3.8] -r 1 -e low: 52 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_empty_system_low  [qwen3.8] -r 1 -e low: 42 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_one_turn_high  [qwen3.8] -r 1 -e high: 54 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_system_high  [qwen3.8] -r 1 -e high: 64 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_multi_turn_high  [qwen3.8] -r 1 -e high: 79 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_reasoning_history_high  [qwen3.8] -r 1 -e high: 90 tokens, = HF's with reasoning_content
+PASS  models/3.8-27b-q4km/render/r1_unicode_high  [qwen3.8] -r 1 -e high: 72 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_spaces_high  [qwen3.8] -r 1 -e high: 77 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_developer_high  [qwen3.8] -r 1 -e high: 59 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_two_systems_high  [qwen3.8] -r 1 -e high: 64 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_empty_system_high  [qwen3.8] -r 1 -e high: 54 tokens, = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r0_tools_one_turn  [qwen3.8] -r 0: 525 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r0_tools_no_system  [qwen3.8] -r 0: 518 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r0_tools_empty_system  [qwen3.8] -r 0: 518 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r0_tool_round_trip  [qwen3.8] -r 0: 583 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r0_tool_calls_multi  [qwen3.8] -r 0: 849 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r0_tool_reasoning  [qwen3.8] -r 0: 640 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r0_tool_history_no_tools  [qwen3.8] -r 0: 75 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r0_tool_response_user  [qwen3.8] -r 0: 574 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r0_tools_developer  [qwen3.8] -r 0: 530 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_tools_one_turn  [qwen3.8] -r 1: 561 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_tools_no_system  [qwen3.8] -r 1: 554 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_tools_empty_system  [qwen3.8] -r 1: 554 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_tool_round_trip  [qwen3.8] -r 1: 619 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_tool_calls_multi  [qwen3.8] -r 1: 885 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_tool_reasoning  [qwen3.8] -r 1: 676 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_tool_history_no_tools  [qwen3.8] -r 1: 115 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_tool_response_user  [qwen3.8] -r 1: 610 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_tools_developer  [qwen3.8] -r 1: 566 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_tools_one_turn_low  [qwen3.8] -r 1 -e low: 549 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_tools_no_system_low  [qwen3.8] -r 1 -e low: 542 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_tools_empty_system_low  [qwen3.8] -r 1 -e low: 542 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_tool_round_trip_low  [qwen3.8] -r 1 -e low: 607 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_tool_calls_multi_low  [qwen3.8] -r 1 -e low: 873 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_tool_reasoning_low  [qwen3.8] -r 1 -e low: 664 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_tool_history_no_tools_low  [qwen3.8] -r 1 -e low: 103 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_tool_response_user_low  [qwen3.8] -r 1 -e low: 598 tokens (request with tools), = HF's apply_chat_template
+PASS  models/3.8-27b-q4km/render/r1_tools_developer_low  [qwen3.8] -r 1 -e low: 554 tokens (request with tools), = HF's apply_chat_template
+FAIL  models/3.8-27b-q4km/greedy  '<think>\nWe need answer user\'s question: "What is the capital of Australia? Answer in one sentence." Simple. Final one'  <- golden '<think>\nWe need to answer user: "What is the capital of Australia? Answer in one sentence." Simple. Final one sentence'
+PASS  models/3.8-27b-q4km/logits_ref/chat  15 positions: cos pos0 1.0000, mean 0.99994 min 0.99983, top1 15/15
+PASS  models/3.8-27b-q4km/logits_ref/code  25 positions: cos pos0 1.0000, mean 0.99995 min 0.99990, top1 25/25
+PASS  models/3.8-27b-q4km/logits_ref/en  15 positions: cos pos0 1.0000, mean 0.99997 min 0.99995, top1 15/15
+PASS  models/3.8-27b-q4km/logits_ref/long2  7 positions: cos mean 0.99981 min 0.99954, top1 7/7
+PASS  models/3.8-27b-q4km/logits_ref/cos_pooled  0.99994 over 59 positions (min 0.997)
+PASS  models/3.8-27b-q4km/batched/en_b7  -b 7 vs -b 1: bit-identical
+PASS  models/3.8-27b-q4km/batched/en_b64  -b 64 vs -b 1: bit-identical
+PASS  models/3.8-27b-q4km/batched/all_b64  -b 64 vs -b 1: bit-identical
+PASS  models/3.8-27b-q4km/batched/long2_b512  -b 512 vs -b 64 (297 tokens): bit-identical
+PASS  models/3.8-27b-q4km/threads/all_b64  8 vs 3 threads: bit-identical
+PASS  models/3.8-27b-q4km/kernels/en_b1  AVX-512 vs generic: bit-identical
+PASS  models/3.8-27b-q4km/kernels/en_b7  AVX-512 vs generic: bit-identical
+      3.8-27b-q4km: api_test skipped (memory)
+PASS  models/3.8-27b-q4km/server/models  id 'Qwen3.8-27B-Q4_K_M', chat template qwen3.8 in the log: True
+PASS  models/3.8-27b-q4km/server/greedy_thinking  reasoning 109 chars, content 0 chars (24 tokens)
+PASS  models/3.8-27b-q4km/server/constrained  '{"tier": "SIMPLE"}'
+      (3.8-27b-q4km: 328.1 s)
+   (1025.8 s)
+
+Summary: 139 passed, 3 failed, 0 xfail, 0 xpass, 1025.8 s (OMP_NUM_THREADS=8)
+  FAILED: models/3.5-4b-q8/greedy
+  FAILED: models/3.5-4b-q8/server/greedy_eq_cli
+  FAILED: models/3.8-27b-q4km/greedy
+
+--- stderr
+

@@ -1,0 +1,7 @@
+# 2026-12-09T18:39:53Z rc=0 27.3 s
+#  bash scripts/setup_venv.sh
+--- stdout
+torch 2.7.0+cpu | transformers 4.53.0
+
+--- stderr
+

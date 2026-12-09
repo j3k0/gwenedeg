@@ -199,7 +199,67 @@ shard 2: 21.76 GB `ngram-Q8_0`); `ik_llama.cpp` `acb18b1` (`-DGGML_NATIVE=ON`, `
 | `gwenedeg` native `Q4T` (`--all`, 0 ms repack) | 6 / 12 | 41.1 / 50.5 | 26.4 *(6T)* | 11.0 / **11.7** | 10.0 *(6T, 40% acc)* | 24.5 s / **21.6 s** |
 | **`gwenedeg` `Q4T-hp + --repack` (`088814d`)** | 12 | **54.5** | **39.7** | **11.2** | 10.6 *(35% acc)* | **21.8 s** |
 
+## Final rig sweep: Zen 2 / Zen 3 / Zen 4 (2026-12-09, `a0596bf`)
+
+Final release candidate verification, one fresh auction box per CPU family, all on `a0596bf` (security fixes included).
+`scripts/rig_bench.py` on every physical core, warm unless marked cold. Every box was cancelled after its results were
+fetched and checked. Raw data: `bench/rigs/*-final/` and the canonical `bench/benchmarks.json` `rig_sweep`.
+
+| rig | make test | make test-models | Qwen4 smoke |
+|---|---|---|---|
+| Zen 4 7700 | **1969 / 1969** | exit 0 | all green |
+| Zen 3 5950X | 1948 / 1949 | exit 0 | all green; basic server rerun 66/66 |
+| Zen 2 3700X | 1947 / 1949 | exit 0 | all green; basic server rerun 66/66 and admit 15/15 |
+
+llama.cpp `527b671` and ik_llama.cpp `d6960b3`, `-DGGML_NATIVE=ON`, `llama-bench -p 512 -n 128 -r 2 -fa on`.
+gwenedeg: `-t 0 -r 0 --page-cache keep`, best of 2 warm runs. MTP: 64 tokens at 128K (Qwen4) or 98K (27B).
+
+### AMD Ryzen 7 7700 8-Core (`zen4-7700-final`)
+
+8 cores, avx512-vnni, 62.0 GiB, read bandwidth 56.1 GB/s; `a0596bf`, 8 threads.
+
+| model | prefill ~512 | decode | longer prefill | MTP decode (accepted) | llama.cpp pp512 / tg128 | ik_llama.cpp pp512 / tg128 | cold prefill / decode |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Qwen4-35B-A3B UD-IQ4_XS | 113.4 | 17.2 | 77.7 (2,389 QSA) | 23.8 (90%) | 174.0 / 17.7 | 333.0 / 18.5 | 85.1 / 16.5 |
+| Qwen4-35B-A3B UD-IQ3_XXS | 97.0 | 16.1 | 69.6 (2,389 QSA) | 22.4 (88%) | 166.2 / 16.6 | 317.6 / 17.3 | 79.9 / 15.5 |
+| Qwen3.8-27B IQ3_S (ISTA, MTP) | 69.9 | 4.0 | 69.3 (1,500) | 6.9 (58%) | 48.4 / 3.9 | 75.9 / 3.7 | — |
+| Qwen3.8-27B Q4_K_M | 66.7 | 3.2 | 65.9 (1,500) | 7.3 (58%) | 34.4 / 3.2 | 74.5 / 3.2 | — |
+| Qwen3.5-4B Q8_0 | 420.1 | 11.0 | 424.1 (1,500) | — | 149.2 / 11.5 | 410.3 / 11.5 | — |
+| Qwen3.5-0.8B Q8_0 | 2372.7 | 59.2 | 2389.6 (1,500) | — | 904.8 / 60.1 | 2165.1 / 61.2 | — |
+| Qwen3-0.6B Q8_0 | 2672.0 | 72.3 | 2162.5 (1,500) | — | 1082.5 / 79.5 | 2386.0 / 78.7 | — |
+
+### AMD Ryzen 9 5950X 16-Core (`zen3-5950x-final`)
+
+16 cores, avx2, 125.7 GiB, read bandwidth 40.4 GB/s; `a0596bf`, 16 threads.
+
+| model | prefill ~512 | decode | longer prefill | MTP decode (accepted) | llama.cpp pp512 / tg128 | ik_llama.cpp pp512 / tg128 | cold prefill / decode |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Qwen4-35B-A3B UD-IQ4_XS | 105.6 | 12.1 | 76.7 (2,389 QSA) | 14.9 (78%) | 129.3 / 11.4 | 227.4 / 12.2 | 77.0 / 11.8 |
+| Qwen4-35B-A3B UD-IQ3_XXS | 88.7 | 11.9 | 68.8 (2,389 QSA) | 15.7 (82%) | 124.1 / 11.1 | 216.4 / 12.0 | 73.4 / 11.6 |
+| Qwen3.8-27B IQ3_S (ISTA, MTP) | 31.4 | 2.7 | 30.5 (1,500) | 4.8 (60%) | 32.7 / 3.0 | 39.0 / 3.1 | — |
+| Qwen3.8-27B Q4_K_M | 30.8 | 2.2 | 30.1 (1,500) | 5.0 (59%) | 29.4 / 2.2 | 39.0 / 2.3 | — |
+| Qwen3.5-4B Q8_0 | 93.6 | 7.5 | 89.3 (1,500) | — | 139.5 / 7.7 | 231.0 / 8.0 | — |
+| Qwen3.5-0.8B Q8_0 | 584.0 | 39.6 | 530.0 (1,500) | — | 799.2 / 41.6 | 1301.2 / 42.8 | — |
+| Qwen3-0.6B Q8_0 | 605.9 | 48.9 | 422.2 (1,500) | — | 978.2 / 55.8 | 1468.5 / 55.9 | — |
+
+### AMD Ryzen 7 3700X 8-Core (`zen2-3700x-final`)
+
+8 cores, avx2, 62.7 GiB, read bandwidth 36.1 GB/s; `a0596bf`, 8 threads.
+
+| model | prefill ~512 | decode | longer prefill | MTP decode (accepted) | llama.cpp pp512 / tg128 | ik_llama.cpp pp512 / tg128 | cold prefill / decode |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Qwen4-35B-A3B UD-IQ4_XS | 53.3 | 10.4 | 38.7 (2,389 QSA) | 13.1 (78%) | 70.3 / 10.0 | 106.2 / 11.0 | 39.3 / 10.0 |
+| Qwen4-35B-A3B UD-IQ3_XXS | 50.3 | 9.6 | 37.5 (2,389 QSA) | 12.8 (82%) | 68.5 / 9.6 | 99.7 / 10.7 | 40.5 / 9.2 |
+| Qwen3.8-27B IQ3_S (ISTA, MTP) | 14.0 | 2.4 | 13.7 (1,500) | 4.2 (60%) | 14.5 / 2.1 | 16.3 / 2.5 | — |
+| Qwen3.8-27B Q4_K_M | 15.3 | 2.0 | 14.9 (1,500) | 4.6 (59%) | 14.3 / 1.9 | 16.2 / 2.0 | — |
+| Qwen3.5-4B Q8_0 | 40.2 | 6.8 | 39.2 (1,500) | — | 66.3 / 6.8 | 101.3 / 7.2 | — |
+| Qwen3.5-0.8B Q8_0 | 261.4 | 34.7 | 250.0 (1,500) | — | 403.2 / 35.5 | 598.2 / 37.3 | — |
+| Qwen3-0.6B Q8_0 | 273.3 | 42.1 | 205.3 (1,500) | — | 469.4 / 50.0 | 668.2 / 47.3 | — |
+
+
 ## Rented rigs: Zen 2, Zen 3, Zen 4 vs llama.cpp and ik_llama.cpp (2026-12-06 / 07)
+
+The original sweep below predates the final Qwen4 speedups and the AVX2 Q8A kernel. Use the final tables above for current numbers.
 
 Three auction boxes, billed by the hour, each set up from scratch (Debian 13, gcc 14.2) and measured by
 `scripts/rig_bench.py` (see [Methodology](#methodology)). All three runs ran the same sweep on the same files.

@@ -1,0 +1,80 @@
+# 2026-12-09T18:41:46Z rc=0 13.7 s
+#  make q4e-simd-test
+--- stdout
+gcc -Ofast -march=native -D_FILE_OFFSET_BITS=64 tests/kernels/q4e_simd_test.c -lm -lpthread -o build/q4e_simd_test_avx512
+gcc -O3 -mavx2 -mfma -mf16c -mno-avx512f -D_FILE_OFFSET_BITS=64 tests/kernels/q4e_simd_test.c -lm -lpthread -o build/q4e_simd_test_avx2
+build/q4e_simd_test_avx512
+Testing 21 quant types on AVX2 INT8 (nrows=16, k=512)...
+  PASS F16       min_cos=1.000000  max_rel_l2=0.00000
+  PASS BF16      min_cos=1.000000  max_rel_l2=0.00000
+  PASS Q8_0      min_cos=0.999989  max_rel_l2=0.00474
+  PASS Q4_0      min_cos=0.999981  max_rel_l2=0.00621
+  PASS Q4_1      min_cos=0.999990  max_rel_l2=0.00469
+  PASS Q5_0      min_cos=0.999993  max_rel_l2=0.00369
+  PASS Q5_1      min_cos=0.999985  max_rel_l2=0.00561
+  PASS IQ4_NL    min_cos=0.999992  max_rel_l2=0.00391
+  PASS Q2_K      min_cos=0.999989  max_rel_l2=0.00489
+  PASS Q3_K      min_cos=0.999994  max_rel_l2=0.00341
+  PASS Q4_K      min_cos=0.999982  max_rel_l2=0.00641
+  PASS Q5_K      min_cos=0.999979  max_rel_l2=0.00647
+  PASS Q6_K      min_cos=0.999983  max_rel_l2=0.00582
+  PASS IQ1_S     min_cos=0.999992  max_rel_l2=0.00396
+  PASS IQ1_M     min_cos=0.999990  max_rel_l2=0.00442
+  PASS IQ2_XXS   min_cos=0.999993  max_rel_l2=0.00377
+  PASS IQ2_XS    min_cos=0.999992  max_rel_l2=0.00411
+  PASS IQ2_S     min_cos=0.999988  max_rel_l2=0.00533
+  PASS IQ3_XXS   min_cos=0.999991  max_rel_l2=0.00456
+  PASS IQ3_S     min_cos=0.999989  max_rel_l2=0.00484
+  PASS IQ4_XS    min_cos=0.999988  max_rel_l2=0.00481
+Result (AVX2 INT8): 21/21 passed
+Testing 11 repacked VNNI-tiled types on AVX2 INT8 (nrows=20, k=512)...
+  PASS Q8_0/rp    min_cos=0.999993  max_rel_l2=0.00366  det=bit-exact
+  PASS Q4_K/rp    min_cos=0.999985  max_rel_l2=0.00547  det=bit-exact
+  PASS Q5_K/rp    min_cos=0.999991  max_rel_l2=0.00428  det=bit-exact
+  PASS Q6_K/rp    min_cos=0.999988  max_rel_l2=0.00494  det=bit-exact
+  PASS IQ1_M/rp   min_cos=0.999989  max_rel_l2=0.00467  det=bit-exact
+  PASS IQ2_XXS/rp min_cos=0.999986  max_rel_l2=0.00533  det=bit-exact
+  PASS IQ2_XS/rp  min_cos=0.999985  max_rel_l2=0.00565  det=bit-exact
+  PASS IQ2_S/rp   min_cos=0.999993  max_rel_l2=0.00386  det=bit-exact
+  PASS IQ3_XXS/rp min_cos=0.999993  max_rel_l2=0.00395  det=bit-exact
+  PASS IQ3_S/rp   min_cos=0.999990  max_rel_l2=0.00439  det=bit-exact
+  PASS IQ4_XS/rp  min_cos=0.999992  max_rel_l2=0.00407  det=bit-exact
+build/q4e_simd_test_avx2
+Testing 21 quant types on AVX2 INT8 (nrows=16, k=512)...
+  PASS F16       min_cos=1.000000  max_rel_l2=0.00000
+  PASS BF16      min_cos=1.000000  max_rel_l2=0.00000
+  PASS Q8_0      min_cos=0.999989  max_rel_l2=0.00474
+  PASS Q4_0      min_cos=0.999981  max_rel_l2=0.00621
+  PASS Q4_1      min_cos=0.999990  max_rel_l2=0.00469
+  PASS Q5_0      min_cos=0.999993  max_rel_l2=0.00369
+  PASS Q5_1      min_cos=0.999985  max_rel_l2=0.00561
+  PASS IQ4_NL    min_cos=0.999992  max_rel_l2=0.00391
+  PASS Q2_K      min_cos=0.999989  max_rel_l2=0.00489
+  PASS Q3_K      min_cos=0.999994  max_rel_l2=0.00341
+  PASS Q4_K      min_cos=0.999982  max_rel_l2=0.00641
+  PASS Q5_K      min_cos=0.999979  max_rel_l2=0.00647
+  PASS Q6_K      min_cos=0.999983  max_rel_l2=0.00582
+  PASS IQ1_S     min_cos=0.999992  max_rel_l2=0.00396
+  PASS IQ1_M     min_cos=0.999990  max_rel_l2=0.00442
+  PASS IQ2_XXS   min_cos=0.999993  max_rel_l2=0.00377
+  PASS IQ2_XS    min_cos=0.999992  max_rel_l2=0.00411
+  PASS IQ2_S     min_cos=0.999988  max_rel_l2=0.00533
+  PASS IQ3_XXS   min_cos=0.999991  max_rel_l2=0.00456
+  PASS IQ3_S     min_cos=0.999989  max_rel_l2=0.00484
+  PASS IQ4_XS    min_cos=0.999988  max_rel_l2=0.00481
+Result (AVX2 INT8): 21/21 passed
+Testing 11 repacked VNNI-tiled types on AVX2 INT8 (nrows=20, k=512)...
+  PASS Q8_0/rp    min_cos=0.999993  max_rel_l2=0.00366  det=bit-exact
+  PASS Q4_K/rp    min_cos=0.999985  max_rel_l2=0.00547  det=bit-exact
+  PASS Q5_K/rp    min_cos=0.999991  max_rel_l2=0.00428  det=bit-exact
+  PASS Q6_K/rp    min_cos=0.999988  max_rel_l2=0.00494  det=bit-exact
+  PASS IQ1_M/rp   min_cos=0.999989  max_rel_l2=0.00467  det=bit-exact
+  PASS IQ2_XXS/rp min_cos=0.999986  max_rel_l2=0.00533  det=bit-exact
+  PASS IQ2_XS/rp  min_cos=0.999985  max_rel_l2=0.00565  det=bit-exact
+  PASS IQ2_S/rp   min_cos=0.999993  max_rel_l2=0.00386  det=bit-exact
+  PASS IQ3_XXS/rp min_cos=0.999993  max_rel_l2=0.00395  det=bit-exact
+  PASS IQ3_S/rp   min_cos=0.999990  max_rel_l2=0.00439  det=bit-exact
+  PASS IQ4_XS/rp  min_cos=0.999992  max_rel_l2=0.00407  det=bit-exact
+
+--- stderr
+

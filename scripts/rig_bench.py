@@ -322,14 +322,15 @@ def step_gwenedeg(a):
     for tag, (_, rel, prof) in present_models(a.models).items():
         model, r = MODELS / rel, {}
         reps = lambda label, *args, **kw: best([gw(model, f"{tag}-{label}", *args, **kw) for _ in range(a.reps)])
-        rep = ["--repack"] if "iq3s" in tag else []
+        # Qwen4's repack is where its wide-prefill speed-up comes from; benchmark the supported fast path.
+        rep = ["--repack"] if "iq3s" in tag or prof == "qwen4" else []
         if prof == "qwen4":
             # cold first (page cache dropped: the trunk and the Engram shard come from the disk), then warm
-            r["cold_micro"] = gw(model, f"{tag}-cold-micro", prompt(*MICRO), 4096, 128, cold=True)
-            r["micro"] = reps("micro", prompt(*MICRO), 4096, 128)
-            r["prefill_800"] = reps("p800", prompt(3200), 4096, 16)
-            r["prefill_2400_qsa"] = reps("p2400", prompt(9600), 8192, 16)
-            r["mtp_128k"] = reps("mtp128k", DECODE_PROMPT, 131072, 64, ["-k", "q8-dot", "-D", "mtp", "-G", "6", "--tau", "0.5"])
+            r["cold_micro"] = gw(model, f"{tag}-cold-micro", prompt(*MICRO), 4096, 128, rep, cold=True)
+            r["micro"] = reps("micro", prompt(*MICRO), 4096, 128, rep)
+            r["prefill_800"] = reps("p800", prompt(3200), 4096, 16, rep)
+            r["prefill_2400_qsa"] = reps("p2400", prompt(9600), 8192, 16, rep)
+            r["mtp_128k"] = reps("mtp128k", DECODE_PROMPT, 131072, 64, rep + ["-k", "q8-dot", "-D", "mtp", "-G", "6", "--tau", "0.5"])
         elif prof == "qwen38":
             r["micro"] = reps("micro", prompt(*MICRO), 4096, 128, rep)
             r["prefill_1500"] = reps("p1500", prompt(6000), 4096, 16, rep)

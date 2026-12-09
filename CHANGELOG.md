@@ -49,6 +49,10 @@ table, labelled with its release). Measurements and setups behind a figure are l
     with runtime CPU dispatch (`memfd_create` + `fexecve`).
   - Multi-stage `Dockerfile` (`gwenedeg` and `--target meta` `gwenedeg-meta`) + [docs/docker.md](docs/docker.md).
   - Global `--kv-disk-max` eviction across sibling model directories and `context_length` / `max_model_len` on `/v1/models`.
+- **Qwen4 dense-attention correctness:** the shared-KV dense QSA path keeps per-key online softmax
+  (the 16-key tiled softmax changed real tool calls to `[]`). Tool calling, parallel-vs-alone, cached-prefix and
+  KV-disk smoke checks pass on real Qwen4-35B-A3B AVX2; prefill is ~13% slower than the incorrect tiled-softmax
+  shortcut on that host, while the shared-KV dequantization optimization remains.
 - **Q8_0 exactness across targets:** one non-FMA fold for Q8A GEMV and GEMM; generic `dot_q8` /
   `dot_q8_x4` are contraction-free and spell out the same `(ws * xs) * isum` association. This keeps decode and
   batched passes bit-identical on Haswell as well as Zen; Haswell's generic-dot FMA no longer changes output by path.

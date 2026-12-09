@@ -830,110 +830,26 @@ static void q4e_kv_block(const RqSeq *s, int hd, int nkv, uint64_t loff, int g, 
     *out_v = vf;
 }
 
-// Vectorized dense attention over one dequantized ATT_P KV block (kf in [n_tiles][hd][ATT_T], vf in [np][hd]).
-// Processes ATT_T=16 key positions at a time with contiguous 64-byte AVX-512 loads and 1 tile rescale per 16 keys.
+// Exact dense attention over one shared, dequantized ATT_P KV block.
+// The block is shared across query heads / token tiles, but each key keeps the original online-softmax order:
+// a 16-key tile softmax (the prefill-speed version) rounds differently and changed real tool calls.
 static inline void q4e_att_dense_block(const float *qh, const float *kf, const float *vf,
                                        int np, int hd, float scale,
                                        float *acc, float *m_io, float *l_io) {
     float m_val = *m_io, l_val = *l_io;
-    for (int t0 = 0; t0 < np; t0 += ATT_T) {
-        int nt = np - t0 < ATT_T ? np - t0 : ATT_T;
-        const float *kbp = kf + (size_t)(t0 / ATT_T) * ATT_T * hd;
-        float sc_arr[ATT_T];
-#ifdef __AVX512F__
-        __m512 vsc = _mm512_setzero_ps();
-        for (int d = 0; d < hd; d++)
-            vsc = _mm512_fmadd_ps(_mm512_set1_ps(qh[d]), _mm512_loadu_ps(kbp + (size_t)d * ATT_T), vsc);
-        vsc = _mm512_mul_ps(vsc, _mm512_set1_ps(scale));
-        _mm512_storeu_ps(sc_arr, vsc);
-#elif defined(__AVX2__) && defined(__FMA__)
-        __m256 vsc0 = _mm256_setzero_ps(), vsc1 = _mm256_setzero_ps();
-        for (int d = 0; d < hd; d++) {
-            __m256 vq = _mm256_set1_ps(qh[d]);
-            const float *kd = kbp + (size_t)d * ATT_T;
-            vsc0 = _mm256_fmadd_ps(vq, _mm256_loadu_ps(kd), vsc0);
-            vsc1 = _mm256_fmadd_ps(vq, _mm256_loadu_ps(kd + 8), vsc1);
-        }
-        __m256 vs = _mm256_set1_ps(scale);
-        _mm256_storeu_ps(sc_arr, _mm256_mul_ps(vsc0, vs));
-        _mm256_storeu_ps(sc_arr + 8, _mm256_mul_ps(vsc1, vs));
-#else
-        for (int j = 0; j < nt; j++) {
-            float sc = 0.0f;
-            for (int d = 0; d < hd; d++) sc += qh[d] * kbp[(size_t)d * ATT_T + j];
-            sc_arr[j] = sc * scale;
-        }
-#endif
-        float tmax = sc_arr[0];
-        for (int j = 1; j < nt; j++) if (sc_arr[j] > tmax) tmax = sc_arr[j];
-        float nm = tmax > m_val ? tmax : m_val;
+    for (int j = 0; j < np; j++) {
+        const float *kbp = kf + (size_t)(j / ATT_T) * ATT_T * hd;
+        int tin = j % ATT_T;
+        float sc = 0.0f;
+        for (int d = 0; d < hd; d++) sc += qh[d] * kbp[(size_t)d * ATT_T + tin];
+        sc *= scale;
+        const float *vj = vf + (size_t)j * hd;
+        float nm = sc > m_val ? sc : m_val;
         float e_old = expf(m_val - nm);
-        float p_arr[ATT_T];
-        float l_add = 0.0f;
-#ifdef __AVX512F__
-        if (nt == ATT_T) {
-            __m512 vp = q4e_expf_v16(_mm512_sub_ps(_mm512_loadu_ps(sc_arr), _mm512_set1_ps(nm)));
-            _mm512_storeu_ps(p_arr, vp);
-            l_add = _mm512_reduce_add_ps(vp);
-        } else
-#elif defined(__AVX2__) && defined(__FMA__)
-        if (nt == ATT_T) {
-            __m256 vnm = _mm256_set1_ps(nm);
-            __m256 vp0 = q4e_expf_v8(_mm256_sub_ps(_mm256_loadu_ps(sc_arr), vnm));
-            __m256 vp1 = q4e_expf_v8(_mm256_sub_ps(_mm256_loadu_ps(sc_arr + 8), vnm));
-            _mm256_storeu_ps(p_arr, vp0);
-            _mm256_storeu_ps(p_arr + 8, vp1);
-            __m256 vs8 = _mm256_add_ps(vp0, vp1);
-            __m128 vs4 = _mm_add_ps(_mm256_castps256_ps128(vs8), _mm256_extractf128_ps(vs8, 1));
-            __m128 vs2 = _mm_add_ps(vs4, _mm_movehl_ps(vs4, vs4));
-            l_add = _mm_cvtss_f32(_mm_add_ss(vs2, _mm_shuffle_ps(vs2, vs2, 1)));
-        } else
-#endif
-        {
-            for (int j = 0; j < nt; j++) {
-                float pj = expf(sc_arr[j] - nm);
-                p_arr[j] = pj;
-                l_add += pj;
-            }
-        }
-        l_val = l_val * e_old + l_add;
+        float e_new = expf(sc - nm);
+        l_val = l_val * e_old + e_new;
+        for (int d = 0; d < hd; d++) acc[d] = acc[d] * e_old + e_new * vj[d];
         m_val = nm;
-#ifdef __AVX512F__
-        __m512 ve = _mm512_set1_ps(e_old);
-        int d = 0;
-        for (; d + 16 <= hd; d += 16) {
-            __m512 va = _mm512_mul_ps(_mm512_loadu_ps(acc + d), ve);
-            for (int j = 0; j < nt; j++)
-                va = _mm512_fmadd_ps(_mm512_set1_ps(p_arr[j]), _mm512_loadu_ps(vf + (size_t)(t0 + j) * hd + d), va);
-            _mm512_storeu_ps(acc + d, va);
-        }
-        for (; d < hd; d++) {
-            float a = acc[d] * e_old;
-            for (int j = 0; j < nt; j++) a += p_arr[j] * vf[(size_t)(t0 + j) * hd + d];
-            acc[d] = a;
-        }
-#elif defined(__AVX2__) && defined(__FMA__)
-        __m256 ve = _mm256_set1_ps(e_old);
-        int d = 0;
-        for (; d + 8 <= hd; d += 8) {
-            __m256 va = _mm256_mul_ps(_mm256_loadu_ps(acc + d), ve);
-            for (int j = 0; j < nt; j++)
-                va = _mm256_fmadd_ps(_mm256_set1_ps(p_arr[j]), _mm256_loadu_ps(vf + (size_t)(t0 + j) * hd + d), va);
-            _mm256_storeu_ps(acc + d, va);
-        }
-        for (; d < hd; d++) {
-            float a = acc[d] * e_old;
-            for (int j = 0; j < nt; j++) a += p_arr[j] * vf[(size_t)(t0 + j) * hd + d];
-            acc[d] = a;
-        }
-#else
-        for (int d = 0; d < hd; d++) acc[d] *= e_old;
-        for (int j = 0; j < nt; j++) {
-            float pj = p_arr[j];
-            const float *vj = vf + (size_t)(t0 + j) * hd;
-            for (int d = 0; d < hd; d++) acc[d] += pj * vj[d];
-        }
-#endif
     }
     *m_io = m_val;
     *l_io = l_val;

@@ -82,6 +82,7 @@ quantizer (a pure precision loss) fails logits/en (cos mean 0.99432) and greedy.
 """
 import argparse
 import concurrent.futures as cf
+import glob
 import json
 import os
 import subprocess
@@ -103,6 +104,15 @@ import tmpdir  # noqa: E402  (the suite's scratch on disk: tests/tmpdir.py)
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GOLDEN = os.path.join(ROOT, "tests", "golden")
+
+def reference_paths(a, d, filename):
+    """Recorded outputs accepted for this ISA. Compiler/libc combinations can differ even at the same -march."""
+    selected = os.path.join(d, filename)
+    if getattr(a, "isa", "avx512") != "avx2" or getattr(a, "update_greedy", False):
+        return [selected]
+    paths = glob.glob(os.path.join(GOLDEN, "avx2-gcc*", "greedy", filename))
+    return sorted(set(paths + [selected]))
+
 
 def golden_dir(a, sub):
     """Per-ISA references when present; the AVX-512 / shared set remains the fallback."""
@@ -925,6 +935,7 @@ def test_greedy(a, res, futs):
     outs, seeded, seeded_gen = futs
     for name, args in GREEDY_CASES:
         path = os.path.join(d, name.split("@")[0] + ".txt")  # name@variant: same golden
+        paths = reference_paths(a, d, name.split("@")[0] + ".txt")
         if a.update_greedy and "@" in name:
             continue
         if name.startswith("gguf_") and not a.gguf:
@@ -939,17 +950,18 @@ def test_greedy(a, res, futs):
                 f.write(got)
             print(f"UPDATED greedy/{name} -> {os.path.relpath(path, ROOT)}")
             continue
-        if not os.path.exists(path):
+        wants = [(q, open(q, encoding="utf-8", newline="").read()) for q in paths if os.path.exists(q)]
+        if not wants:
             res.report(False, f"greedy/{name}", "no golden; run tests/run_tests.sh --update-greedy")
             continue
-        with open(path, encoding="utf-8", newline="") as f:
-            want = f.read()
-        if got == want:
-            res.report(True, f"greedy/{name}")
-        else:
-            i = first_diff(got, want)
-            res.report(False, f"greedy/{name}",
-                       f"REGRESSION (greedy): output differs at char {i}: "
+        matched = [q for q, w in wants if got == w]
+        if matched:
+            res.report(True, f"greedy/{name}", os.path.basename(os.path.dirname(os.path.dirname(matched[0]))))
+            continue
+        want = wants[0][1]
+        i = first_diff(got, want)
+        res.report(False, f"greedy/{name}",
+                   f"REGRESSION (greedy): output differs at char {i}: "
                        f"golden {want[i:i + 20]!r} vs gwenedeg {got[i:i + 20]!r}\n"
                        f"      --- golden ---\n{want}\n      --- gwenedeg ---\n{got}\n"
                        f"      (if the numerics changed on purpose and logits/* pass: "
@@ -972,16 +984,19 @@ def test_greedy(a, res, futs):
     for name, out, what in [("seeded_chat", ref, "chat -t 0.8 -p 0.9 -s 42"),
                             ("seeded_generate", p.stdout, "generate -t 1.5 -p 0.95 -s 7")]:
         path = os.path.join(d, name + ".txt")
+        paths = reference_paths(a, d, name + ".txt")
         got = out.decode("utf-8", errors="replace")
         if a.update_greedy:
             with open(path, "w", encoding="utf-8", newline="") as f:
                 f.write(got)
             print(f"UPDATED greedy/{name} -> {os.path.relpath(path, ROOT)}")
             continue
-        want = open(path, encoding="utf-8", newline="").read() if os.path.exists(path) else None
-        if got == want:
-            res.report(True, f"greedy/{name}", what)
+        wants = [(q, open(q, encoding="utf-8", newline="").read()) for q in paths if os.path.exists(q)]
+        matched = [q for q, w in wants if got == w]
+        if matched:
+            res.report(True, f"greedy/{name}", what + "; " + os.path.basename(os.path.dirname(os.path.dirname(matched[0]))))
         else:
+            want = wants[0][1] if wants else None
             i = first_diff(got, want or "")
             res.report(False, f"greedy/{name}", f"{what}: " + ("no golden; run tests/run_tests.sh --update-greedy"
                        if want is None else f"REGRESSION (sampling): differs at char {i}: golden "
@@ -1081,15 +1096,17 @@ def chat_case_check(a, tmp, vocab, d, name, args, users, chk, tname, prefix, cha
     out, err = p.stdout.decode("utf-8", errors="replace"), p.stderr.decode(errors="replace")
     if chk.get("golden"):
         path = os.path.join(d, f"chat_{name}.txt")
+        paths = reference_paths(a, d, f"chat_{name}.txt")
         if a.update_greedy:
             with open(path, "w", encoding="utf-8", newline="") as f:
                 f.write(out)
             print(f"UPDATED {tname} -> {os.path.relpath(path, ROOT)}")
             return reports
-        want = open(path, encoding="utf-8", newline="").read() if os.path.exists(path) else None
-        if want is None:
+        wants = [(q, open(q, encoding="utf-8", newline="").read()) for q in paths if os.path.exists(q)]
+        if not wants:
             rep(False, f"{tname}_golden", "no golden; run tests/run_tests.sh --update-greedy")
-        elif out != want:
+        elif not any(out == w for _, w in wants):
+            want = wants[0][1]
             i = first_diff(out, want)
             rep(False, f"{tname}_golden", f"REGRESSION (greedy): transcript differs at char {i}: "
                        f"golden {want[i:i + 30]!r} vs gwenedeg {out[i:i + 30]!r}\n      --- gwenedeg ---\n{out}")

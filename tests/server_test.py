@@ -949,13 +949,15 @@ def run_admit(a, t):
             "job waits for memory" in log1 and 0 < lw["mw"] <= lw["queue"] and lw["lease"] > 0 and hw, "admit/no_max_tokens_waits",
             f"queue_ms {lw['queue']:.0f} (mem_wait_ms {lw['mw']:.0f}, lease {lw['lease']:.3f} GiB), {lw['finish']}, == alone: "
             f"{lw['lp'] == ref['long']['lp']}, logged: {'job waits for memory' in log1}, /health waiting_for_memory 1: {hw}")
-        # strict FIFO: the short one behind it was admitted after it (the log's admissions: their prompt tokens), and waited
+        # strict FIFO: admission order, and the short request did not bypass the long one's actual memory wait.
+        # The short request was submitted ~300 ms later (allow 100 ms scheduling slack), not after a fixed 200 ms wait.
         adm = [int(x) for x in re.findall(r"\[engine\] job -> slot \d+: \d+ of (\d+) prompt tokens", log1)]
         pl, p4 = lw["prompt"], res["s4"]["prompt"]
         order = pl in adm and p4 in adm and pl != p4 and adm.index(pl) < adm.index(p4)
-        rep(order and res["s4"]["queue"] > 200 and res["s4"]["lp"] == ref["s4"]["lp"], "admit/strict_fifo",
+        wait_floor = max(0.0, lw["mw"] - 400.0)
+        rep(order and res["s4"]["queue"] >= wait_floor and res["s4"]["lp"] == ref["s4"]["lp"], "admit/strict_fifo",
             f"admissions by prompt tokens {adm[:6]} (the waiting one: {pl}, behind it: {p4}); queue_ms {res['s4']['queue']:.0f}; "
-            f"== alone: {res['s4']['lp'] == ref['s4']['lp']}")
+            f"long mem_wait_ms {lw['mw']:.0f}, required wait >= {wait_floor:.0f}; == alone: {res['s4']['lp'] == ref['s4']['lp']}")
     finally:
         rc, log = stop(p, lg)
     rep(rc == 0 and "over the memory budget" not in log, "admit/stop", f"exit {rc}")

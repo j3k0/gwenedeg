@@ -867,6 +867,34 @@ def test_kernels(a, res, tmp):
     if not any(os.path.exists(path) for path in avx2):
         print("      (AVX2 kernels skipped: no build/iq3s_avx2_test; make iq3s-avx2-test q8-avx2-test, x86-64)")
 
+    for label, binary in [("native", "q4f16_test"), ("avx2", "q4f16_test_avx2"), ("generic", "q4f16_test_generic")]:
+        path = os.path.join(ROOT, "build", binary)
+        if not os.path.exists(path):
+            continue
+        p = subprocess.run([path], capture_output=True)
+        out = p.stdout.decode(errors="replace")
+        bad = [l for l in out.splitlines() if "FAIL" in l]
+        res.report(p.returncode == 0 and not bad, f"kernels/q4f16_{label}", out.strip().replace("\n", "; "))
+
+    # real GGUF loader + forward path, not just the kernel functions: one tiny one-layer file per native format
+    if a.q4:
+        models = os.path.join(ROOT, "build", "q4f16-models")
+        p = run([sys.executable, os.path.join(ROOT, "tests", "make_synth_q4f16.py"), "--src", a.q4, "--out", models])
+        if p.returncode != 0:
+            res.report(False, "kernels/q4f16_models", p.stderr.decode(errors="replace")[-400:])
+        else:
+            for name in ("q4_0", "q4_1", "f16"):
+                model = os.path.join(models, f"tiny-{name}.gguf")
+                v = argparse.Namespace(**{**vars(a), "model": model})
+                d = os.path.join(tmp, "q4f16-" + name)
+                os.makedirs(d, exist_ok=True)
+                p1 = logits_file(v, d, "hello", "Hello", 1)
+                p7 = logits_file(v, d, "hello", "Hello", 7)
+                gv = argparse.Namespace(**{**vars(v), "gwenedeg": a.generic})
+                pg = logits_file(gv, d, "hello_generic", "Hello", 7, GEN_THREADS)
+                same = open(p1, "rb").read() == open(p7, "rb").read() == open(pg, "rb").read()
+                res.report(same, f"kernels/q4f16_model_{name}", "real GGUF: -b 1 == -b 7 == generic, bit-identical")
+
 
 # ----------------------------------------------------------------------------- greedy
 

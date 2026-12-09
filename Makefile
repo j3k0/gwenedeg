@@ -33,7 +33,7 @@ HDR = $(wildcard src/*.h)
 Q8  = models/Qwen3-0.6B-q8.bin
 B   = build
 
-.PHONY: all debug generic portable clean test test-isa test-vnni test-cc-major test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq3s-avx2-test q8-avx2-test q4e-simd-test iq-gemm-test iq64-test moe-test moe-bench ink-moe-test v4h-bench flat-bench api-test tools-test ink-chat-test ink-load-test ink-parse-test ink-serve-check ink-api-test ink-shape-test bench-batch bench-verify long-ctx bench-long bench-mtp ink-bench spec-sweep teacher-force mem-probe bf16dp-test FORCE
+.PHONY: all debug generic portable clean test test-isa test-vnni test-cc-major test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq3s-avx2-test q8-avx2-test q4f16-test q4e-simd-test iq-gemm-test iq64-test moe-test moe-bench ink-moe-test v4h-bench flat-bench api-test tools-test ink-chat-test ink-load-test ink-parse-test ink-serve-check ink-api-test ink-shape-test bench-batch bench-verify long-ctx bench-long bench-mtp ink-bench spec-sweep teacher-force mem-probe bf16dp-test FORCE
 
 all: gwenedeg
 
@@ -250,6 +250,21 @@ $(B)/q8_0_avx2_test: tests/kernels/q8_0_avx2_exact_test.c src/kernels_avx2.h
 	$(CC) -Ofast -march=znver2 -mno-avx512f $(CPPFLAGS) $< -o $@
 q8-avx2-test: $(B)/q8_0_avx2_test
 	$(B)/q8_0_avx2_test
+
+# Native Q4_0 / Q4_1 / F16 standard-model kernels: native, AVX2 and scalar definitions, bit-exact
+$(B)/q4f16_test: tests/kernels/q4f16_test.c src/q4f16_kern.h
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LDLIBS) -o $@
+$(B)/q4f16_test_avx2: tests/kernels/q4f16_test.c src/q4f16_kern.h
+	@mkdir -p $(@D)
+	$(CC) -O3 -mavx2 -mfma -mf16c -mno-avx512f $(CPPFLAGS) $< $(LDLIBS) -o $@
+$(B)/q4f16_test_generic: tests/kernels/q4f16_test.c src/q4f16_kern.h
+	@mkdir -p $(@D)
+	$(CC) -O3 -DGWENEDEG_GENERIC $(CPPFLAGS) $< $(LDLIBS) -o $@
+q4f16-test: $(B)/q4f16_test $(B)/q4f16_test_avx2 $(B)/q4f16_test_generic
+	$(B)/q4f16_test
+	$(B)/q4f16_test_avx2
+	$(B)/q4f16_test_generic
 
 # Qwen4 (qwen4exp) SIMD INT8 kernels (src/q4e_kern.h) for all 17 quant types: AVX-512 VNNI + AVX2 INT8 vs FP32 ref
 $(B)/q4e_simd_test_avx512: tests/kernels/q4e_simd_test.c src/q4e_kern.h src/kquants.h src/iquants.h src/iq_grids.h

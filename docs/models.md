@@ -73,13 +73,12 @@ the 20B–54B `per_layer_token_embd.weight` (PLE / Engram) n-gram table.
 
 ## Not supported, and untested
 
-In standard (Qwen3 / 3.5 / 3.8) models, Q4_0 and Q4_1 matrices load but are not kept at their file size (`qwen4exp` runs
-them as stored, `src/q4e_kern.h`): Q4_0 is expanded to int8 + an fp32 scale
-per 32 weights at load (~2x the file's bytes in RAM), Q4_1 to F32 rows (~6.4x). Count that when sizing RAM for such a
-file; the K-quants and i-quants stay at their file size.
+In standard (Qwen3 / 3.5 / 3.8) models, Q4_0, Q4_1, and F16 matrices stay in their compact on-disk form at **1x file RAM**
+across all matmul roles (`src/q4f16_kern.h`): 18 B per 32 weights for Q4_0, 20 B for Q4_1, and 2 B per F16 weight.
+There is no load-time widening to int8 or F32; size RAM from the file size plus KV/runtime, as for K-quants and i-quants.
+`qwen4exp` also runs these formats as stored (`src/q4e_kern.h`).
 
-Not supported: other GGUF types (TQ1_0 / TQ2_0, F16 matrices outside the roles that are fp32 anyway; `qwen4exp`
-additionally supports Q5_0, Q5_1, IQ4_NL, and BF16 matrices), Qwen3-14B and larger (untested), legacy MoE architectures (`qwen3moe`, `qwen35moe`:
+Not supported: other GGUF types (TQ1_0 / TQ2_0; `qwen4exp` additionally supports Q5_0, Q5_1, IQ4_NL, F16 and BF16 matrices), Qwen3-14B and larger (untested), legacy MoE architectures (`qwen3moe`, `qwen35moe`:
 Qwen3.5-35B-A3B, Qwen3.6-35B-A3B), images, Qwen3-Embedding / Reranker,
 RoPE scaling (YaRN), and Hadamard-folded GGUFs (`prism.hadamard.*` metadata: rejected). The other dense Qwen3.5 / 3.6
 sizes should load but are untested: 2B (as many value heads as key heads, like 0.8B), 9B, 27B and Qwen3.6-27B (2x / 3x

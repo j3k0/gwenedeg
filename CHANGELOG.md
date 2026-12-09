@@ -37,12 +37,16 @@ table, labelled with its release). Measurements and setups behind a figure are l
 - **Qwen4 16-bit KV block stride fix (`FOV-3313`), batch-shape bit-exactness, & raw prefill speedup (`3d4b6d0`, `d856807`):**
   - Fixed `q4e_kv_block` (`src/q4e.h`) 16-bit KV stride past position 256 (`-k f16` vs `-k f32` top-1 99.73%, post-256
     cos 0.9880).
-  - Made `qwen4exp` `-b 1 == -b 7 == -b 64` 100% bit-exact (`max_abs = 0.000e+00`) and accelerated raw prefill 2.10× via
-    shared-KV AVX-512 QSA attention, 4×4 unpack-once VNNI kernels, and fused HC prequant.
+  - Made `qwen4exp` `-b 1 == -b 7 == -b 64` 100% bit-exact (`max_abs = 0.000e+00`). The paired/tail Q8_0 bias now
+    uses one association, which deliberately changes Qwen4 Q8_0 results versus the previous release.
+  - Re-measured after the exact dense-attention fix (`1d5524c`): versus `3d4b6d0`, current prefill is **1.10×** on
+    525 tokens (102.4 → 113.0 tok/s) and **1.16×** on 2610 tokens (78.9 → 91.2 tok/s), Qwen4 IQ3_XXS, 12 threads on
+    the Genoa VM, 2026-12-09. The earlier 2.10× figure predates that correctness fix.
 - **Native 1×-RAM `Q4_0`, `Q4_1`, and `F16` matmul kernels (`e54eb7e`):**
   - Standard models (`src/q4f16_kern.h`) keep `GGML_Q4_0` (18 B/32), `GGML_Q4_1` (20 B/32), and `GGML_F16` (2 B/elem) in
     compact 1× file RAM across all matmul roles (eliminating 6.4× `Q4_1` FP32 widening and 2× `Q4_0`/`F16` widening),
-    100% byte-for-byte identical across AVX-512 VNNI, AVX2+F16C, generic scalar, and batch sizes (`tests/kernels/q4f16_test.c`).
+    100% byte-for-byte identical across AVX-512 VNNI, AVX2+F16C, generic scalar, and batch sizes (`make q4f16-test`,
+    plus tiny real-GGUF Q4_0 / Q4_1 / F16 loader/forward checks in `make test`).
   - Added AVX-512 & AVX2+F16C `F16` matmul kernel to `src/q4e_kern.h`.
 - **Multi-ISA portable binary, Docker images, & global `--kv-disk-max` (`6cdc410`, `cd0960e`, `22c174f`, `ed8db49`, `ae1a9db`):**
   - `make portable` builds `gwenedeg-portable` embedding 4 stripped x86-64 ISA tiers (`v4-bf16`, `v4-vnni`, `v3`, `v2`)
@@ -51,11 +55,13 @@ table, labelled with its release). Measurements and setups behind a figure are l
   - Global `--kv-disk-max` eviction across sibling model directories and `context_length` / `max_model_len` on `/v1/models`.
 - **Qwen4 dense-attention correctness:** the shared-KV dense QSA path keeps per-key online softmax
   (the 16-key tiled softmax changed real tool calls to `[]`). Tool calling, parallel-vs-alone, cached-prefix and
-  KV-disk smoke checks pass on real Qwen4-35B-A3B AVX2; prefill is ~13% slower than the incorrect tiled-softmax
-  shortcut on that host, while the shared-KV dequantization optimization remains.
+  KV-disk smoke checks pass on real Qwen4-35B-A3B AVX2 and AVX-512 (IQ3_XXS); prefill is ~13% slower than the
+  incorrect tiled-softmax shortcut on the AVX2 host, while the shared-KV dequantization optimization remains.
 - **Q8_0 exactness across targets:** one non-FMA fold for Q8A GEMV and GEMM; generic `dot_q8` /
   `dot_q8_x4` are contraction-free and spell out the same `(ws * xs) * isum` association. This keeps decode and
   batched passes bit-identical on Haswell as well as Zen; Haswell's generic-dot FMA no longer changes output by path.
+    On non-GCC generic builds (clang / ARM), spelling out this association changes Q8_0 logits versus the previous release;
+    NEON already used this order and now matches generic.
 - **AVX2 Q8_0 kernels (`src/kernels_avx2.h`, `q8-avx2-test`):** Q8_0 GEMV / batched GEMM on
   AVX2 + FMA hosts (Zen 2 / Zen 3), the same packed bytes as q / s, interleaved 8 rows per YMM.
   On a 4-thread znver3 build, `Qwen3-0.6B Q8_0` prefill improves from ~119 to ~213 tok/s

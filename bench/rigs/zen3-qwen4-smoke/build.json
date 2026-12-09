@@ -1,0 +1,16 @@
+{
+ "cc": "gcc (Ubuntu 9.4.0-1ubuntu1~20.04.3) 9.4.0",
+ "git_rev": "1d5524c",
+ "build_rc": 0,
+ "build_s": 46,
+ "warnings": 12,
+ "q4e_simd": {
+  "rc": 0,
+  "results": [
+   "21/21",
+   "21/21"
+  ],
+  "ok": true
+ },
+ "step_seconds": 61
+}

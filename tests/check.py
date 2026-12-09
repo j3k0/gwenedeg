@@ -106,8 +106,9 @@ GOLDEN = os.path.join(ROOT, "tests", "golden")
 
 def golden_dir(a, sub):
     """Per-ISA references when present; the AVX-512 / shared set remains the fallback."""
-    if getattr(a, "isa", "avx512") != "avx512":
-        d = os.path.join(GOLDEN, a.isa, sub)
+    ref_set = getattr(a, "ref_set", "") or getattr(a, "isa", "avx512")
+    if ref_set not in ("avx512", "generic"):
+        d = os.path.join(GOLDEN, ref_set, sub)
         if os.path.isdir(d) or getattr(a, "update_greedy", False):
             os.makedirs(d, exist_ok=True)
             return d
@@ -1386,6 +1387,8 @@ def main():
     ap.add_argument("--update-models", action="store_true", help="write the models group's greedy goldens")
     ap.add_argument("--isa", choices=["avx512", "avx2", "generic"], default=os.environ.get("GWENEDEG_TEST_ISA", "avx512"),
                     help="reference / threshold set (run_tests.sh detects it from the build target)")
+    ap.add_argument("--ref-set", default=os.environ.get("GWENEDEG_TEST_REF_SET", ""),
+                    help="golden directory (e.g. avx2-gcc13; run_tests.sh supplies it)")
     ap.add_argument("--model-tags", default="", help="models group: only these FAMILY tags (comma-separated; default all)")
     ap.add_argument("--models-kv", default="", help="models group: this KV cache type (-k, e.g. bf16-dot: the bf16 dot-product "
                     "attention's logits and bitwise checks; no greedy / api / server checks)")

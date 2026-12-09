@@ -33,7 +33,7 @@ HDR = $(wildcard src/*.h)
 Q8  = models/Qwen3-0.6B-q8.bin
 B   = build
 
-.PHONY: all debug generic portable clean test test-isa test-vnni test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq3s-avx2-test q8-avx2-test q4e-simd-test iq-gemm-test iq64-test moe-test moe-bench ink-moe-test v4h-bench flat-bench api-test tools-test ink-chat-test ink-load-test ink-parse-test ink-serve-check ink-api-test ink-shape-test bench-batch bench-verify long-ctx bench-long bench-mtp ink-bench spec-sweep teacher-force mem-probe bf16dp-test FORCE
+.PHONY: all debug generic portable clean test test-isa test-vnni test-cc-major test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq3s-avx2-test q8-avx2-test q4e-simd-test iq-gemm-test iq64-test moe-test moe-bench ink-moe-test v4h-bench flat-bench api-test tools-test ink-chat-test ink-load-test ink-parse-test ink-serve-check ink-api-test ink-shape-test bench-batch bench-verify long-ctx bench-long bench-mtp ink-bench spec-sweep teacher-force mem-probe bf16dp-test FORCE
 
 all: gwenedeg
 
@@ -381,6 +381,9 @@ test-isa:
 
 test-vnni:
 	@if echo | $(CC) $(CFLAGS) -dM -E - 2>/dev/null | grep -q __AVX512VNNI__; then echo yes; else echo no; fi
+
+test-cc-major:
+	@$(CC) -dumpfullversion -dumpversion | cut -d. -f1
 
 test:
 	@if [ -f tests/run_tests.sh ]; then bash tests/run_tests.sh; else echo "no tests yet"; fi

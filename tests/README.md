@@ -382,7 +382,7 @@ far (`pos0 + 1`): max |diff| 6-25 on all three cases, and the turn-2 reply forge
 `\n` after `<|im_end|>` dropped from the history: the template-rendering check on all three.
 
 Per-ISA references: `make test` detects the target with `make test-isa` (compiler macros, not host CPU flags).
-AVX2 greedy/chat goldens live in `tests/golden/avx2/greedy/`; regenerate with
+AVX2 greedy/chat goldens live in `tests/golden/avx2-gcc<MAJOR>/greedy/` (GCC 13 and 14 can round differently); regenerate with
 `CFLAGS="-Ofast -march=znver2" tests/run_tests.sh --update-greedy`. AVX2's q4 mean-cosine and q8-dot pooled-top1
 thresholds are set from the measured final kernels; its two-turn thinking test gets a 300-token budget so both
 reasoning turns finish. AVX-512 keeps the original references and thresholds.

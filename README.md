@@ -47,6 +47,8 @@ Every table below holds the machine and workload fixed and varies one thing at a
 
 ### 1. Qwen4-35B-A3B on Zen 4 AVX-512 — engines compared (same box, 12T, 30 GiB RAM, `UD-IQ4_XS`)
 
+![Qwen4-35B-A3B on Zen 4 AVX-512](docs/img/card1_qwen4_zen4.png)
+
 | Engine | `pp512` / `pp504` | `pp2389` QSA | `tg128` plain | `tg128` 128K MTP | Fits 30 GiB RAM |
 |---|---:|---:|---:|---:|---|
 | **Gwenedeg (`--repack`)** | **305.8 tok/s** *(peak 344)* | 246.0 tok/s | 34.2 tok/s | **34.2 tok/s** | **Yes** |
@@ -54,6 +56,8 @@ Every table below holds the machine and workload fixed and varies one thing at a
 | `ik_llama.cpp` (`-fa on -rtr 1`) | — | — | — | — | OOM-killed |
 
 ### 2. Qwen4-35B-A3B on Haswell AVX2 — quants & engines compared (same box, 6C/12T, 251 GiB RAM)
+
+![Q4T-v1 Quality & Haswell AVX2 Decode](docs/img/card2_q4t_quality_speed.png)
 
 | Engine & Quant | Shard 1 | Beagle PPL / KL vs `Q8_0` | `pp504` | `pp2587` QSA | `tg128` plain | `tg128` MTP |
 |---|---:|---|---:|---:|---:|---:|
@@ -64,6 +68,8 @@ Every table below holds the machine and workload fixed and varies one thing at a
 | `ik_llama.cpp` `ISTA IQ3_XXS` (`-rtr 1`, 6T) | 14.5 GiB | `10.149` / `0.429` | **59.7 tok/s** | **53.9 tok/s** | 11.1 tok/s | — |
 
 ### 3. Qwen3.8-27B `IQ3_S` server workloads — engines compared (same box, 14T Zen 4 VM)
+
+![Multi-Client Serving & 32K Long Context](docs/img/card3_server_batching.png)
 
 | Workload | Gwenedeg serve (MTP, 8/4-bit KV) | `ik_llama.cpp` (1 slot + MTP) | `llama.cpp` (`f16` KV) |
 |---|---:|---:|---:|

@@ -361,12 +361,148 @@ def build_card3(data):
     save_card(img, "card3_server_batching.png")
 
 
+def build_card4(data):
+    """Small Q8_0 models on 8-core Zen 4 (Ryzen 7 7700) — prefill comparison."""
+    img, draw = new_canvas()
+    # Pull from rig_sweep Zen 4 (Ryzen 7 7700, 8T) if present, else fallback to verified numbers
+    zen4_models = {}
+    for rig in data.get("rig_sweep", {}).get("rigs", []):
+        if "7700" in rig.get("cpu", ""):
+            for m in rig.get("models", []):
+                zen4_models[m["id"]] = m
+            break
+
+    def get_pp(mid, default_gw, default_ik, default_ll):
+        m = zen4_models.get(mid)
+        if not m:
+            return default_gw, default_ik, default_ll
+        gw = m.get("gwenedeg", {}).get("prefill_tok_s", default_gw)
+        ik = m.get("ik_llama", {}).get("pp512_tok_s", default_ik)
+        ll = m.get("llama_cpp", {}).get("pp512_tok_s", default_ll)
+        return gw, ik, ll
+
+    m06 = get_pp("qwen3-0.6b-q8", 2672.0, 2386.0, 1082.5)
+    m08 = get_pp("qwen35-0.8b-q8", 2372.7, 2165.1, 904.8)
+    m4b = get_pp("qwen35-4b-q8", 420.1, 410.3, 149.2)
+
+    draw_header(
+        draw,
+        "SMALL Q8_0 • 8-CORE RYZEN",
+        "2,670+ tok/s Prefill on an 8-Core CPU",
+        "AMD Ryzen 7 7700 (Zen 4, AVX-512 VNNI) • 8 threads • Same-box prompt prefill (~512 tokens, Q8_0)",
+    )
+
+    rrect(draw, (64, 184, 1536, 796), radius=16, fill=CARD_BG, outline=CARD_BORDER, width=1.2)
+    draw_text(draw, 96, 212, "Prompt Prefill Speed by Model (tok/s, higher is better)", fnt(FONT_SANS_BOLD, 20), fill=TEXT_PRIMARY)
+
+    lx = 930
+    for col, lbl in [(GW_COLOR, "Gwenedeg v0.6"), (IK_COLOR, "ik_llama.cpp"), (LLAMA_COLOR, "llama.cpp")]:
+        rrect(draw, (lx, 216, lx + 18, 234), radius=4, fill=col)
+        draw_text(draw, lx + 26, 225, lbl, fnt(FONT_SANS, 15), fill=TEXT_SECONDARY, anchor="lm")
+        lx += 190
+
+    # Each model gets its own normalized scale (relative to its own max) so 4B isn't squashed next to 0.6B!
+    rows = [
+        ("Qwen3-0.6B", "Q8_0 • 639 MB", m06, 2800.0, f"{m06[0]/m06[2]:.1f}× vs llama  •  +{(m06[0]/m06[1]-1)*100:.0f}% vs ik"),
+        ("Qwen3.5-0.8B", "Q8_0 • 812 MB", m08, 2800.0, f"{m08[0]/m08[2]:.1f}× vs llama  •  +{(m08[0]/m08[1]-1)*100:.0f}% vs ik"),
+        ("Qwen3.5-4B", "Q8_0 • 4.5 GB (own scale)", m4b, 480.0, f"{m4b[0]/m4b[2]:.1f}× vs llama  •  +{(m4b[0]/m4b[1]-1)*100:.0f}% vs ik"),
+    ]
+
+    bar_x0 = 350
+    bar_w = 740
+    gy = 286
+    for idx, (name, sub, vals, max_v, badge) in enumerate(rows):
+        if idx == 2:
+            draw.line([(96 * S, (gy - 22) * S), (1504 * S, (gy - 22) * S)], fill=GRID_LINE, width=S)
+        draw_text(draw, 330, gy + 28, name, fnt(FONT_SANS_BOLD, 20), fill=TEXT_PRIMARY, anchor="rm")
+        draw_text(draw, 330, gy + 56, sub, fnt(FONT_MONO, 13), fill=TEXT_MUTED, anchor="rm")
+
+        bars = [
+            (vals[0], GW_COLOR, True),
+            (vals[1], IK_COLOR, False),
+            (vals[2], LLAMA_COLOR, False),
+        ]
+        by = gy
+        for val, col, is_gw in bars:
+            w = max(12, (val / max_v) * bar_w)
+            h = 30 if is_gw else 22
+            rrect(draw, (bar_x0, by, bar_x0 + w, by + h), radius=6, fill=col)
+            vtxt = f"{val:,.0f} tok/s" if is_gw else f"{val:,.0f}"
+            draw_text(draw, bar_x0 + w + 14, by + h / 2, vtxt,
+                      fnt(FONT_MONO_BOLD if is_gw else FONT_MONO, 16 if is_gw else 14),
+                      fill=TEXT_PRIMARY if is_gw else TEXT_MUTED, anchor="lm")
+            if is_gw:
+                draw_pill(draw, 1230, by + 1, badge, bg=GW_SOFT, fg=GW_GLOW, border=GW_COLOR, px=12, py=4, size=13, mono=True)
+            by += h + 8
+        gy += 162
+
+    draw_footer(
+        draw,
+        "$ docker run --rm -it -v gwenedeg-models:/models jeko/gwenedeg qwen3-0.6b -i \"Hello!\"",
+        "fovea.cc/gwenedeg • github.com/j3k0/gwenedeg",
+    )
+    save_card(img, "card4_small_models_zen4.png")
+
+
+def build_card5(data):
+    """Bento overview card for X thread #1 / GitHub social preview."""
+    img, draw = new_canvas()
+
+    draw_header(
+        draw,
+        "PURE C99 • ZERO DEPS • MIT",
+        "Gwenedeg v0.6 — Fast, Bit-Exact CPU Inference",
+        "Plain C99 (libc + libm + pthreads) for Qwen4, Qwen3 / 3.5 / 3.8 & Inkling-2 • Single portable binary & Docker image",
+    )
+
+    tiles = [
+        ("306 tok/s", "Qwen4-35B-A3B Prefill", "Lossless 11-format VNNI/AVX2 --repack.\nFits 30 GiB RAM where ik_llama -rtr 1 OOMs.", GW_GLOW),
+        ("Up to 6.9×", "Multi-Client & 32K Serving", "Continuous batching + 8/4-bit KV cache +\ndisk KV persistence (--kv-disk) on CPU.", GW_GLOW),
+        ("Exact MTP", "Speculative Decoding", "Built-in MTP head (Qwen4 & Qwen3.8) or\nprompt lookup — bit-identical to plain decode.", GW_GLOW),
+        ("Q4T-v1", "49% Lower KL, 0 ms Repack", "Experimental 4.50 bpw pre-tiled format:\n1-instruction vpshufb unpack, 11.7 tok/s AVX2.", AMBER),
+        ("Bit-Exact", "Deterministic Within Build", "Same logits across thread counts, prefill\nchunk sizes (-b 1 == -b 64), and batching.", GW_GLOW),
+        ("1 Command", "Self-Dispatching Docker", "Auto-detects AVX-512 BF16 / VNNI / AVX2 /\nSSE4.2 & auto-downloads models on startup.", GW_GLOW),
+    ]
+
+    cols = 3
+    tw = 474
+    th = 278
+    gap_x = 25
+    gap_y = 26
+    x0 = 64
+    y0 = 196
+
+    for idx, (kicker, title, desc, accent) in enumerate(tiles):
+        c = idx % cols
+        r = idx // cols
+        tx = x0 + c * (tw + gap_x)
+        ty = y0 + r * (th + gap_y)
+        rrect(draw, (tx, ty, tx + tw, ty + th), radius=16, fill=CARD_BG, outline=CARD_BORDER, width=1.2)
+        # Subtle top accent pill line
+        rrect(draw, (tx + 26, ty + 24, tx + 74, ty + 29), radius=2, fill=accent)
+        draw_text(draw, tx + 26, ty + 46, kicker, fnt(FONT_SANS_BOLD, 34), fill=accent)
+        draw_text(draw, tx + 26, ty + 100, title, fnt(FONT_SANS_BOLD, 20), fill=TEXT_PRIMARY)
+        dy = ty + 140
+        for line in desc.split("\n"):
+            draw_text(draw, tx + 26, dy, line, fnt(FONT_SANS, 15), fill=TEXT_SECONDARY)
+            dy += 26
+
+    draw_footer(
+        draw,
+        "$ docker run --rm -p 8080:8080 -v gwenedeg-models:/models jeko/gwenedeg serve qwen4-35b-a3b-q4t",
+        "fovea.cc/gwenedeg • github.com/j3k0/gwenedeg",
+    )
+    save_card(img, "card5_overview_bento.png")
+
+
 def main():
     with open(BENCH_PATH) as f:
         data = json.load(f)
     build_card1(data)
     build_card2(data)
     build_card3(data)
+    build_card4(data)
+    build_card5(data)
 
 
 if __name__ == "__main__":

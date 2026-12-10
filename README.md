@@ -6,6 +6,8 @@ Ships as a C library (`src/gwenedeg.h`), a CLI, an OpenAI-compatible HTTP server
 
 **[fovea.cc/gwenedeg](https://fovea.cc/gwenedeg/)** · **[Q4T weights on Hugging Face](https://huggingface.co/fovea-cc/Qwen4-35B-A3B-Q4T-GGUF)** · **[Benchmarks](BENCHMARKS.md)** · **[Changelog](CHANGELOG.md)**
 
+![Gwenedeg v0.6 Overview](docs/img/card5_overview_bento.png)
+
 ---
 
 ## Try it

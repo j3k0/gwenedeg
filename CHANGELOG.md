@@ -7,9 +7,13 @@ and the README can be updated without re-measuring anything.
 Numbers live in [README.md](README.md#headline-numbers) (current, one set) and [BENCHMARKS.md](BENCHMARKS.md) (every
 table, labelled with its release). Measurements and setups behind a figure are linked from each.
 
-## Unreleased — 2026-12-13
+## v0.7 — 2026-12-13
 
-- **AVX2 long-context `Q8_0` & Qwen4 (`qwen4exp`) prefill/decode optimization (`dbc0766`, plus `IQ4_XS` `lut_abs` hoist):**
+AVX2 long-context `Q8_0` & Qwen4 (`qwen4exp`) optimization release. On Haswell AVX2 (`tripster-2`), Gwenedeg now
+beats `ik_llama.cpp` across prefill, QSA prefill, and decode (`Q8_0`, `Q4T-v1`, native `Q4T`, and `IQ3_XXS`), while
+keeping `Q8_0` prefill and decode flat from 512 to 32K context.
+
+- **AVX2 long-context `Q8_0` & Qwen4 (`qwen4exp`) prefill/decode optimization (`dbc0766`, `4490c19`):**
   - **Sparse QSA & long-context attention (`src/forward.c`, `src/q4e.h`):** skip redundant full-history KV dequantization
     during sparse QSA (64× less KV work at long context), add shared-KV prefill and Split-K decode across threads, and
     vectorize 8-key online softmax on AVX2.

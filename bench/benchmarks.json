@@ -1,9 +1,10 @@
 {
  "schema": 2,
  "updated_at": "2026-12-13",
- "commit": "dbc0766",
+ "release": "v0.7",
+ "commit": "4490c19",
  "source_url": "https://raw.githubusercontent.com/j3k0/gwenedeg/main/bench/benchmarks.json",
- "notes": "Canonical current benchmark & recipe dataset for fovea.cc/gwenedeg. qwen4_haswell_avx2 and Haswell Qwen4 model speeds updated 2026-12-13 after AVX2 long-context Q8_0 / QSA / DeltaNet / MoE / IQ4_XS optimizations (dbc0766 + IQ4_XS lut_abs hoist). rig_sweep is the v0.6 a0596bf verification run. Historical 2026-12-06 Zen 2/3/4 runs are superseded. Unmeasured CPU entries remain marked estimated: true.",
+ "notes": "Canonical current benchmark & recipe dataset for fovea.cc/gwenedeg (v0.7). Snapshot of current performance; unmeasured CPU entries remain marked estimated: true.",
  "hero": {
   "model": "Qwen4-35B-A3B",
   "quant": "Q4T-v1 / UD-IQ4_XS --repack",
@@ -133,40 +134,34 @@
     {
      "context": "512",
      "prompt_tok": 488,
-     "prefill_before_tok_s": 53.9,
-     "prefill_after_tok_s": 69.9,
-     "decode_before_tok_s": 8.3,
-     "decode_after_tok_s": 9.1
+     "prefill_tok_s": 69.9,
+     "decode_tok_s": 9.1
     },
     {
      "context": "4K",
      "prompt_tok": 3908,
-     "prefill_before_tok_s": 24.7,
-     "prefill_after_tok_s": 64.2,
-     "decode_before_tok_s": 5.4,
-     "decode_after_tok_s": 8.9
+     "prefill_tok_s": 64.2,
+     "decode_tok_s": 8.9
     },
     {
      "context": "8K",
      "prompt_tok": 7820,
-     "prefill_before_tok_s": 15.2,
-     "prefill_after_tok_s": 63.8,
-     "decode_before_tok_s": 4.3,
-     "decode_after_tok_s": 9.3,
-     "mtp_decode_after_tok_s": 13.4,
+     "prefill_tok_s": 63.8,
+     "decode_tok_s": 9.3,
+     "mtp_decode_tok_s": 13.4,
      "mtp_accept_pct": 76.8
     },
     {
      "context": "16K",
      "prompt_tok": 15279,
-     "prefill_after_tok_s": 62.8,
-     "decode_after_tok_s": 9.1
+     "prefill_tok_s": 62.8,
+     "decode_tok_s": 9.1
     },
     {
      "context": "32K",
      "prompt_tok": 30673,
-     "prefill_after_tok_s": 57.9,
-     "mtp_decode_after_tok_s": 14.4,
+     "prefill_tok_s": 57.9,
+     "mtp_decode_tok_s": 14.4,
      "mtp_accept_pct": 88.9
     }
    ]

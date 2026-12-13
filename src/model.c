@@ -1628,6 +1628,8 @@ static void q4e_repack_all(RqModel *m, int fd, int drop, LoadErr *e) {
     }
     q4e_rp_add(items, &n, cap, &off, mask, &q->hc_head.down, hc_lr, hc_dim, 0);
     q4e_rp_add(items, &n, cap, &off, mask, &q->hc_head.up, hc_dim, hc_lr, 0);
+    if (q->head.b && q->head.b != q->embd.b)
+        q4e_rp_add(items, &n, cap, &off, mask, &q->head, p->vocab_size, D, 0);
 
     if (n == 0 || off == 0) { free(items); return; }
     off = (off + 4095) & ~(size_t)4095;

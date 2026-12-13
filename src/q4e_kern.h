@@ -157,7 +157,7 @@ static inline void q4e_k_quant_x32(const float *x, int k, int8_t *qx, float *sx,
         float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_and_ps(v0, abs_mask), _mm512_and_ps(v1, abs_mask)));
         if (amax == 0.0f) {
             sx[g] = 0.0f;
-            sumx32[g] = 0;
+            if (sumx32) sumx32[g] = 0;
             _mm256_storeu_si256((__m256i *)(qx + (size_t)g * 32), _mm256_setzero_si256());
             continue;
         }
@@ -165,7 +165,7 @@ static inline void q4e_k_quant_x32(const float *x, int k, int8_t *qx, float *sx,
         __m512 inv = _mm512_set1_ps(127.0f / amax);
         __m512i i0 = _mm512_cvtps_epi32(_mm512_mul_ps(v0, inv));
         __m512i i1 = _mm512_cvtps_epi32(_mm512_mul_ps(v1, inv));
-        sumx32[g] = _mm512_reduce_add_epi32(i0) + _mm512_reduce_add_epi32(i1);
+        if (sumx32) sumx32[g] = _mm512_reduce_add_epi32(i0) + _mm512_reduce_add_epi32(i1);
         _mm_storeu_si128((__m128i *)(qx + (size_t)g * 32), _mm512_cvtsepi32_epi8(i0));
         _mm_storeu_si128((__m128i *)(qx + (size_t)g * 32 + 16), _mm512_cvtsepi32_epi8(i1));
     }
@@ -2161,7 +2161,7 @@ static inline void q4e_k_quant_x32(const float *x, int k, int8_t *qx, float *sx,
         __m256 m1 = _mm256_max_ps(_mm256_and_ps(v2, abs_mask), _mm256_and_ps(v3, abs_mask));
         float amax = q4e_hmax8_f32(_mm256_max_ps(m0, m1));
         if (amax == 0.0f) {
-            sx[g] = 0.0f; sumx32[g] = 0;
+            sx[g] = 0.0f; if (sumx32) sumx32[g] = 0;
             _mm256_storeu_si256((__m256i *)(qx + (size_t)g * 32), _mm256_setzero_si256());
             continue;
         }
@@ -2171,7 +2171,7 @@ static inline void q4e_k_quant_x32(const float *x, int k, int8_t *qx, float *sx,
         __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(v1, inv));
         __m256i i2 = _mm256_cvtps_epi32(_mm256_mul_ps(v2, inv));
         __m256i i3 = _mm256_cvtps_epi32(_mm256_mul_ps(v3, inv));
-        sumx32[g] = q4e_hsum8_i32(_mm256_add_epi32(_mm256_add_epi32(i0, i1), _mm256_add_epi32(i2, i3)));
+        if (sumx32) sumx32[g] = q4e_hsum8_i32(_mm256_add_epi32(_mm256_add_epi32(i0, i1), _mm256_add_epi32(i2, i3)));
         _mm_storeu_si128((__m128i *)(qx + (size_t)g * 32), q4e_pack16_i32_to_i8(i0, i1));
         _mm_storeu_si128((__m128i *)(qx + (size_t)g * 32 + 16), q4e_pack16_i32_to_i8(i2, i3));
     }
@@ -2279,11 +2279,14 @@ static inline __attribute__((always_inline)) void q4e_k_q8_0_rows(
                 float dA = q4e_k_f16(kq_u16(blA)), dB = q4e_k_f16(kq_u16(blB));
                 __m256i wsA = _mm256_loadu_si256((const __m256i *)(blA + 2));
                 __m256i wsB = _mm256_loadu_si256((const __m256i *)(blB + 2));
+                __m256i awA = _mm256_abs_epi8(wsA), awB = _mm256_abs_epi8(wsB);
                 for (int t = 0; t < 4; t++) {
                     __m256i xv = _mm256_loadu_si256((const __m256i *)(qxp[t] + (size_t)g * 32));
                     float sx = sxp[t][g];
-                    accA[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q4e_avx2_dp_s8s8(wsA, xv)), _mm256_set1_ps(dA * sx), accA[t]);
-                    accB[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(q4e_avx2_dp_s8s8(wsB, xv)), _mm256_set1_ps(dB * sx), accB[t]);
+                    __m256i dpA = q4e_avx2_dp_u8s8(awA, _mm256_sign_epi8(xv, wsA));
+                    __m256i dpB = q4e_avx2_dp_u8s8(awB, _mm256_sign_epi8(xv, wsB));
+                    accA[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dpA), _mm256_set1_ps(dA * sx), accA[t]);
+                    accB[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dpB), _mm256_set1_ps(dB * sx), accB[t]);
                 }
             }
             for (int t = 0; t < 4; t++) {
@@ -3474,7 +3477,7 @@ static inline void q4e_k_prequant32(const float *x, int ldx, int k, int lo, int 
         q4e_k_quant_x32(x + (size_t)t * ldx, k,
                         qx + (size_t)t * qx_stride,
                         sx + (size_t)t * sx_stride,
-                        sumx32 + (size_t)t * s32_stride);
+                        sumx32 ? (sumx32 + (size_t)t * s32_stride) : NULL);
 }
 
 static inline void q4e_k_prequant256(const float *x, int ldx, int k, int lo, int hi,

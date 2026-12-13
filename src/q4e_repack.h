@@ -326,12 +326,17 @@ static void q4e_rp_pack_q6_k_tile(uint8_t *dst, const uint8_t *src, size_t rb, i
 
 static void q4e_rp_pack_q8_0_tile(uint8_t *dst, const uint8_t *src, size_t rb, int k, int nrows) {
     const int ng = k >> 5;
+#if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512VL__) && !defined(GWENEDEG_GENERIC)
+    const uint8_t xor_m = 0x80u;
+#else
+    const uint8_t xor_m = 0x00u;
+#endif
     for (int g = 0; g < ng; g++) {
         uint8_t *tile = dst + (size_t)g * Q4E_RP_TILE_Q8_0;
         float *dp = (float *)tile;
         uint8_t *wup = tile + 64;
         memset(dp, 0, 64);
-        memset(wup, 0x80, 512);
+        memset(wup, xor_m, 512);
         for (int r = 0; r < nrows; r++) {
             const uint8_t *bl = src + (size_t)r * rb + (size_t)g * 34;
             dp[r] = fp16_to_f32(kq_u16(bl));
@@ -339,7 +344,7 @@ static void q4e_rp_pack_q8_0_tile(uint8_t *dst, const uint8_t *src, size_t rb, i
             for (int c = 0; c < 8; c++) {
                 uint8_t *cdst = wup + (size_t)c * 64 + (size_t)r * 4;
                 for (int j = 0; j < 4; j++)
-                    cdst[j] = (uint8_t)(qs[4 * c + j] ^ 0x80u);
+                    cdst[j] = (uint8_t)(qs[4 * c + j] ^ xor_m);
             }
         }
     }
@@ -1081,6 +1086,11 @@ static inline __m256i q4e_rp_dp256_i8i8(__m256i acc, __m256i wi8, __m256i xi8, _
     return _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(aw, sx), ones));
 }
 
+static inline __m256i q4e_rp_dp256_i8i8_aw(__m256i acc, __m256i aw, __m256i wi8, __m256i xi8, __m256i ones) {
+    __m256i sx = _mm256_sign_epi8(xi8, wi8);
+    return _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(aw, sx), ones));
+}
+
 static inline void q4e_rp_store8_256(float *dst, __m256 v, int nrows) {
     if (__builtin_expect(nrows >= 8, 1)) {
         _mm256_storeu_ps(dst, v);
@@ -1461,38 +1471,250 @@ static inline __attribute__((always_inline)) void q4e_rp256_q6k_half(
 }
 
 // ---- AVX2: Q8_0 (abs/sign trick -> exact even for w = -128!)
-static inline __attribute__((always_inline)) void q4e_rp256_q8_0_half(
-    const uint8_t *tile_base, int ng, int h, int nrows, const Q4eQxView *V, int t0, int bn,
-    float *out_base, int ldo, const int NC) {
-    const __m256i c80 = _mm256_set1_epi8((char)0x80);
+// Single-pass 16-row decode kernel for nb == 1: reads every 64 B cache line ONCE (halves memory bandwidth!).
+static void q4e_rp256_q8_0_16row_b1(
+    const uint8_t *tile_base, int ng, int nrows, const Q4eQxView *V, int t0,
+    float *out_base, int ldo) {
     const __m256i ones = _mm256_set1_epi16(1);
-    const int8_t *qxp[4]; const float *sxp[4];
-    for (int t = 0; t < NC; t++) {
-        int ti = t < bn ? t : 0;
-        qxp[t] = V->qx + (size_t)(t0 + ti) * V->qx_stride;
-        sxp[t] = V->sx + (size_t)(t0 + ti) * V->sx_stride;
-    }
-    __m256 val[4];
-    for (int t = 0; t < NC; t++) val[t] = _mm256_setzero_ps();
+    const int8_t *qx = V->qx + (size_t)t0 * V->qx_stride;
+    const float *sx = V->sx + (size_t)t0 * V->sx_stride;
+    __m256 val0 = _mm256_setzero_ps(), val1 = _mm256_setzero_ps();
     for (int g = 0; g < ng; g++) {
         const uint8_t *o = tile_base + (size_t)g * Q4E_RP_TILE_Q8_0;
-        __m256 D = _mm256_load_ps((const float *)(o + (size_t)h * 32));
-        const uint8_t *wup = o + 64 + (size_t)h * 32;
-        __m256i p[4];
-        for (int t = 0; t < NC; t++) p[t] = _mm256_setzero_si256();
+        if (g + 2 < ng) {
+            const char *pf = (const char *)(o + 2 * Q4E_RP_TILE_Q8_0);
+            _mm_prefetch(pf, _MM_HINT_T0);
+            _mm_prefetch(pf + 128, _MM_HINT_T0);
+            _mm_prefetch(pf + 256, _MM_HINT_T0);
+            _mm_prefetch(pf + 384, _MM_HINT_T0);
+            _mm_prefetch(pf + 512, _MM_HINT_T0);
+        }
+        __m256 D0 = _mm256_load_ps((const float *)o);
+        __m256 D1 = _mm256_load_ps((const float *)(o + 32));
+        const uint8_t *wup = o + 64;
+        const int8_t *xg = qx + (size_t)g * 32;
+        __m256i p0 = _mm256_setzero_si256(), p1 = _mm256_setzero_si256();
         for (int c = 0; c < 8; c++) {
-            __m256i wi8 = _mm256_xor_si256(_mm256_load_si256((const __m256i *)(wup + (size_t)c * 64)), c80);
-            size_t xoff = (size_t)g * 32 + (size_t)c * 4;
-            for (int t = 0; t < NC; t++)
-                p[t] = q4e_rp_dp256_i8i8(p[t], wi8, q4e_rp_bc4_256(qxp[t] + xoff), ones);
+            __m256i xv = q4e_rp_bc4_256(xg + c * 4);
+            __m256i w0 = _mm256_load_si256((const __m256i *)(wup + (size_t)c * 64));
+            __m256i w1 = _mm256_load_si256((const __m256i *)(wup + (size_t)c * 64 + 32));
+            p0 = q4e_rp_dp256_i8i8(p0, w0, xv, ones);
+            p1 = q4e_rp_dp256_i8i8(p1, w1, xv, ones);
         }
-        for (int t = 0; t < NC; t++) {
-            __m256 ds = _mm256_mul_ps(D, _mm256_set1_ps(sxp[t][g]));
-            val[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p[t]), ds, val[t]);
-        }
+        __m256 sxg = _mm256_set1_ps(sx[g]);
+        val0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0), _mm256_mul_ps(D0, sxg), val0);
+        val1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p1), _mm256_mul_ps(D1, sxg), val1);
     }
-    for (int t = 0; t < NC; t++) {
-        if (t < bn) q4e_rp_store8_256(out_base + (size_t)(t0 + t) * ldo + (size_t)h * 8, val[t], nrows);
+    float *dst = out_base + (size_t)t0 * ldo;
+    q4e_rp_store8_256(dst, val0, nrows > 8 ? 8 : nrows);
+    if (nrows > 8) q4e_rp_store8_256(dst + 8, val1, nrows - 8);
+}
+
+// Single-pass 16-row kernel for nb == 2: reads every 64 B cache line ONCE across both halves and 2 tokens!
+static void q4e_rp256_q8_0_16row_b2(
+    const uint8_t *tile_base, int ng, int nrows, const Q4eQxView *V, int t0,
+    float *out_base, int ldo) {
+    const __m256i ones = _mm256_set1_epi16(1);
+    const int8_t *qx0 = V->qx + (size_t)t0 * V->qx_stride;
+    const int8_t *qx1 = V->qx + (size_t)(t0 + 1) * V->qx_stride;
+    const float *sx0 = V->sx + (size_t)t0 * V->sx_stride;
+    const float *sx1 = V->sx + (size_t)(t0 + 1) * V->sx_stride;
+    __m256 v00 = _mm256_setzero_ps(), v01 = _mm256_setzero_ps();
+    __m256 v10 = _mm256_setzero_ps(), v11 = _mm256_setzero_ps();
+    for (int g = 0; g < ng; g++) {
+        const uint8_t *o = tile_base + (size_t)g * Q4E_RP_TILE_Q8_0;
+        __m256 D0 = _mm256_load_ps((const float *)o);
+        __m256 D1 = _mm256_load_ps((const float *)(o + 32));
+        const uint8_t *wup = o + 64;
+        const int8_t *xg0 = qx0 + (size_t)g * 32, *xg1 = qx1 + (size_t)g * 32;
+        __m256i p00 = _mm256_setzero_si256(), p01 = _mm256_setzero_si256();
+        __m256i p10 = _mm256_setzero_si256(), p11 = _mm256_setzero_si256();
+        for (int c = 0; c < 8; c++) {
+            __m256i x0 = q4e_rp_bc4_256(xg0 + c * 4);
+            __m256i x1 = q4e_rp_bc4_256(xg1 + c * 4);
+            __m256i w0 = _mm256_load_si256((const __m256i *)(wup + (size_t)c * 64));
+            __m256i aw0 = _mm256_abs_epi8(w0);
+            p00 = q4e_rp_dp256_i8i8_aw(p00, aw0, w0, x0, ones);
+            p01 = q4e_rp_dp256_i8i8_aw(p01, aw0, w0, x1, ones);
+            __m256i w1 = _mm256_load_si256((const __m256i *)(wup + (size_t)c * 64 + 32));
+            __m256i aw1 = _mm256_abs_epi8(w1);
+            p10 = q4e_rp_dp256_i8i8_aw(p10, aw1, w1, x0, ones);
+            p11 = q4e_rp_dp256_i8i8_aw(p11, aw1, w1, x1, ones);
+        }
+        __m256 s0 = _mm256_set1_ps(sx0[g]), s1 = _mm256_set1_ps(sx1[g]);
+        v00 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p00), _mm256_mul_ps(D0, s0), v00);
+        v01 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p01), _mm256_mul_ps(D0, s1), v01);
+        v10 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p10), _mm256_mul_ps(D1, s0), v10);
+        v11 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p11), _mm256_mul_ps(D1, s1), v11);
+    }
+    int nr0 = nrows > 8 ? 8 : nrows;
+    q4e_rp_store8_256(out_base + (size_t)t0 * ldo,       v00, nr0);
+    q4e_rp_store8_256(out_base + (size_t)(t0 + 1) * ldo, v01, nr0);
+    if (nrows > 8) {
+        int nr1 = nrows - 8;
+        q4e_rp_store8_256(out_base + (size_t)t0 * ldo + 8,       v10, nr1);
+        q4e_rp_store8_256(out_base + (size_t)(t0 + 1) * ldo + 8, v11, nr1);
+    }
+}
+
+// Single-pass 16x3 no-spill K-chunk microkernel: 6 int32 accs + 3 x + w + aw + ones = 14 YMM (zero stack spills!),
+// shares x0..x2 across both halves h=0,1 and reads every 64 B weight cache line ONCE. Strict g0..g1 order (0-ULP exact).
+static void q4e_rp256_q8_0_16x3_kchunk(
+    const uint8_t *tile_base, int g0, int g1, const Q4eQxView *V, int t0,
+    float acc[24][16], int a_off) {
+    const __m256i ones = _mm256_set1_epi16(1);
+    const int8_t *q0 = V->qx + (size_t)(t0 + 0) * V->qx_stride;
+    const int8_t *q1 = V->qx + (size_t)(t0 + 1) * V->qx_stride;
+    const int8_t *q2 = V->qx + (size_t)(t0 + 2) * V->qx_stride;
+    const float *s0 = V->sx + (size_t)(t0 + 0) * V->sx_stride;
+    const float *s1 = V->sx + (size_t)(t0 + 1) * V->sx_stride;
+    const float *s2 = V->sx + (size_t)(t0 + 2) * V->sx_stride;
+    for (int g = g0; g < g1; g++) {
+        const uint8_t *o = tile_base + (size_t)g * Q4E_RP_TILE_Q8_0;
+        const uint8_t *wup = o + 64;
+        __m256i p00 = _mm256_setzero_si256(), p01 = _mm256_setzero_si256(), p02 = _mm256_setzero_si256();
+        __m256i p10 = _mm256_setzero_si256(), p11 = _mm256_setzero_si256(), p12 = _mm256_setzero_si256();
+        for (int c = 0; c < 8; c++) {
+            size_t xoff = (size_t)g * 32 + (size_t)c * 4;
+            __m256i x0 = q4e_rp_bc4_256(q0 + xoff);
+            __m256i x1 = q4e_rp_bc4_256(q1 + xoff);
+            __m256i x2 = q4e_rp_bc4_256(q2 + xoff);
+            __m256i w0 = _mm256_load_si256((const __m256i *)(wup + (size_t)c * 64));
+            __m256i aw0 = _mm256_abs_epi8(w0);
+            p00 = q4e_rp_dp256_i8i8_aw(p00, aw0, w0, x0, ones);
+            p01 = q4e_rp_dp256_i8i8_aw(p01, aw0, w0, x1, ones);
+            p02 = q4e_rp_dp256_i8i8_aw(p02, aw0, w0, x2, ones);
+            __m256i w1 = _mm256_load_si256((const __m256i *)(wup + (size_t)c * 64 + 32));
+            __m256i aw1 = _mm256_abs_epi8(w1);
+            p10 = q4e_rp_dp256_i8i8_aw(p10, aw1, w1, x0, ones);
+            p11 = q4e_rp_dp256_i8i8_aw(p11, aw1, w1, x1, ones);
+            p12 = q4e_rp_dp256_i8i8_aw(p12, aw1, w1, x2, ones);
+        }
+        __m256 D0 = _mm256_load_ps((const float *)o);
+        __m256 D1 = _mm256_load_ps((const float *)(o + 32));
+        __m256 sv;
+        sv = _mm256_set1_ps(s0[g]);
+        _mm256_storeu_ps(&acc[a_off + 0][0], _mm256_fmadd_ps(_mm256_cvtepi32_ps(p00), _mm256_mul_ps(D0, sv), _mm256_loadu_ps(&acc[a_off + 0][0])));
+        _mm256_storeu_ps(&acc[a_off + 0][8], _mm256_fmadd_ps(_mm256_cvtepi32_ps(p10), _mm256_mul_ps(D1, sv), _mm256_loadu_ps(&acc[a_off + 0][8])));
+        sv = _mm256_set1_ps(s1[g]);
+        _mm256_storeu_ps(&acc[a_off + 1][0], _mm256_fmadd_ps(_mm256_cvtepi32_ps(p01), _mm256_mul_ps(D0, sv), _mm256_loadu_ps(&acc[a_off + 1][0])));
+        _mm256_storeu_ps(&acc[a_off + 1][8], _mm256_fmadd_ps(_mm256_cvtepi32_ps(p11), _mm256_mul_ps(D1, sv), _mm256_loadu_ps(&acc[a_off + 1][8])));
+        sv = _mm256_set1_ps(s2[g]);
+        _mm256_storeu_ps(&acc[a_off + 2][0], _mm256_fmadd_ps(_mm256_cvtepi32_ps(p02), _mm256_mul_ps(D0, sv), _mm256_loadu_ps(&acc[a_off + 2][0])));
+        _mm256_storeu_ps(&acc[a_off + 2][8], _mm256_fmadd_ps(_mm256_cvtepi32_ps(p12), _mm256_mul_ps(D1, sv), _mm256_loadu_ps(&acc[a_off + 2][8])));
+    }
+}
+
+// 16x1 / 16x2 K-chunk tail helper for L1-tiled Q8_0 GEMM.
+static void q4e_rp256_q8_0_16x1_kchunk(
+    const uint8_t *tile_base, int g0, int g1, const Q4eQxView *V, int t0,
+    float acc[24][16], int a_off) {
+    const __m256i ones = _mm256_set1_epi16(1);
+    const int8_t *qx = V->qx + (size_t)t0 * V->qx_stride;
+    const float *sx = V->sx + (size_t)t0 * V->sx_stride;
+    __m256 val0 = _mm256_loadu_ps(&acc[a_off][0]);
+    __m256 val1 = _mm256_loadu_ps(&acc[a_off][8]);
+    for (int g = g0; g < g1; g++) {
+        const uint8_t *o = tile_base + (size_t)g * Q4E_RP_TILE_Q8_0;
+        const uint8_t *wup = o + 64;
+        const int8_t *xg = qx + (size_t)g * 32;
+        __m256i p0 = _mm256_setzero_si256(), p1 = _mm256_setzero_si256();
+        for (int c = 0; c < 8; c++) {
+            __m256i xv = q4e_rp_bc4_256(xg + c * 4);
+            __m256i w0 = _mm256_load_si256((const __m256i *)(wup + (size_t)c * 64));
+            __m256i w1 = _mm256_load_si256((const __m256i *)(wup + (size_t)c * 64 + 32));
+            p0 = q4e_rp_dp256_i8i8(p0, w0, xv, ones);
+            p1 = q4e_rp_dp256_i8i8(p1, w1, xv, ones);
+        }
+        __m256 sxg = _mm256_set1_ps(sx[g]);
+        val0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0), _mm256_mul_ps(_mm256_load_ps((const float *)o), sxg), val0);
+        val1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p1), _mm256_mul_ps(_mm256_load_ps((const float *)(o + 32)), sxg), val1);
+    }
+    _mm256_storeu_ps(&acc[a_off][0], val0);
+    _mm256_storeu_ps(&acc[a_off][8], val1);
+}
+
+static void q4e_rp256_q8_0_16x2_kchunk(
+    const uint8_t *tile_base, int g0, int g1, const Q4eQxView *V, int t0,
+    float acc[24][16], int a_off) {
+    const __m256i ones = _mm256_set1_epi16(1);
+    const int8_t *qx0 = V->qx + (size_t)t0 * V->qx_stride;
+    const int8_t *qx1 = V->qx + (size_t)(t0 + 1) * V->qx_stride;
+    const float *sx0 = V->sx + (size_t)t0 * V->sx_stride;
+    const float *sx1 = V->sx + (size_t)(t0 + 1) * V->sx_stride;
+    __m256 v00 = _mm256_loadu_ps(&acc[a_off + 0][0]), v10 = _mm256_loadu_ps(&acc[a_off + 0][8]);
+    __m256 v01 = _mm256_loadu_ps(&acc[a_off + 1][0]), v11 = _mm256_loadu_ps(&acc[a_off + 1][8]);
+    for (int g = g0; g < g1; g++) {
+        const uint8_t *o = tile_base + (size_t)g * Q4E_RP_TILE_Q8_0;
+        const uint8_t *wup = o + 64;
+        const int8_t *xg0 = qx0 + (size_t)g * 32, *xg1 = qx1 + (size_t)g * 32;
+        __m256i p00 = _mm256_setzero_si256(), p01 = _mm256_setzero_si256();
+        __m256i p10 = _mm256_setzero_si256(), p11 = _mm256_setzero_si256();
+        for (int c = 0; c < 8; c++) {
+            __m256i x0 = q4e_rp_bc4_256(xg0 + c * 4);
+            __m256i x1 = q4e_rp_bc4_256(xg1 + c * 4);
+            __m256i w0 = _mm256_load_si256((const __m256i *)(wup + (size_t)c * 64));
+            __m256i aw0 = _mm256_abs_epi8(w0);
+            p00 = q4e_rp_dp256_i8i8_aw(p00, aw0, w0, x0, ones);
+            p01 = q4e_rp_dp256_i8i8_aw(p01, aw0, w0, x1, ones);
+            __m256i w1 = _mm256_load_si256((const __m256i *)(wup + (size_t)c * 64 + 32));
+            __m256i aw1 = _mm256_abs_epi8(w1);
+            p10 = q4e_rp_dp256_i8i8_aw(p10, aw1, w1, x0, ones);
+            p11 = q4e_rp_dp256_i8i8_aw(p11, aw1, w1, x1, ones);
+        }
+        __m256 D0 = _mm256_load_ps((const float *)o), D1 = _mm256_load_ps((const float *)(o + 32));
+        __m256 s0 = _mm256_set1_ps(sx0[g]), s1 = _mm256_set1_ps(sx1[g]);
+        v00 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p00), _mm256_mul_ps(D0, s0), v00);
+        v01 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p01), _mm256_mul_ps(D0, s1), v01);
+        v10 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p10), _mm256_mul_ps(D1, s0), v10);
+        v11 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p11), _mm256_mul_ps(D1, s1), v11);
+    }
+    _mm256_storeu_ps(&acc[a_off + 0][0], v00); _mm256_storeu_ps(&acc[a_off + 0][8], v10);
+    _mm256_storeu_ps(&acc[a_off + 1][0], v01); _mm256_storeu_ps(&acc[a_off + 1][8], v11);
+}
+
+// L1-tiled Q8_0 AVX2 dispatcher: single-pass 16-row for nb==1,2; single-pass 16x3 no-spill L1 K-blocked for nb>=3.
+static void q4e_rp256_q8_0_qx(const uint8_t *kp, int k, const Q4eQxView *V,
+                              float *out, int ldo, int nb, int i0, int i1) {
+    const int ng = k >> 5;
+    const size_t tb = (size_t)ng * Q4E_RP_TILE_Q8_0;
+    if (nb == 1) {
+        for (int r = i0; r < i1; r += 16) {
+            int nrows = i1 - r < 16 ? i1 - r : 16;
+            q4e_rp256_q8_0_16row_b1(kp + (size_t)(r >> 4) * tb, ng, nrows, V, 0, out + r, ldo);
+        }
+        return;
+    }
+    if (nb == 2) {
+        for (int r = i0; r < i1; r += 16) {
+            int nrows = i1 - r < 16 ? i1 - r : 16;
+            q4e_rp256_q8_0_16row_b2(kp + (size_t)(r >> 4) * tb, ng, nrows, V, 0, out + r, ldo);
+        }
+        return;
+    }
+    // Prefill / larger batch: G_BLK=32 (18 KB tile chunk) stays 100% L1-resident across T_BLK=24 tokens (16x3 no-spill!).
+    const int G_BLK = 32;
+    const int T_BLK = 24;
+    float acc[24][16];
+    for (int r = i0; r < i1; r += 16) {
+        int nrows = i1 - r < 16 ? i1 - r : 16;
+        const uint8_t *tile = kp + (size_t)(r >> 4) * tb;
+        float *ob = out + r;
+        for (int tb0 = 0; tb0 < nb; tb0 += T_BLK) {
+            int tbn = nb - tb0 < T_BLK ? nb - tb0 : T_BLK;
+            memset(acc, 0, (size_t)tbn * 16 * sizeof(float));
+            for (int g0 = 0; g0 < ng; g0 += G_BLK) {
+                int g1 = g0 + G_BLK < ng ? g0 + G_BLK : ng;
+                int to = 0;
+                for (; to + 3 <= tbn; to += 3)
+                    q4e_rp256_q8_0_16x3_kchunk(tile, g0, g1, V, tb0 + to, acc, to);
+                int rem = tbn - to;
+                if (rem == 1) q4e_rp256_q8_0_16x1_kchunk(tile, g0, g1, V, tb0 + to, acc, to);
+                else if (rem == 2) q4e_rp256_q8_0_16x2_kchunk(tile, g0, g1, V, tb0 + to, acc, to);
+            }
+            for (int t = 0; t < tbn; t++)
+                memcpy(ob + (size_t)(tb0 + t) * ldo, acc[t], (size_t)nrows * sizeof(float));
+        }
     }
 }
 
@@ -1531,7 +1753,7 @@ static int q4e_rp_dispatch_qx(int type, const uint8_t *kp, int k, const Q4eQxVie
     case GGML_Q4_K:    Q4E_RP256_LOOP(q4e_rp256_q4k_half,    Q4E_RP_TILE_Q4_K,    8); return 1;
     case GGML_Q5_K:    Q4E_RP256_LOOP(q4e_rp256_q5k_half,    Q4E_RP_TILE_Q5_K,    8); return 1;
     case GGML_Q6_K:    Q4E_RP256_LOOP(q4e_rp256_q6k_half,    Q4E_RP_TILE_Q6_K,    8); return 1;
-    case GGML_Q8_0:    Q4E_RP256_LOOP(q4e_rp256_q8_0_half,   Q4E_RP_TILE_Q8_0,    5); return 1;
+    case GGML_Q8_0:    q4e_rp256_q8_0_qx(kp, k, V, out, ldo, nb, i0, i1); return 1;
     default: return 0;
     }
 }

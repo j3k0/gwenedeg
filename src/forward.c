@@ -2017,6 +2017,39 @@ static void kvq_block_f32(int att, float *kf, float *vf, const uint8_t *kq, cons
     // generic attention's (and NEON's) conversion; att512_q_f32 / att512_q_dot the AVX-512 ones, the same values
     int k4 = kv_fmt(att, 0) == KV_Q4, v4 = kv_fmt(att, 1) == KV_Q4, dot = att & KV_DOT, ng = hd / 32;
     size_t tk = kv_tile_bytes(att, hd, 0), tv = kv_tile_bytes(att, hd, 1), ts = (size_t)ATT_T * hd;
+#if defined(__AVX2__) && !defined(GWENEDEG_GENERIC)
+    if (!k4 && !v4 && !dot) {
+        for (int u = 0; u < ntl; u++) {
+            const uint8_t *k = kq + u * tk, *v = vq + u * tv;
+            const uint16_t *ks = (const uint16_t *)(k + (size_t)16 * hd), *vs = (const uint16_t *)(v + (size_t)16 * hd);
+            float *ko = kf + u * ts, *vo = vf + u * ts;
+            for (int g = 0; g < ng; g++) {
+                __m256 sc0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(ks + g * ATT_T))), 16));
+                __m256 sc1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128((const __m128i *)(ks + g * ATT_T + 8))), 16));
+                for (int i = g * 32; i < g * 32 + 32; i++) {
+                    const uint8_t *ki = k + (size_t)i * ATT_T;
+                    float *koi = ko + (size_t)i * ATT_T;
+                    __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)ki)));
+                    __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(ki + 8))));
+                    _mm256_storeu_ps(koi,     _mm256_mul_ps(f0, sc0));
+                    _mm256_storeu_ps(koi + 8, _mm256_mul_ps(f1, sc1));
+                }
+            }
+            for (int j = 0; j < ATT_T; j++) {
+                const uint8_t *vj = v + (size_t)j * hd;
+                float *voj = vo + (size_t)j * hd;
+                for (int g = 0; g < ng; g++) {
+                    __m256 sc = _mm256_set1_ps(bf16_f32(vs[j * ng + g]));
+                    for (int l = 0; l < 32; l += 8) {
+                        __m256 fv = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(vj + g * 32 + l))));
+                        _mm256_storeu_ps(voj + g * 32 + l, _mm256_mul_ps(fv, sc));
+                    }
+                }
+            }
+        }
+        return;
+    }
+#endif
     for (int u = 0; u < ntl; u++) {
         const uint8_t *k = kq + u * tk, *v = vq + u * tv;
         const uint16_t *ks = (const uint16_t *)(k + (size_t)(k4 ? 8 : 16) * hd), *vs = (const uint16_t *)(v + (size_t)(v4 ? 8 : 16) * hd);

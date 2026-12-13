@@ -1,9 +1,9 @@
 {
  "schema": 2,
- "updated_at": "2026-12-09",
- "commit": "f5c070b",
+ "updated_at": "2026-12-13",
+ "commit": "dbc0766",
  "source_url": "https://raw.githubusercontent.com/j3k0/gwenedeg/main/bench/benchmarks.json",
- "notes": "Canonical current benchmark & recipe dataset for fovea.cc/gwenedeg. rig_sweep is the final a0596bf verification run. Historical 2026-12-06 Zen 2/3/4 runs are superseded. Unmeasured CPU entries remain marked estimated: true.",
+ "notes": "Canonical current benchmark & recipe dataset for fovea.cc/gwenedeg. qwen4_haswell_avx2 and Haswell Qwen4 model speeds updated 2026-12-13 after AVX2 long-context Q8_0 / QSA / DeltaNet / MoE / IQ4_XS optimizations (dbc0766 + IQ4_XS lut_abs hoist). rig_sweep is the v0.6 a0596bf verification run. Historical 2026-12-06 Zen 2/3/4 runs are superseded. Unmeasured CPU entries remain marked estimated: true.",
  "hero": {
   "model": "Qwen4-35B-A3B",
   "quant": "Q4T-v1 / UD-IQ4_XS --repack",
@@ -58,7 +58,7 @@
  },
  "qwen4_haswell_avx2": {
   "title": "Qwen4-35B-A3B on Haswell AVX2 (same-box quants & engines compared)",
-  "date": "2026-12-08",
+  "date": "2026-12-13",
   "host": "Intel Xeon E5-1650 v3 (Haswell, 6 cores / 12 threads, AVX2 + FMA + F16C, 251 GiB RAM)",
   "rows": [
    {
@@ -66,12 +66,13 @@
     "variant": "Q8_0 + --repack",
     "shard1_gib": 35.61,
     "threads": 12,
-    "pp504_tok_s": 57.8,
-    "pp2587_qsa_tok_s": null,
-    "tg128_plain_tok_s": 8.5,
-    "tg128_mtp_tok_s": null,
+    "pp504_tok_s": 67.0,
+    "pp2587_qsa_tok_s": 55.6,
+    "tg128_plain_tok_s": 9.0,
+    "tg128_mtp_tok_s": 10.0,
     "ppl_beagle": 9.474,
-    "kl_vs_q8": 0.0
+    "kl_vs_q8": 0.0,
+    "note": "Beats ik_llama.cpp IQ3_XXS on pp504 (67.0 vs 59.7) and pp2587 QSA (55.6 vs 53.9) at full 8-bit precision. Stays flat at 62.8 pp / 9.1 tg at 16K and 57.9 pp / 14.4 tg MTP at 32K."
    },
    {
     "engine": "Gwenedeg",
@@ -79,36 +80,37 @@
     "hf_repo": "fovea-cc/Qwen4-35B-A3B-Q4T-GGUF",
     "shard1_gib": 20.23,
     "threads": 12,
-    "pp504_tok_s": 56.9,
-    "pp2587_qsa_tok_s": 41.4,
-    "tg128_plain_tok_s": 9.4,
-    "tg128_mtp_tok_s": 10.7,
+    "pp504_tok_s": 64.1,
+    "pp2587_qsa_tok_s": 54.7,
+    "tg128_plain_tok_s": 10.2,
+    "tg128_mtp_tok_s": 12.0,
     "ppl_beagle": 9.187,
-    "kl_vs_q8": 0.2189
+    "kl_vs_q8": 0.2189,
+    "note": "Beats ik_llama.cpp IQ3_XXS on pp504 (64.1 vs 59.7), pp2587 QSA (54.7 vs 53.9), and MTP decode (12.0 vs 11.1) at half the KL."
    },
    {
     "engine": "Gwenedeg",
     "variant": "Native Q4T (--all, 0 ms repack)",
     "shard1_gib": 19.79,
     "threads": 12,
-    "pp504_tok_s": 50.5,
-    "pp2587_qsa_tok_s": 26.4,
-    "tg128_plain_tok_s": 11.7,
-    "tg128_mtp_tok_s": 10.0,
-    "note": "Beats ik_llama.cpp plain decode (11.7 vs 11.1 tok/s) with 0 ms load-time repack."
+    "pp504_tok_s": 60.9,
+    "pp2587_qsa_tok_s": 54.0,
+    "tg128_plain_tok_s": 13.8,
+    "tg128_mtp_tok_s": 11.4,
+    "note": "Beats ik_llama.cpp IQ3_XXS on every metric (60.9 pp504, 54.0 pp2587 QSA, 13.8 tg128 plain vs 59.7 / 53.9 / 11.1) with 0 ms load-time repack."
    },
    {
     "engine": "Gwenedeg",
     "variant": "ISTA-DASLab IQ3_XXS + --repack",
     "shard1_gib": 14.47,
     "threads": 12,
-    "pp504_tok_s": 49.1,
-    "pp2587_qsa_tok_s": 39.3,
-    "tg128_plain_tok_s": 10.4,
-    "tg128_mtp_tok_s": 11.2,
-    "mtp_threads": 6,
+    "pp504_tok_s": 58.4,
+    "pp2587_qsa_tok_s": 52.6,
+    "tg128_plain_tok_s": 12.1,
+    "tg128_mtp_tok_s": 12.7,
     "ppl_beagle": 10.149,
-    "kl_vs_q8": 0.4291
+    "kl_vs_q8": 0.4291,
+    "note": "Beats ik_llama.cpp on the exact same file for plain (12.1 vs 11.1) and MTP decode (12.7 vs 11.1)."
    },
    {
     "engine": "ik_llama.cpp",
@@ -123,7 +125,52 @@
     "kl_vs_q8": 0.4291,
     "note": "Best at 6 physical cores; drops to 51.7 pp / 5.3 tg at 12 threads."
    }
-  ]
+  ],
+  "long_context_q8_0": {
+   "date": "2026-12-13",
+   "model": "Qwen4-35B-A3B Q8_0 (--repack -k q8-dot, 12T)",
+   "rows": [
+    {
+     "context": "512",
+     "prompt_tok": 488,
+     "prefill_before_tok_s": 53.9,
+     "prefill_after_tok_s": 69.9,
+     "decode_before_tok_s": 8.3,
+     "decode_after_tok_s": 9.1
+    },
+    {
+     "context": "4K",
+     "prompt_tok": 3908,
+     "prefill_before_tok_s": 24.7,
+     "prefill_after_tok_s": 64.2,
+     "decode_before_tok_s": 5.4,
+     "decode_after_tok_s": 8.9
+    },
+    {
+     "context": "8K",
+     "prompt_tok": 7820,
+     "prefill_before_tok_s": 15.2,
+     "prefill_after_tok_s": 63.8,
+     "decode_before_tok_s": 4.3,
+     "decode_after_tok_s": 9.3,
+     "mtp_decode_after_tok_s": 13.4,
+     "mtp_accept_pct": 76.8
+    },
+    {
+     "context": "16K",
+     "prompt_tok": 15279,
+     "prefill_after_tok_s": 62.8,
+     "decode_after_tok_s": 9.1
+    },
+    {
+     "context": "32K",
+     "prompt_tok": 30673,
+     "prefill_after_tok_s": 57.9,
+     "mtp_decode_after_tok_s": 14.4,
+     "mtp_accept_pct": 88.9
+    }
+   ]
+  }
  },
  "q4t_quality": {
   "title": "Qwen4-35B-A3B Quantization Quality (Beagle Ch.1, 590 positions, vs Q8_0)",
@@ -265,9 +312,11 @@
     "intel_avx2": {
      "estimated": false,
      "host": "Xeon E5-1650 v3 (12T)",
-     "prefill_tok_s": 57.8,
-     "decode_tok_s": 8.5,
-     "date": "2026-12-08"
+     "prefill_tok_s": 67.0,
+     "qsa_prefill_tok_s": 55.6,
+     "decode_tok_s": 9.0,
+     "mtp_decode_tok_s": 10.0,
+     "date": "2026-12-13"
     },
     "amd_zen2": {
      "estimated": true,
@@ -324,11 +373,11 @@
     "intel_avx2": {
      "estimated": false,
      "host": "Xeon E5-1650 v3 (12T)",
-     "prefill_tok_s": 56.9,
-     "qsa_prefill_tok_s": 41.4,
-     "decode_tok_s": 9.4,
-     "mtp_decode_tok_s": 10.7,
-     "date": "2026-12-08"
+     "prefill_tok_s": 64.1,
+     "qsa_prefill_tok_s": 54.7,
+     "decode_tok_s": 10.2,
+     "mtp_decode_tok_s": 12.0,
+     "date": "2026-12-13"
     },
     "amd_zen2": {
      "estimated": true,
@@ -386,12 +435,12 @@
    "speeds": {
     "intel_avx2": {
      "estimated": false,
-     "host": "Xeon E5-1650 v3 (12T/6T)",
-     "prefill_tok_s": 49.1,
-     "qsa_prefill_tok_s": 39.3,
-     "decode_tok_s": 10.4,
-     "mtp_decode_tok_s": 11.2,
-     "date": "2026-12-08"
+     "host": "Xeon E5-1650 v3 (12T)",
+     "prefill_tok_s": 58.4,
+     "qsa_prefill_tok_s": 52.6,
+     "decode_tok_s": 12.1,
+     "mtp_decode_tok_s": 12.7,
+     "date": "2026-12-13"
     },
     "amd_zen2": {
      "estimated": true,

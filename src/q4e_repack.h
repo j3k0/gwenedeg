@@ -1121,6 +1121,7 @@ static inline __attribute__((always_inline)) void q4e_rp256_iq4xs_half(
     const __m256i ones = _mm256_set1_epi16(1);
     const __m128i lut128 = _mm_loadu_si128((const __m128i *)kvalues_iq4nl);
     const __m256i lut = _mm256_broadcastsi128_si256(lut128);
+    const __m256i lut_abs = _mm256_abs_epi8(lut);
     const int8_t *qxp[4]; const float *sxp[4];
     for (int t = 0; t < NC; t++) {
         int ti = t < bn ? t : 0;
@@ -1141,12 +1142,13 @@ static inline __attribute__((always_inline)) void q4e_rp256_iq4xs_half(
             for (int t = 0; t < NC; t++) p[t] = _mm256_setzero_si256();
             for (int c = 0; c < 4; c++) {
                 __m256i q = _mm256_load_si256((const __m256i *)(gp + (size_t)c * 64));
-                __m256i w0 = _mm256_shuffle_epi8(lut, _mm256_and_si256(q, m0f));
-                __m256i w1 = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(q, 4), m0f));
+                __m256i ia = _mm256_and_si256(q, m0f), ib = _mm256_and_si256(_mm256_srli_epi16(q, 4), m0f);
+                __m256i w0 = _mm256_shuffle_epi8(lut, ia), aw0 = _mm256_shuffle_epi8(lut_abs, ia);
+                __m256i w1 = _mm256_shuffle_epi8(lut, ib), aw1 = _mm256_shuffle_epi8(lut_abs, ib);
                 size_t xoff = (size_t)gg * 32 + (size_t)c * 8;
                 for (int t = 0; t < NC; t++) {
-                    p[t] = q4e_rp_dp256_i8i8(p[t], w0, q4e_rp_bc4_256(qxp[t] + xoff), ones);
-                    p[t] = q4e_rp_dp256_i8i8(p[t], w1, q4e_rp_bc4_256(qxp[t] + xoff + 4), ones);
+                    p[t] = q4e_rp_dp256_i8i8_aw(p[t], aw0, w0, q4e_rp_bc4_256(qxp[t] + xoff), ones);
+                    p[t] = q4e_rp_dp256_i8i8_aw(p[t], aw1, w1, q4e_rp_bc4_256(qxp[t] + xoff + 4), ones);
                 }
             }
             __m256i S = _mm256_cvtepi8_epi32(_mm_loadl_epi64((const __m128i *)(o + 64 + (size_t)g * 16 + (size_t)h * 8)));

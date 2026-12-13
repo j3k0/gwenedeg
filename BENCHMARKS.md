@@ -185,19 +185,36 @@ Shared VM (same host as the v0.5 table below; `-t 0 -r 0 -b 512 --page-cache kee
 | Native `Q4T` (`a8cba61`, 0 ms repack) | 182.0 tok/s *(pp504)* | 197.8 tok/s *(pp2587)* | 24.0 tok/s *(tg16)* | — |
 | **`--repack` (`088814d`, lossless 11-format)** | **325–344 tok/s** *(1.49–1.57 s)* | **211–228 tok/s** | **30.7–33.2 tok/s** | **1.77–1.87 s** *(3.1×)* |
 
-### 2. Haswell AVX2 — `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS` vs `ik_llama.cpp` (`tripster-2`)
+### 2. Haswell AVX2 — `Qwen4-35B-A3B` across quants vs `ik_llama.cpp` (`tripster-2`)
 
 Host: **Intel Xeon E5-1650 v3** (Haswell, 6 cores / 12 threads, AVX2 + FMA + F16C, 251 GiB RAM). Sequential head-to-head
-on the exact same files (shard 1: 15.54 GB non-uniform `IQ3_S`/`IQ2_S`/`IQ2_XXS`/`IQ2_XS`/`IQ3_XXS`/`IQ1_M` mix +
-shard 2: 21.76 GB `ngram-Q8_0`); `ik_llama.cpp` `acb18b1` (`-DGGML_NATIVE=ON`, `llama-bench -fa on -rtr 1`).
+on the exact same files (warm page cache, `-k q8-dot -b 512 -t 0 -r 0`, MTP `-D mtp -G 6 --tau 0.5`); `ik_llama.cpp`
+`acb18b1` (`-DGGML_NATIVE=ON`, `llama-bench -fa on -rtr 1`).
 
-| Engine / Format | Threads | `pp504` / `pp512` | `pp2587` QSA | `tg128` plain | `tg128` MTP 4K | Wall (`pp504+tg128`) |
-|---|---:|---:|---:|---:|---:|---:|
-| `gwenedeg` baseline (`7e61264`, raw) | 6 / 12 | 20.3 / 23.9 | 15.5 | 6.4 / 7.3 | 5.1 *(38% acc)* | — |
-| `ik_llama.cpp` (`acb18b1 -rtr 1`) | 6 / 12 | **59.7** / 51.7 | **53.9** *(6T)* | 11.1 / 5.3 | — | — |
-| `gwenedeg` `ISTA --repack` (`088814d`) | 6 / 12 | 41.9 / 49.1 | 25.7 / 39.3 | 10.3 / 10.4 | **11.2** *(6T, 56% acc)* | 49.0 s / 42.0 s |
-| `gwenedeg` native `Q4T` (`--all`, 0 ms repack) | 6 / 12 | 41.1 / 50.5 | 26.4 *(6T)* | 11.0 / **11.7** | 10.0 *(6T, 40% acc)* | 24.5 s / **21.6 s** |
-| **`gwenedeg` `Q4T-hp + --repack` (`088814d`)** | 12 | **54.5** | **39.7** | **11.2** | 10.6 *(35% acc)* | **21.8 s** |
+#### 2026-12-13 (`dbc0766` + `IQ4_XS` `lut_abs` hoist)
+
+| Engine / Format | Threads | `pp504` / `pp512` | `pp2587` QSA | `tg128` plain | `tg128` MTP 4K |
+|---|---:|---:|---:|---:|---:|
+| `gwenedeg` baseline (`7e61264`, raw `IQ3_XXS`) | 6 / 12 | 20.3 / 23.9 | 15.5 | 6.4 / 7.3 | 5.1 *(38% acc)* |
+| `ik_llama.cpp` `ISTA IQ3_XXS` (`acb18b1 -rtr 1`) | 6 / 12 | 59.7 / 51.7 | 53.9 *(6T)* | 11.1 / 5.3 | — |
+| **`gwenedeg` `Q8_0` (`--repack`)** | 12 | **67.0** | **55.6** | 9.0 | 10.0 *(45% acc; 13.4–14.4 @ 8K–32K)* |
+| **`gwenedeg` `Q4T-v1` (`--repack`)** | 12 | **64.1** | **54.7** | 10.2 | **12.0** *(46% acc)* |
+| **`gwenedeg` native `Q4T` (`--all`, 0 ms repack)** | 12 | **60.9** | **54.0** | **13.8** | 11.4 *(35% acc)* |
+| **`gwenedeg` `ISTA IQ3_XXS` (`--repack`)** | 12 | 58.4 | 52.6 | **12.1** | **12.7** *(46% acc)* |
+
+*Earlier `088814d` (2026-12-08) Haswell AVX2 figures on the same box (12T unless noted): `Q8_0 --repack` 57.8 pp504 / 8.5 tg128; `Q4T-v1 --repack` 56.9 pp504 / 41.4 pp2587 / 9.4 tg128 / 10.7 MTP; native `Q4T --all` 50.5 pp504 / 26.4 pp2587 (6T) / 11.7 tg128 / 10.0 MTP (6T); `ISTA IQ3_XXS --repack` 49.1 pp504 / 39.3 pp2587 / 10.4 tg128 / 11.2 MTP (6T).*
+
+#### Long-context `Q8_0` scaling on Haswell AVX2 (2026-12-13, `dbc0766`, 12T, `--repack -k q8-dot`)
+
+| Context | Prompt tokens | Prefill before (`088814d`) | Prefill after (`dbc0766`) | Speedup | Decode before | Decode after | MTP decode (`-G 6 --tau 0.5`) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 512 | 488 | 53.9 tok/s | **69.9 tok/s** | 1.30× | 8.3 tok/s | **9.1 tok/s** | — |
+| 4K | 3,908 | 24.7 tok/s | **64.2 tok/s** | 2.60× | 5.4 tok/s | **8.9 tok/s** | — |
+| 8K | 7,820 | 15.2 tok/s | **63.8 tok/s** | **4.20×** | 4.3 tok/s | **9.3 tok/s** | **13.4 tok/s** *(76.8% acc)* |
+| 16K | 15,279 | — | **62.8 tok/s** *(243.5 s)* | — | — | **9.1 tok/s** | — |
+| 32K | 30,673 | — | **57.9 tok/s** *(529.7 s)* | — | — | — | **14.4 tok/s** *(88.9% acc)* |
+
+Exact needle-in-a-haystack recall verified at both 7.2K and 30.7K context (`EMERALD-9183-VANNES`).
 
 ## Final rig sweep: Zen 2 / Zen 3 / Zen 4 (2026-12-09, `a0596bf`)
 

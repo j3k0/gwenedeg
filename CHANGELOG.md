@@ -7,6 +7,31 @@ and the README can be updated without re-measuring anything.
 Numbers live in [README.md](README.md#headline-numbers) (current, one set) and [BENCHMARKS.md](BENCHMARKS.md) (every
 table, labelled with its release). Measurements and setups behind a figure are linked from each.
 
+## Unreleased — 2026-12-13
+
+- **AVX2 long-context `Q8_0` & Qwen4 (`qwen4exp`) prefill/decode optimization (`dbc0766`, plus `IQ4_XS` `lut_abs` hoist):**
+  - **Sparse QSA & long-context attention (`src/forward.c`, `src/q4e.h`):** skip redundant full-history KV dequantization
+    during sparse QSA (64× less KV work at long context), add shared-KV prefill and Split-K decode across threads, and
+    vectorize 8-key online softmax on AVX2.
+  - **AVX2 `Q8_0` tiled GEMM/GEMV & `IQ4_XS` (`src/q4e_repack.h`, `src/q4e_kern.h`, `src/model.c`):** single-pass 16-row
+    AVX2 `Q8_0` `b1` decode kernel, wider prefill blocking, `lm_head` repacking, and hoisted `lut_abs` in
+    `q4e_rp256_iq4xs_half` (tested single-pass 16-row `b1` on LUT-based 3–4 bit quants and kept only the non-regressing
+    hoist after measuring AVX2 YMM spill regressions on `Q4T` and `IQ3_XXS`).
+  - **DeltaNet / MoE / HC overhead reduction (`src/forward.c`):** fused `dn_rec`, SIMD `dn_conv` and `ple_conv1d`,
+    4-token MoE router batching, and parallel `nb=1` hyper-connection projection — speeding up **all** Qwen4 quants.
+  - **Haswell AVX2 long-context `Q8_0` (`tripster-2`, Xeon E5-1650 v3, 12T, `--repack -k q8-dot`):**
+    - `p512` (488 tok): prefill `53.9` → **69.9 tok/s** (**1.30×**), decode `8.3` → **9.1 tok/s** (**1.10×**).
+    - `p4k` (3,908 tok): prefill `24.7` → **64.2 tok/s** (**2.60×**), decode `5.4` → **8.9 tok/s** (**1.65×**).
+    - `p8k` (7,820 tok): prefill `15.2` → **63.8 tok/s** (**4.20×**), decode `4.3` → **9.3 tok/s** (**2.16×**; **13.4 tok/s** with MTP, 76.8% accept).
+    - `p16k` (15,279 tok): prefill **62.8 tok/s** (`243.5 s`), decode **9.1 tok/s** (flat vs 512).
+    - `p32k` (30,673 tok, MTP): prefill **57.9 tok/s** (`529.7 s`), decode **14.4 tok/s** (88.9% accept), exact needle recall.
+  - **Haswell AVX2 4-quant sweep (`tripster-2`, 12T warm, vs `088814d` and `ik_llama.cpp` `acb18b1` 6T `59.7 / 53.9 / 11.1`):**
+    - `Q8_0 --repack`: `pp504` `57.8` → **67.0 tok/s** (+16%), `pp2587` QSA **55.6 tok/s**, `tg128` plain `8.5` → **9.0 tok/s**, MTP **10.0 tok/s**.
+    - `Q4T-v1 --repack`: `pp504` `56.9` → **64.1 tok/s** (+13%), `pp2587` QSA `41.4` → **54.7 tok/s** (+32%), `tg128` plain `9.4` → **10.2 tok/s**, MTP `10.7` → **12.0 tok/s**.
+    - Native `Q4T --all` (0 ms repack): `pp504` `50.5` → **60.9 tok/s** (+21%), `pp2587` QSA `26.4` → **54.0 tok/s** (+105%), `tg128` plain `11.7` → **13.8 tok/s** (+18%), MTP `10.0` → **11.4 tok/s** — beating `ik_llama.cpp` on every metric.
+    - `ISTA IQ3_XXS --repack`: `pp504` `49.1` → **58.4 tok/s** (+19%), `pp2587` QSA `39.3` → **52.6 tok/s** (+34%), `tg128` plain `10.4` → **12.1 tok/s** (+16%), MTP `11.2` → **12.7 tok/s** — beating `ik_llama.cpp` on the exact same GGUF for both plain and MTP decode.
+  - Verified bit-exact across AVX-512 VNNI and AVX2 INT8 (`make q4e-simd-test`, `make q4t-test`, `make portable`, and `make test` 1986/1986).
+
 ## v0.6 — 2026-12-09
 
 Production readiness, Q4T hardening and the final Zen 2 / Zen 3 / Zen 4 sweep. Final results live in

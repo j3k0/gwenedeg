@@ -15,3 +15,6 @@ gwenedeg-meta = "gwenedeg_meta.cli:main"
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["gwenedeg_meta*"]
+
+[tool.setuptools.package-data]
+gwenedeg_meta = ["ui.html"]

@@ -2498,6 +2498,13 @@ def run_auth(a, t, env, base):
                 st, d, _ = req(port, "GET", "/v1/models", headers=h)
                 got.append((st, d.get("error", {}).get("code") if isinstance(d, dict) and st != 200 else None))
             got.append((req(port, "GET", "/health")[0], None))
+            got.append((req(port, "GET", "/")[0], None))
+            st_u, d_u, _ = req(port, "GET", "/status")
+            got.append((st_u, d_u.get("error", {}).get("code") if isinstance(d_u, dict) and st_u != 200 else None))
+            got.append((req(port, "GET", "/status", headers={"Authorization": f"Bearer {good}"})[0], None))
+            got.append((req(port, "POST", "/v1/messages/count_tokens",
+                            body={"messages": [{"role": "user", "content": "Hi"}]},
+                            headers={"Content-Type": "application/json", "x-api-key": good})[0], None))
         p.send_signal(signal.SIGTERM)
         try:
             p.wait(timeout=60)
@@ -2506,7 +2513,8 @@ def run_auth(a, t, env, base):
         live(-1)
         logtext = open(log.name).read()
         os.unlink(log.name)
-        want = [(401, "invalid_api_key"), (401, "invalid_api_key"), (200, None), (200, None)]
+        want = [(401, "invalid_api_key"), (401, "invalid_api_key"), (200, None), (200, None),
+                (200, None), (401, "invalid_api_key"), (200, None), (200, None)]
         ok = got == want and key not in logtext
         if not extra:
             ok &= key not in cmdline
@@ -2570,6 +2578,33 @@ def run_all(a, t, port, ref, slow, logname):
     # ------------------------------------------------------------------ basic
     st, d, _ = req(port, "GET", "/health")
     rep(st == 200 and d["status"] == "ok", "basic/health", str(d))
+    st, html, hdrs = req(port, "GET", "/")
+    rep(st == 200 and isinstance(html, (bytes, bytearray)) and b"Gwenedeg" in html and "text/html" in hdrs.get("Content-Type", ""),
+        "basic/ui", f"status={st} len={len(html) if html else 0}")
+    st, d, _ = req(port, "GET", "/status")
+    rep(st == 200 and d.get("mode") == "serve" and d.get("model", {}).get("id") == "test-model" and "isa" in d and "stats" in d,
+        "basic/status", str(d)[:200])
+    # Anthropic Messages API (/v1/messages & /v1/messages/count_tokens)
+    st, d, _ = req(port, "POST", "/v1/messages/count_tokens",
+                   body={"model": "claude-sonnet-4-6", "system": "Be brief.", "messages": [{"role": "user", "content": AUS}]},
+                   headers={"Content-Type": "application/json"})
+    rep(st == 200 and isinstance(d, dict) and d.get("input_tokens", 0) > 5, "anthropic/count_tokens", str(d))
+    st, d, _ = req(port, "POST", "/v1/messages",
+                   body={"model": "claude-sonnet-4-6", "max_tokens": 24, "temperature": 0,
+                         "messages": [{"role": "system", "content": "Be concise."}, {"role": "user", "content": AUS}]},
+                   headers={"Content-Type": "application/json"})
+    atext = "".join(b.get("text", "") for b in (d.get("content", []) if isinstance(d, dict) else []) if b.get("type") == "text")
+    rep(st == 200 and d.get("type") == "message" and d.get("role") == "assistant" and d.get("model") == "claude-sonnet-4-6"
+        and "Canberra" in atext and d.get("usage", {}).get("output_tokens", 0) > 0,
+        "anthropic/once", f"st={st} text={atext!r}")
+    st, raw, _ = req(port, "POST", "/v1/messages",
+                     body={"model": "claude-sonnet-4-6", "max_tokens": 24, "temperature": 0, "stream": True,
+                           "messages": [{"role": "user", "content": AUS}]},
+                     headers={"Content-Type": "application/json"})
+    sraw = raw.decode(errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    rep(st == 200 and "event: message_start" in sraw and "event: content_block_delta" in sraw
+        and "event: message_delta" in sraw and "event: message_stop" in sraw and "Canberra" in sraw,
+        "anthropic/stream", f"st={st} len={len(sraw)}")
     st, d, _ = req(port, "GET", "/v1/models")
     rep(st == 200 and d["object"] == "list" and [m["id"] for m in d["data"]] == ["test-model"], "basic/models")
     st1, d1, _ = req(port, "GET", "/v1/models/test-model")

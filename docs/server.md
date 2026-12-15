@@ -20,7 +20,7 @@ curl -s localhost:8080/v1/chat/completions -d '{"messages": [{"role": "user", "c
 | flag | default | |
 |---|---|---|
 | `--host`, `--port` | 127.0.0.1, 8080 | `--port 0`: any free port (printed: `listening on http://...`) |
-| `--api-key KEY` | `GWENEDEG_API_KEY`, else none | require `Authorization: Bearer KEY` (not on `/health`). Without the flag, the key is read from the environment variable `GWENEDEG_API_KEY`, which `ps` does not show to other accounts as it shows the command line (systemd: `EnvironmentFile=` with `GWENEDEG_API_KEY=...`); set but empty refuses to start. `--api-key` wins over the variable |
+| `--api-key KEY` | `GWENEDEG_API_KEY`, else none | require `Authorization: Bearer KEY` (not on `/health` or the static dashboard shell at `/`; `/status` is protected). Without the flag, the key is read from the environment variable `GWENEDEG_API_KEY`, which `ps` does not show to other accounts as it shows the command line (systemd: `EnvironmentFile=` with `GWENEDEG_API_KEY=...`); set but empty refuses to start. `--api-key` wins over the variable |
 | `--name ID` | the file name | the model id in `/v1/models` and responses; a request's `model` must be this id, a prefix of it ending where the id has a `-` (`qwen3.8-27b-iq3s`: also `qwen3.8-27b`, `qwen3.8`; not `qwen3`), or absent (else 404 `model_not_found`, or 400 if not a string) |
 | `-c`, `--ctx N` | 8192 | positions per sequence (the context limit of a request) |
 | `--parallel N` | 16 | requests running at once (their rows batched in each forward pass); more wait in the queue |
@@ -56,7 +56,7 @@ curl -s localhost:8080/v1/chat/completions -d '{"messages": [{"role": "user", "c
 | `--spec-calibrate N` | 8192 | the cost model's calibration at the start (both models, on slot 0's empty sequences: decode steps and 2-16-row verify segments at 16 and min(N, -c) positions, ~1-5 s; 0: estimates from the models' sizes); the startup line shows it |
 | `-v`, `--verbose` | off | log request bodies and responses |
 
-Endpoints: `POST /v1/chat/completions` (also `/chat/completions`), `GET /v1/models`, `GET /v1/models/{id}`,
+Endpoints: `GET /` (built-in single-file web dashboard & chat playground — live prefill/decode `tok/s`, MTP acceptance, RSS/KV memory bar, collapsible `<think>` blocks, recent completions, and copy-paste agent snippets; zero external assets), `GET /status` (also `/v1/status`: JSON telemetry snapshot including active ISA, threads, model metadata, RSS/available RAM, rolling throughput & MTP counters, and the last 12 completions), `POST /v1/chat/completions` (also `/chat/completions`), `POST /v1/messages` and `POST /v1/messages/count_tokens` (Anthropic Messages API compatibility for direct Claude Code usage via `ANTHROPIC_BASE_URL=... claude`, supporting streaming SSE, `thinking`, `tools` / `tool_use` / `tool_result`, and `x-api-key` or `Authorization: Bearer` auth), `GET /v1/models`, `GET /v1/models/{id}`,
 `GET /health` (also `/v1/health`: status, running and queued requests; with `--admit bound` / `chunk` also `"mem": {"budget", "live",
 "committed", "resident", "waiting_for_memory"}` (`chunk`: + `"parked"`, `"swapped_out"`, the requests parked for a renewal / swapped out to disk; `--admit-yield`: + `"yielded"`, the requests waiting for a running place): GiB, the static budget, the live one (MemAvailable - margin - what the
 running requests may still grow into; `null` without MemAvailable), the leases of the running requests + the idle slots'

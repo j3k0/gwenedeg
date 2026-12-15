@@ -7,6 +7,38 @@ and the README can be updated without re-measuring anything.
 Numbers live in [README.md](README.md#headline-numbers) (current, one set) and [BENCHMARKS.md](BENCHMARKS.md) (every
 table, labelled with its release). Measurements and setups behind a figure are linked from each.
 
+## v0.8 — 2026-12-15
+
+Built-in zero-dependency web dashboard, live in-flight request progress telemetry, and native Anthropic Messages API
+for direct Claude Code usage.
+
+- **Built-in single-file web dashboard & chat playground (`GET /`, `src/ui.html`, `src/ui_html.h`, `meta/gwenedeg_meta/ui.html`):**
+  - Embedded offline HTML/CSS/JS UI (~65 KB, zero external assets or build toolchain) served by both `gwenedeg serve`
+    and `gwenedeg-meta`.
+  - Live KPI strip (decode `tok/s` with SVG sparkline, prefill `tok/s` + prefix cache hit %, MTP accept %, RSS / KV
+    admission bar), collapsible `<think>` reasoning blocks, per-message `pp / tg / cache % / MTP %` badges, default
+    Gwenedeg-aware system prompt, and copy-paste **Connect** snippets (Claude Code, OpenCode, Pi, Aider, LiteLLM,
+    Open WebUI/Cline, cURL, Python).
+  - Unauthenticated static shell at `/` with Bearer token prompt (`sessionStorage`) when `GWENEDEG_API_KEY` /
+    `GWENEDEG_META_API_KEY` is configured; `/status` remains authenticated.
+- **Live `/status` & in-flight `active_jobs` telemetry (`src/serve.h`, `src/engine.c`, `src/serve.c`, `meta/gwenedeg_meta/`):**
+  - Lock-safe `engine_jobs()` snapshot published between forward passes: live prefill progress (`prefill_done` /
+    `prefill_total`, `%`, `prefill_tps`, `eta_s`, `prompt_cached`), live decode progress (`gen_done` / `gen_max`,
+    `decode_tps`, `mtp_accept_pct`), and queued/paused states.
+  - `GET /status` (also `/v1/status`) exposes ISA tier, threads, model metadata, process RSS & host available RAM,
+    rolling throughput & MTP counters, a 12-entry recent completions ring buffer, and `active_jobs`. `gwenedeg-meta`
+    merges supervisor state, configured model roster, and active backend `/status`.
+- **Native Anthropic Messages API (`POST /v1/messages`, `POST /v1/messages/count_tokens`, `x-api-key` auth):**
+  - Direct zero-proxy **Claude Code** support via `ANTHROPIC_BASE_URL=... claude`: supports `system` (top-level and
+    in-message), streaming SSE (`message_start`, `ping`, `thinking_delta` + `signature_delta`, `text_delta`, `tool_use` +
+    `input_json_delta`, `message_delta`, `message_stop`), non-streaming JSON, `thinking` (`enabled` / `adaptive` /
+    `disabled` + `budget_tokens`), `tools` / `tool_use` / `tool_result` multi-turn conversations, `cache_read_input_tokens`,
+    and Anthropic-format overflow errors (`prompt is too long: N tokens > M maximum`).
+  - `gwenedeg-meta` forwards `/v1/messages` and `/v1/messages/count_tokens` with `x-api-key` / Bearer auth and keeps
+    Claude Code helper requests (`claude-haiku-*`, etc.) on the active or default model without unwanted model swaps.
+- **Verified:** `tests/server_test.py` (71/71 passed), multi-turn Anthropic tool-use + prefix-cache smoke on
+  `Qwen3.5-0.8B`, `meta/tests` (18/18 passed), and `make portable` (all 4 ISA tiers).
+
 ## v0.7 — 2026-12-13
 
 AVX2 long-context `Q8_0` & Qwen4 (`qwen4exp`) optimization release. On Haswell AVX2 (`tripster-2`), Gwenedeg now

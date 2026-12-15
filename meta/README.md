@@ -75,6 +75,11 @@ curl http://127.0.0.1:8420/v1/chat/completions \
   -d '{"model":"qwen3-1.7b","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
+`GET /` serves the built-in Gwenedeg web dashboard & chat playground with a live model switcher across all configured
+models. `GET /status` (also `/v1/status`, authenticated when `GWENEDEG_META_API_KEY` is set) returns supervisor state,
+all configured models, and the active backend's live `/status` telemetry without triggering a model load.
+`POST /v1/messages` and `POST /v1/messages/count_tokens` forward the Anthropic Messages API (supporting both `x-api-key`
+and `Authorization: Bearer` auth, falling back to the active/default model for Claude Code helper model names).
 `GET /v1/models` lists configured models without loading one. `GET /health` reports the selected model,
 backend state, active leases, switch target, and waiting request count; it also does not load a model.
 If `default_model` is absent, every chat request must include `model`.

@@ -191,6 +191,9 @@ struct Engine {
     // behind it), a yielded job first for a seat but not back yet (admissions wait)
     int rcap, nyld, yblock;
     double yt;
+    // live job progress snapshot for /status (published under mu between steps)
+    EngineJobSnap pub_jobs[ENGINE_SNAP_MAX];
+    int pub_njobs;
 };
 
 // -------------------------------------------------------------------------------------------- jobs
@@ -2391,6 +2394,55 @@ static void sw_run(Engine *e) {
     e->swin = NULL;
 }
 
+static void jobs_publish(Engine *e) {
+    // (under mu, the engine thread) publish live progress of running and queued jobs for /status
+    int n = 0;
+    for (int i = 0; i < e->nrun && n < ENGINE_SNAP_MAX; i++) {
+        const Run *r = e->run[i];
+        if (!r || r->done) continue;
+        const Job *j = r->j;
+        EngineJobSnap *s = &e->pub_jobs[n++];
+        memset(s, 0, sizeof(*s));
+        s->id = r->id;
+        s->slot = r->si;
+        const char *st = r->swap ? "swapped" : r->park ? "parked" : r->yld ? "yielded"
+                       : r->phase == R_PREFILL ? "prefill" : "decode";
+        snprintf(s->state, sizeof(s->state), "%s", st);
+        s->prompt_total = j->prompt.n;
+        s->prompt_cached = j->n_cached;
+        int ptot = j->prompt.n > j->n_cached ? j->prompt.n - j->n_cached : 0;
+        if (r->phase == R_PREFILL) {
+            int ftot = r->feed.n > r->nforced0 ? r->feed.n - r->nforced0 : ptot;
+            int fdone = r->fed < ftot ? r->fed : ftot;
+            s->prefill_total = ftot;
+            s->prefill_done = fdone > 0 ? fdone : 0;
+        } else {
+            s->prefill_total = ptot;
+            s->prefill_done = ptot;
+        }
+        s->gen_done = j->n_gen;
+        s->gen_max = j->max_new;
+        s->sp_drafted = j->sp_model[1] + j->sp_lookup[1];
+        s->sp_accepted = j->sp_model[2] + j->sp_lookup[2];
+        s->t_submit = j->t_submit;
+        s->t_start = j->t_start;
+        s->t_first = j->t_first;
+    }
+    for (int i = 0; i < e->qn && n < ENGINE_SNAP_MAX; i++) {
+        const Job *j = e->q[i];
+        EngineJobSnap *s = &e->pub_jobs[n++];
+        memset(s, 0, sizeof(*s));
+        s->id = 0;
+        s->slot = -1;
+        snprintf(s->state, sizeof(s->state), "%s", j == e->mwj ? "waiting_mem" : "queued");
+        s->prompt_total = j->prompt.n;
+        s->prefill_total = j->prompt.n;
+        s->gen_max = j->max_new;
+        s->t_submit = j->t_submit;
+    }
+    e->pub_njobs = n;
+}
+
 static void mem_publish(Engine *e) {
     // (under mu, the engine thread) /health's memory; the warning when the running jobs' promise no longer fits (step 3:
     // another process took memory; bound never takes it back, chunk denies renewals), at most once a minute
@@ -3591,6 +3643,7 @@ static void *engine_main(void *arg) {
         int stopping = e->stop && now > e->grace_until;
         e->running = e->nrun;
         mem_publish(e);
+        jobs_publish(e);
         pthread_mutex_unlock(&e->mu);
         if (io) sw_run(e);
         if (e->nrun > 0) {
@@ -3605,6 +3658,7 @@ static void *engine_main(void *arg) {
         pthread_mutex_lock(&e->mu);
         e->running = e->nrun;
         mem_publish(e);
+        jobs_publish(e);
     }
     pthread_mutex_unlock(&e->mu);
     for (int i = 0; e->dk_dir && i < e->nslot; i++) // the disk tier: what the disk has not seen yet
@@ -4001,6 +4055,16 @@ int engine_submit(Engine *e, Job *j) {
         j->t_submit = rq_now();
         j->state = JOB_QUEUED;
         e->q[e->qn++] = j;
+        if (e->pub_njobs < ENGINE_SNAP_MAX) {
+            EngineJobSnap *s = &e->pub_jobs[e->pub_njobs++];
+            memset(s, 0, sizeof(*s));
+            s->slot = -1;
+            snprintf(s->state, sizeof(s->state), "queued");
+            s->prompt_total = j->prompt.n;
+            s->prefill_total = j->prompt.n;
+            s->gen_max = j->max_new;
+            s->t_submit = j->t_submit;
+        }
         pthread_cond_signal(&e->cv);
     }
     pthread_mutex_unlock(&e->mu);
@@ -4013,6 +4077,14 @@ int engine_mem(Engine *e, EngineMem *out) {
     *out = e->pub;
     pthread_mutex_unlock(&e->mu);
     return 1;
+}
+
+int engine_jobs(Engine *e, EngineJobSnap *out, int cap) {
+    pthread_mutex_lock(&e->mu);
+    int n = e->pub_njobs < cap ? e->pub_njobs : cap;
+    for (int i = 0; i < n; i++) out[i] = e->pub_jobs[i];
+    pthread_mutex_unlock(&e->mu);
+    return n;
 }
 
 int engine_queued(Engine *e, int *running) {

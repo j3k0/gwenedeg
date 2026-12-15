@@ -104,6 +104,12 @@ class ModelSupervisor:
             "waiting": self._waiting,
         }
 
+    def active_backend_url(self) -> str | None:
+        backend = self._backend
+        if backend and backend.url and not backend.stopping and backend.process.returncode is None:
+            return backend.url
+        return None
+
     def resolve_model(self, requested: str | None) -> str:
         name = requested if requested is not None else self.config.default_model
         if name is None:

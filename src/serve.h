@@ -252,6 +252,17 @@ typedef struct {                // --admit bound / chunk, /health (bytes; live: 
     int yield, yielded;         // --admit-yield; the jobs without a seat (in their slot or swapped out)
 } EngineMem;
 
+#define ENGINE_SNAP_MAX 32
+typedef struct {                // live in-flight / queued job progress snapshot for /status
+    int id, slot;
+    char state[16];             // "prefill", "decode", "queued", "waiting_mem", "parked", "swapped", "yielded"
+    int prompt_total, prompt_cached;
+    int prefill_done, prefill_total;
+    int gen_done, gen_max;
+    int sp_drafted, sp_accepted;
+    double t_submit, t_start, t_first;
+} EngineJobSnap;
+
 typedef struct Engine Engine;
 Engine *engine_start(RqModel *m, const EngineOpts *o, char *err, size_t errlen);
 // queue the job (refs: the engine takes one); 0 = queued, -1 = queue full, -2 = shutting down
@@ -263,6 +274,7 @@ void engine_describe(Engine *e, char *buf, size_t n); // the effective pool / ba
 void engine_describe_spec(Engine *e, char *buf, size_t n); // speculation: the cost model, the choice by position
 int engine_describe_admit(Engine *e, char *buf, size_t n); // --admit bound / chunk: the budget, a lease's terms (0: worst, no line)
 int engine_mem(Engine *e, EngineMem *out); // --admit bound / chunk: the memory as last published (0: worst, nothing)
+int engine_jobs(Engine *e, EngineJobSnap *out, int cap); // live snapshot of running + queued jobs (returns count)
 const ConVocab *engine_vocab(Engine *e);
 #define SPEC_GUESS_MAX 16 // guesses per pass of a request at most (either source)
 

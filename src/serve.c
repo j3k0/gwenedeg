@@ -1,9 +1,13 @@
 /* gwenedeg serve: the OpenAI-compatible layer (serve.h): routes, request validation, chat template
  * rendering, Jobs for the engine, JSON / SSE responses, OpenAI-style errors, one log line per request.
  *
+ *   GET  /, /index.html               (built-in dashboard & chat playground)
  *   POST /v1/chat/completions   (also /chat/completions)
+ *   POST /v1/messages           (also /messages; Anthropic Messages API for Claude Code)
+ *   POST /v1/messages/count_tokens
  *   GET  /v1/models, /v1/models/{id}   (also /models)
  *   GET  /health, /v1/health
+ *   GET  /status, /v1/status          (live telemetry JSON for dashboard / monitoring)
  *   POST /shutdown: drain requests and exit (accept_new defaults to true until the server is idle)
  */
 #include <stdio.h>
@@ -32,7 +36,20 @@ int serve_render(RqModel *m, const Js *body, RqTokens *out, int *thinking, char 
 #include <unistd.h>
 #include <strings.h>
 #include <pthread.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 #include "http.h"
+#include "ui_html.h"
+
+#define RECENT_MAX 12
+
+typedef struct {
+    long long ts;
+    int status, n_prompt, n_cached, n_gen, stream;
+    double pp_tps, tg_tps, mtp_accept_pct, total_s;
+    char finish[16];
+} RecentReq;
 
 typedef struct {
     RqModel *m;
@@ -44,6 +61,7 @@ typedef struct {
     float def_temp, def_topp;
     double timeout;
     long long created;
+    double t_boot;
     unsigned long long seq; // request counter (ids, seeds)
     pthread_mutex_t mu;
     pthread_cond_t cv;
@@ -53,7 +71,103 @@ typedef struct {
     // speculative decoding: a draft model loaded, the defaults of requests (SPEC_*, model / lookup guesses, tau, min match)
     int has_draft, spec_mode, spec_k, spec_lookup, spec_lmin;
     float spec_tau;
+    // dashboard / /status metadata & rolling telemetry (counters protected by mu)
+    char kv_name[32], engine_desc[1024], admit_desc[1024];
+    int draft_mtp, repack;
+    double weights_gib, seq_mem_gib;
+    unsigned long long req_total, req_ok, req_err;
+    unsigned long long tok_prompt_total, tok_cached_total, tok_gen_total;
+    double sum_prefill_s, sum_gen_s;
+    unsigned long long sp_drafted_total, sp_accepted_total;
+    double last_pp_tps, last_tg_tps;
+    RecentReq recent[RECENT_MAX];
+    int recent_n, recent_head;
 } App;
+
+static const char *gwenedeg_isa_name(void) {
+#if defined(GWENEDEG_GENERIC)
+    return "generic";
+#elif defined(__AVX512BF16__) && defined(__AVX512VNNI__)
+    return "AVX-512 BF16";
+#elif defined(__AVX512VNNI__)
+    return "AVX-512 VNNI";
+#elif defined(__AVX512F__)
+    return "AVX-512";
+#elif defined(__AVX2__)
+    return "AVX2";
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    return "ARM NEON";
+#else
+    return "SSE4.2 / scalar";
+#endif
+}
+
+static double process_rss_bytes(void) {
+#ifdef __APPLE__
+    struct mach_task_basic_info info;
+    mach_msg_type_number_t cnt = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &cnt) == KERN_SUCCESS)
+        return (double)info.resident_size;
+    return -1.0;
+#else
+    FILE *f = fopen("/proc/self/status", "r");
+    if (!f) return -1.0;
+    char line[256];
+    double rss = -1.0;
+    while (fgets(line, sizeof(line), f)) {
+        if (!strncmp(line, "VmRSS:", 6)) {
+            unsigned long long kb = 0;
+            if (sscanf(line + 6, "%llu", &kb) == 1) rss = (double)kb * 1024.0;
+            break;
+        }
+    }
+    fclose(f);
+    return rss;
+#endif
+}
+
+static void record_job_stats(App *a, const HttpReq *r, const Job *j, int status, int stream, const char *finish) {
+    int p_new = j->n_prompt > j->n_cached ? j->n_prompt - j->n_cached : 0;
+    double pre = j->t_first > 0 ? j->t_first - j->t_start : 0.0;
+    double gen = j->t_first > 0 && j->t_end > j->t_first ? j->t_end - j->t_first : 0.0;
+    double pp_tps = (p_new > 0 && pre > 0.0) ? (p_new / pre) : 0.0;
+    double tg_tps = (j->n_gen > 0 && gen > 0.0) ? (j->n_gen / gen) : 0.0;
+    int drafted = j->sp_model[1] + j->sp_lookup[1];
+    int accepted = j->sp_model[2] + j->sp_lookup[2];
+    double mtp_pct = drafted > 0 ? (100.0 * accepted / drafted) : -1.0;
+    double total_s = rq_now() - r->t0;
+
+    pthread_mutex_lock(&a->mu);
+    a->req_total++;
+    if (status == 200) a->req_ok++;
+    else a->req_err++;
+    a->tok_prompt_total += (unsigned long long)(j->n_prompt > 0 ? j->n_prompt : 0);
+    a->tok_cached_total += (unsigned long long)(j->n_cached > 0 ? j->n_cached : 0);
+    a->tok_gen_total += (unsigned long long)(j->n_gen > 0 ? j->n_gen : 0);
+    if (p_new > 0 && pre > 0.0) a->sum_prefill_s += pre;
+    if (j->n_gen > 0 && gen > 0.0) a->sum_gen_s += gen;
+    if (drafted > 0) {
+        a->sp_drafted_total += (unsigned long long)drafted;
+        a->sp_accepted_total += (unsigned long long)accepted;
+    }
+    if (pp_tps > 0.0) a->last_pp_tps = pp_tps;
+    if (tg_tps > 0.0) a->last_tg_tps = tg_tps;
+    RecentReq *slot = &a->recent[a->recent_head];
+    slot->ts = (long long)time(NULL);
+    slot->status = status;
+    slot->n_prompt = j->n_prompt;
+    slot->n_cached = j->n_cached;
+    slot->n_gen = j->n_gen;
+    slot->stream = stream;
+    slot->pp_tps = pp_tps;
+    slot->tg_tps = tg_tps;
+    slot->mtp_accept_pct = mtp_pct;
+    slot->total_s = total_s > 0.0 ? total_s : 0.0;
+    snprintf(slot->finish, sizeof(slot->finish), "%s", finish ? finish : "");
+    a->recent_head = (a->recent_head + 1) % RECENT_MAX;
+    if (a->recent_n < RECENT_MAX) a->recent_n++;
+    pthread_mutex_unlock(&a->mu);
+}
 
 static void logline(App *a, HttpReq *r, int status, const Job *j, const char *note) {
     char ts[32];
@@ -160,6 +274,128 @@ static void get_health(App *a, HttpConn *c, HttpReq *r) {
     jb_cstr(&b, "}");
     http_respond(c, r, st, "application/json", b.p, b.n, NULL);
     if (a->verbose) logline(a, r, st, NULL, NULL);
+    jb_free(&b);
+}
+
+static void get_ui(App *a, HttpConn *c, HttpReq *r) {
+    http_respond(c, r, 200, "text/html; charset=utf-8", (const char *)gwenedeg_ui_html, gwenedeg_ui_html_len,
+                 "Cache-Control: no-cache\r\n");
+    if (a->verbose) logline(a, r, 200, NULL, NULL);
+}
+
+static void get_status(App *a, HttpConn *c, HttpReq *r) {
+    int running = 0, queued = engine_queued(a->eng, &running);
+    EngineJobSnap jobs[ENGINE_SNAP_MAX];
+    int njobs = engine_jobs(a->eng, jobs, ENGINE_SNAP_MAX);
+    EngineMem em;
+    int has_em = engine_mem(a->eng, &em);
+    const double G = 1073741824.0;
+    double now = rq_now();
+    double rss = process_rss_bytes();
+    double avail = rq_mem_available();
+
+    RecentReq rec[RECENT_MAX];
+    int rec_n = 0, active_http = 0, draining = 0;
+    unsigned long long req_total, req_ok, req_err, tok_p, tok_c, tok_g, sp_d, sp_a;
+    double sum_pre, sum_gen, last_pp, last_tg;
+    pthread_mutex_lock(&a->mu);
+    active_http = a->active;
+    draining = a->draining;
+    req_total = a->req_total;
+    req_ok = a->req_ok;
+    req_err = a->req_err;
+    tok_p = a->tok_prompt_total;
+    tok_c = a->tok_cached_total;
+    tok_g = a->tok_gen_total;
+    sum_pre = a->sum_prefill_s;
+    sum_gen = a->sum_gen_s;
+    sp_d = a->sp_drafted_total;
+    sp_a = a->sp_accepted_total;
+    last_pp = a->last_pp_tps;
+    last_tg = a->last_tg_tps;
+    rec_n = a->recent_n;
+    int start = (a->recent_head - a->recent_n + RECENT_MAX) % RECENT_MAX;
+    for (int i = 0; i < rec_n; i++) rec[i] = a->recent[(start + i) % RECENT_MAX];
+    pthread_mutex_unlock(&a->mu);
+
+    unsigned long long tok_p_new = tok_p > tok_c ? tok_p - tok_c : 0;
+    double avg_pp = (tok_p_new > 0 && sum_pre > 0.0) ? ((double)tok_p_new / sum_pre) : 0.0;
+    double avg_tg = (tok_g > 0 && sum_gen > 0.0) ? ((double)tok_g / sum_gen) : 0.0;
+    double mtp_pct = sp_d > 0 ? (100.0 * (double)sp_a / (double)sp_d) : 0.0;
+    int st = http_shutting_down() || draining ? 503 : 200;
+
+    JBuf b = { 0 };
+    jb_printf(&b, "{\"engine\": \"gwenedeg\", \"mode\": \"serve\", \"status\": \"%s\", \"uptime_s\": %.1f, \"isa\": ",
+              st == 200 ? "ok" : "shutting down", rq_now() - a->t_boot);
+    jb_strz(&b, gwenedeg_isa_name());
+    jb_printf(&b, ", \"threads\": %d, \"model\": {\"id\": ", rq_threads());
+    jb_strz(&b, a->model_id);
+    jb_printf(&b, ", \"layers\": %d, \"dim\": %d, \"vocab_size\": %d, \"context\": %d, \"ctx_max\": %d, \"kv_type\": ",
+              a->info.n_layers, a->info.dim, a->info.vocab_size, a->ctx, a->info.ctx_max);
+    jb_strz(&b, a->kv_name);
+    jb_cstr(&b, ", \"chat_template\": ");
+    jb_strz(&b, rq_chat_name(a->info.chat));
+    jb_printf(&b, ", \"repack\": %s, \"weights_gib\": %.3f, \"seq_mem_gib\": %.3f, \"speculative\": {\"enabled\": %s, \"mode\": \"%s\", \"mtp\": %s, \"k\": %d, \"tau\": %.2f, \"lookup\": %d}}",
+              a->repack ? "true" : "false", a->weights_gib, a->seq_mem_gib,
+              a->spec_mode != SPEC_OFF ? "true" : "false",
+              a->spec_mode == SPEC_FIXED ? "fixed" : a->spec_mode == SPEC_AUTO ? "auto" : "off",
+              a->draft_mtp ? "true" : "false", a->spec_k, (double)a->spec_tau, a->spec_lookup);
+    jb_printf(&b, ", \"queue\": {\"running\": %d, \"queued\": %d, \"active_http\": %d}", running, queued, active_http);
+    jb_printf(&b, ", \"memory\": {\"rss_gib\": %.4f, \"avail_gib\": %.4f", rss > 0 ? rss / G : -1.0, avail > 0 ? avail / G : -1.0);
+    if (has_em) {
+        jb_printf(&b, ", \"admit\": {\"budget\": %.4f, \"live\": ", em.budget / G);
+        if (em.has_live) jb_printf(&b, "%.4f", em.live / G);
+        else jb_cstr(&b, "null");
+        jb_printf(&b, ", \"committed\": %.4f, \"resident\": %.4f, \"waiting_for_memory\": %d, \"parked\": %d, \"swapped_out\": %d}",
+                  em.committed / G, em.resident / G, em.waiting, em.parked, em.swapped);
+    }
+    jb_printf(&b, "}, \"stats\": {\"requests_total\": %llu, \"requests_ok\": %llu, \"requests_err\": %llu, "
+                  "\"prompt_tokens\": %llu, \"cached_tokens\": %llu, \"generated_tokens\": %llu, "
+                  "\"last_prefill_tps\": %.2f, \"last_decode_tps\": %.2f, \"avg_prefill_tps\": %.2f, \"avg_decode_tps\": %.2f, "
+                  "\"mtp_drafted\": %llu, \"mtp_accepted\": %llu, \"mtp_accept_pct\": %.2f}, \"engine_info\": ",
+              req_total, req_ok, req_err, tok_p, tok_c, tok_g, last_pp, last_tg, avg_pp, avg_tg, sp_d, sp_a, mtp_pct);
+    jb_strz(&b, a->engine_desc);
+    jb_cstr(&b, ", \"admit_info\": ");
+    jb_strz(&b, a->admit_desc);
+    jb_cstr(&b, ", \"recent\": [");
+    for (int i = 0; i < rec_n; i++) {
+        if (i) jb_cstr(&b, ", ");
+        jb_printf(&b, "{\"ts\": %lld, \"status\": %d, \"prompt_n\": %d, \"cache_n\": %d, \"gen_n\": %d, \"stream\": %s, "
+                      "\"pp_tps\": %.2f, \"tg_tps\": %.2f, \"mtp_accept_pct\": %.1f, \"total_s\": %.3f, \"finish\": ",
+                  rec[i].ts, rec[i].status, rec[i].n_prompt, rec[i].n_cached, rec[i].n_gen, rec[i].stream ? "true" : "false",
+                  rec[i].pp_tps, rec[i].tg_tps, rec[i].mtp_accept_pct, rec[i].total_s);
+        jb_strz(&b, rec[i].finish);
+        jb_cstr(&b, "}");
+    }
+    jb_cstr(&b, "], \"active_jobs\": [");
+    for (int i = 0; i < njobs; i++) {
+        const EngineJobSnap *s = &jobs[i];
+        int is_pre = !strcmp(s->state, "prefill");
+        int is_dec = !strcmp(s->state, "decode");
+        double elapsed_s = s->t_start > 0 ? (now - s->t_start) : s->t_submit > 0 ? (now - s->t_submit) : 0.0;
+        double queue_s = s->t_submit > 0 ? ((s->t_start > 0 ? s->t_start : now) - s->t_submit) : 0.0;
+        double pre_s = (s->t_start > 0) ? ((s->t_first > 0 ? s->t_first : now) - s->t_start) : 0.0;
+        double dec_s = (s->t_first > 0 && now > s->t_first) ? (now - s->t_first) : 0.0;
+        double pp_tps = (s->prefill_done > 0 && pre_s > 0.05) ? ((double)s->prefill_done / pre_s) : 0.0;
+        double tg_tps = (is_dec && s->gen_done > 0 && dec_s > 0.05) ? ((double)s->gen_done / dec_s) : 0.0;
+        double pct = s->prefill_total > 0 ? (100.0 * (double)s->prefill_done / (double)s->prefill_total) : (is_pre ? 0.0 : 100.0);
+        double eta_s = (is_pre && pp_tps > 0.0 && s->prefill_done < s->prefill_total)
+                     ? ((double)(s->prefill_total - s->prefill_done) / pp_tps) : -1.0;
+        double mtp_p = s->sp_drafted > 0 ? (100.0 * (double)s->sp_accepted / (double)s->sp_drafted) : -1.0;
+        if (i) jb_cstr(&b, ", ");
+        jb_printf(&b, "{\"id\": %d, \"slot\": %d, \"state\": ", s->id, s->slot);
+        jb_strz(&b, s->state);
+        jb_printf(&b, ", \"prompt_total\": %d, \"prompt_cached\": %d, \"prefill_done\": %d, \"prefill_total\": %d, "
+                      "\"prefill_pct\": %.1f, \"prefill_tps\": %.2f, \"eta_s\": %.1f, "
+                      "\"gen_done\": %d, \"gen_max\": %d, \"decode_tps\": %.2f, \"mtp_accept_pct\": %.1f, "
+                      "\"elapsed_s\": %.1f, \"queue_s\": %.1f}",
+                  s->prompt_total, s->prompt_cached, s->prefill_done, s->prefill_total,
+                  pct, pp_tps, eta_s, s->gen_done, s->gen_max, tg_tps, mtp_p,
+                  elapsed_s > 0 ? elapsed_s : 0.0, queue_s > 0 ? queue_s : 0.0);
+    }
+    jb_cstr(&b, "]}");
+    http_respond(c, r, 200, "application/json", b.p, b.n, "Cache-Control: no-store\r\n");
+    if (a->verbose) logline(a, r, 200, NULL, NULL);
     jb_free(&b);
 }
 
@@ -840,6 +1076,7 @@ static void run_stream(App *a, HttpConn *c, HttpReq *r, Chat *ch, Job *j, const 
         }
     }
     jb_cstr(&b, "data: [DONE]\n\n");
+    record_job_stats(a, r, j, status, 1, status != 200 ? "error" : finish_name(j));
     job_unlock(j);
     if (!http_stream_write(c, b.p, b.n)) http_stream_end(c);
     logline(a, r, status, j, status != 200 ? j->errmsg : "stream");
@@ -852,6 +1089,7 @@ static void run_once(App *a, HttpConn *c, HttpReq *r, Chat *ch, Job *j, const ch
     while (j->state != JOB_DONE) wait_job(c, j, &next_check);
     job_unlock(j);
     if (j->status) {
+        record_job_stats(a, r, j, j->status, 0, j->status == 499 ? "cancel" : "error");
         if (j->status == 499) { // (nobody to answer)
             logline(a, r, 499, j, j->errmsg);
             r->keep_alive = 0;
@@ -896,6 +1134,7 @@ static void run_once(App *a, HttpConn *c, HttpReq *r, Chat *ch, Job *j, const ch
         return;
     }
     http_respond(c, r, 200, "application/json", b.p, b.n, NULL);
+    record_job_stats(a, r, j, 200, 0, finish_name(j));
     if (a->verbose) fprintf(stderr, "[response] %s %.*s\n", r->peer, (int)(b.n < 65536 ? b.n : 65536), b.p);
     logline(a, r, 200, j, finish_name(j));
     jb_free(&b);
@@ -1104,40 +1343,744 @@ static void *drain_main(void *arg) {
     return NULL;
 }
 
+// ------------------------------------------------------------------------------ Anthropic Messages API
+
+static const char *anthropic_err_type(int status) {
+    return status == 401 ? "authentication_error" : status == 404 ? "not_found_error" : status == 429 ? "rate_limit_error"
+         : status == 503 ? "overloaded_error" : status >= 500 ? "api_error" : "invalid_request_error";
+}
+
+static void anthropic_err_json(JBuf *b, int status, const char *msg) {
+    jb_cstr(b, "{\"type\": \"error\", \"error\": {\"type\": ");
+    jb_strz(b, anthropic_err_type(status));
+    jb_cstr(b, ", \"message\": ");
+    jb_strz(b, msg ? msg : "error");
+    jb_cstr(b, "}}");
+}
+
+static void send_anthropic_err(App *a, HttpConn *c, HttpReq *r, int status, const char *msg) {
+    JBuf b = { 0 };
+    anthropic_err_json(&b, status, msg);
+    const char *extra = status == 503 ? "Retry-After: 1\r\n" : NULL;
+    http_respond(c, r, status, "application/json", b.p ? b.p : "", b.n, extra);
+    logline(a, r, status, NULL, msg);
+    jb_free(&b);
+}
+
+static const char *anthropic_stop_reason(const Job *j) {
+    return j->calls.n > 0 ? "tool_use" : j->finish == FINISH_LENGTH ? "max_tokens" : "end_turn";
+}
+
+static int anthropic_push_msg(Chat *ch, int *cap, int role, char *text, Msg **out_msg) {
+    if (ch->n_msgs >= *cap) {
+        int ncap = *cap ? *cap * 2 : 8;
+        Msg *nm = realloc(ch->msgs, (size_t)ncap * sizeof(Msg));
+        if (!nm) { free(text); return -1; }
+        ch->msgs = nm;
+        *cap = ncap;
+    }
+    Msg *m = &ch->msgs[ch->n_msgs++];
+    memset(m, 0, sizeof(*m));
+    m->role = role;
+    m->text = text;
+    if (out_msg) *out_msg = m;
+    return 0;
+}
+
+static int anthropic_text_blocks(const Js *v, const char *sep, JBuf *out, ReqErr *e) {
+    if (!v || v->t == JS_NULL) return 0;
+    if (v->t == JS_STR) {
+        if ((int)strlen(v->s) != v->n) return bad(e, "messages", "content must not contain NUL characters%s", NULL);
+        jb_raw(out, v->s, v->n);
+        return out->oom ? bad(e, NULL, "out of memory%s", NULL) : 0;
+    }
+    if (v->t != JS_ARR) return bad(e, "messages", "content must be a string or an array of blocks%s", NULL);
+    int any = 0;
+    for (int i = 0; i < v->n; i++) {
+        const Js *bl = v->v[i], *ty = json_get(bl, "type");
+        if (!bl || bl->t != JS_OBJ || !ty || ty->t != JS_STR) continue;
+        if (json_str_eq(ty, "text")) {
+            const Js *tx = json_get(bl, "text");
+            if (!tx || tx->t != JS_STR) return bad(e, "messages", "text block must have string 'text'%s", NULL);
+            if ((int)strlen(tx->s) != tx->n) return bad(e, "messages", "content must not contain NUL characters%s", NULL);
+            if (any && sep && *sep) jb_cstr(out, sep);
+            jb_raw(out, tx->s, tx->n);
+            any = 1;
+        }
+    }
+    return out->oom ? bad(e, NULL, "out of memory%s", NULL) : 0;
+}
+
+static void trim_inplace(const RqModel *m, char *s) {
+    if (!s) return;
+    size_t tl;
+    const char *t0 = rq_chat_trim(m, s, &tl);
+    memmove(s, t0, tl);
+    s[tl] = 0;
+}
+
+static ToolSet *anthropic_compile_tools(const Js *tools, char *err, size_t errlen) {
+    // Convert Anthropic tools [{name, description?, input_schema?}] -> OpenAI tools array and reuse tools_compile.
+    // Built-in server tools without input_schema (e.g. web_search_20250305) are skipped gracefully.
+    JBuf b = { 0 };
+    jb_cstr(&b, "[");
+    int count = 0;
+    for (int i = 0; i < tools->n; i++) {
+        const Js *t = tools->v[i];
+        if (!t || t->t != JS_OBJ) continue;
+        const Js *nm = json_get(t, "name"), *sc = json_get(t, "input_schema");
+        if (!nm || nm->t != JS_STR || nm->n == 0 || !sc || sc->t != JS_OBJ) continue;
+        const Js *desc = json_get(t, "description");
+        if (count++) jb_cstr(&b, ", ");
+        jb_cstr(&b, "{\"type\": \"function\", \"function\": {\"name\": ");
+        jb_str(&b, nm->s, (size_t)nm->n);
+        if (desc && desc->t == JS_STR) {
+            jb_cstr(&b, ", \"description\": ");
+            jb_str(&b, desc->s, (size_t)desc->n);
+        }
+        jb_cstr(&b, ", \"parameters\": ");
+        py_json(&b, sc);
+        jb_cstr(&b, "}}");
+    }
+    jb_cstr(&b, "]");
+    if (b.oom) { jb_free(&b); snprintf(err, errlen, "out of memory"); return NULL; }
+    if (count == 0) { jb_free(&b); return NULL; }
+    char perr[200];
+    JsDoc *tdoc = json_parse(b.p, b.n, perr, sizeof(perr));
+    jb_free(&b);
+    if (!tdoc) { snprintf(err, errlen, "internal tool translation error: %s", perr); return NULL; }
+    ToolSet *ts = tools_compile(json_root(tdoc), err, errlen);
+    json_free(tdoc);
+    return ts;
+}
+
+static int parse_anthropic(App *a, const Js *root, Chat *ch, Job *j, ReqErr *e) {
+    if (!root || root->t != JS_OBJ) return bad(e, NULL, "the request body must be a JSON object%s", NULL);
+    const Js *v = json_get(root, "model");
+    if (v && v->t == JS_STR && v->n > 0) snprintf(ch->model, sizeof(ch->model), "%s", v->s);
+    else snprintf(ch->model, sizeof(ch->model), "%s", a->model_id);
+
+    const Js *ms = json_get(root, "messages");
+    if (!ms || ms->t != JS_ARR || ms->n == 0) return bad(e, "messages", "'messages' must be a non-empty array%s", NULL);
+
+    int tvar = a->info.chat == RQ_CHAT_QWEN35 || a->info.chat == RQ_CHAT_QWEN38;
+    const Js *tools = json_get(root, "tools");
+    if (tools && tools->t != JS_NULL && tools->t != JS_ARR) return bad(e, "tools", "'tools' must be an array%s", NULL);
+    int has_custom_tools = 0;
+    for (int i = 0; tools && tools->t == JS_ARR && i < tools->n; i++) {
+        const Js *t = tools->v[i];
+        if (t && t->t == JS_OBJ && json_get(t, "name") && json_get(t, "input_schema")) has_custom_tools = 1;
+    }
+    int has_tool_blocks = 0;
+    for (int i = 0; i < ms->n && !has_tool_blocks; i++) {
+        const Js *c = json_get(ms->v[i], "content");
+        if (!c || c->t != JS_ARR) continue;
+        for (int k = 0; k < c->n; k++) {
+            const Js *ty = json_get(c->v[k], "type");
+            if (json_str_eq(ty, "tool_use") || json_str_eq(ty, "tool_result")) { has_tool_blocks = 1; break; }
+        }
+    }
+    ch->tmode = has_custom_tools || has_tool_blocks;
+    if (ch->tmode && !tvar) {
+        char msg[200];
+        snprintf(msg, sizeof(msg), "tools / function calls are supported with the Qwen3.5, Qwen3.8 and Qwen4 chat templates only (this model's: %s)",
+                 rq_chat_name(a->info.chat));
+        return bad(e, "tools", "%s", msg);
+    }
+
+    int cap = 0;
+    // top-level system (string or array of text blocks)
+    const Js *sys = json_get(root, "system");
+    if (sys && sys->t != JS_NULL) {
+        JBuf sb = { 0 };
+        if (anthropic_text_blocks(sys, "\n\n", &sb, e)) { jb_free(&sb); return -1; }
+        if (sb.n > 0) {
+            trim_inplace(a->m, sb.p);
+            if (sb.p[0]) {
+                if (anthropic_push_msg(ch, &cap, MSG_SYSTEM, sb.p, NULL)) return bad(e, NULL, "out of memory%s", NULL);
+                sb.p = NULL;
+            }
+        }
+        jb_free(&sb);
+    }
+
+    const char *sep = ch->tmode ? "" : "\n";
+    for (int i = 0; i < ms->n; i++) {
+        const Js *m = ms->v[i], *role = json_get(m, "role"), *c = json_get(m, "content");
+        if (!m || m->t != JS_OBJ || !role || role->t != JS_STR)
+            return bad(e, "messages", "each message must be an object with a 'role'%s", NULL);
+        int is_sys = json_str_eq(role, "system") || json_str_eq(role, "developer");
+        int is_user = json_str_eq(role, "user"), is_asst = json_str_eq(role, "assistant");
+        if (!is_sys && !is_user && !is_asst)
+            return bad(e, "messages", "unsupported message role '%.40s' (system, developer, user, assistant)", role->s);
+
+        if (is_sys) {
+            JBuf sb = { 0 };
+            if (c && c->t != JS_NULL && anthropic_text_blocks(c, "\n\n", &sb, e)) { jb_free(&sb); return -1; }
+            if (sb.n > 0) {
+                trim_inplace(a->m, sb.p);
+                if (sb.p[0]) {
+                    int mrole = (ch->n_msgs == 0 || ch->msgs[ch->n_msgs - 1].role == MSG_SYSTEM) ? MSG_SYSTEM : MSG_USER;
+                    if (anthropic_push_msg(ch, &cap, mrole, sb.p, NULL)) return bad(e, NULL, "out of memory%s", NULL);
+                    sb.p = NULL;
+                }
+            }
+            jb_free(&sb);
+        } else if (is_user) {
+            if (!c || c->t == JS_NULL) return bad(e, "messages", "a user message needs 'content'%s", NULL);
+            if (c->t == JS_STR) {
+                char *txt = content_text(c, sep, e);
+                if (!txt) return -1;
+                trim_inplace(a->m, txt);
+                if (anthropic_push_msg(ch, &cap, MSG_USER, txt, NULL)) return bad(e, NULL, "out of memory%s", NULL);
+            } else if (c->t == JS_ARR) {
+                JBuf ut = { 0 };
+                int ut_any = 0;
+                for (int k = 0; k < c->n; k++) {
+                    const Js *bl = c->v[k], *ty = json_get(bl, "type");
+                    if (!bl || bl->t != JS_OBJ || !ty || ty->t != JS_STR) continue;
+                    if (json_str_eq(ty, "tool_result")) {
+                        if (ut_any) {
+                            char *s = ut.p ? ut.p : strdup("");
+                            ut.p = NULL; ut.n = ut.cap = 0; ut_any = 0;
+                            if (!s) return bad(e, NULL, "out of memory%s", NULL);
+                            trim_inplace(a->m, s);
+                            if (anthropic_push_msg(ch, &cap, MSG_USER, s, NULL)) return bad(e, NULL, "out of memory%s", NULL);
+                        }
+                        JBuf tr = { 0 };
+                        const Js *rc = json_get(bl, "content");
+                        if (rc && rc->t != JS_NULL && anthropic_text_blocks(rc, "\n", &tr, e)) { jb_free(&tr); jb_free(&ut); return -1; }
+                        char *s = tr.p ? tr.p : strdup("");
+                        if (!s) { jb_free(&ut); return bad(e, NULL, "out of memory%s", NULL); }
+                        trim_inplace(a->m, s);
+                        if (anthropic_push_msg(ch, &cap, MSG_TOOL, s, NULL)) { jb_free(&ut); return bad(e, NULL, "out of memory%s", NULL); }
+                    } else if (json_str_eq(ty, "text")) {
+                        const Js *tx = json_get(bl, "text");
+                        if (!tx || tx->t != JS_STR) { jb_free(&ut); return bad(e, "messages", "text block must have string 'text'%s", NULL); }
+                        if ((int)strlen(tx->s) != tx->n) { jb_free(&ut); return bad(e, "messages", "content must not contain NUL characters%s", NULL); }
+                        if (ut_any) jb_cstr(&ut, "\n");
+                        jb_raw(&ut, tx->s, tx->n);
+                        ut_any = 1;
+                    } else if (json_str_eq(ty, "image") || json_str_eq(ty, "document")) {
+                        jb_free(&ut);
+                        return bad(e, "messages", "only text and tool_result content blocks are supported (no images/documents)%s", NULL);
+                    }
+                }
+                if (ut_any || c->n == 0) {
+                    char *s = ut.p ? ut.p : strdup("");
+                    ut.p = NULL;
+                    if (!s) return bad(e, NULL, "out of memory%s", NULL);
+                    trim_inplace(a->m, s);
+                    if (anthropic_push_msg(ch, &cap, MSG_USER, s, NULL)) return bad(e, NULL, "out of memory%s", NULL);
+                }
+                jb_free(&ut);
+            } else {
+                return bad(e, "messages", "message content must be a string or an array of blocks%s", NULL);
+            }
+        } else {
+            // assistant: may contain thinking, text, and tool_use blocks
+            JBuf at = { 0 }, rt = { 0 };
+            int at_any = 0, rt_any = 0, ncalls = 0;
+            if (c && c->t == JS_STR) {
+                if ((int)strlen(c->s) != c->n) return bad(e, "messages", "content must not contain NUL characters%s", NULL);
+                jb_raw(&at, c->s, c->n);
+                at_any = 1;
+            } else if (c && c->t == JS_ARR) {
+                for (int k = 0; k < c->n; k++) {
+                    const Js *bl = c->v[k], *ty = json_get(bl, "type");
+                    if (!bl || bl->t != JS_OBJ || !ty || ty->t != JS_STR) continue;
+                    if (json_str_eq(ty, "text")) {
+                        const Js *tx = json_get(bl, "text");
+                        if (tx && tx->t == JS_STR) {
+                            if (at_any) jb_cstr(&at, sep);
+                            jb_raw(&at, tx->s, tx->n);
+                            at_any = 1;
+                        }
+                    } else if (json_str_eq(ty, "thinking")) {
+                        const Js *th = json_get(bl, "thinking");
+                        if (th && th->t == JS_STR) {
+                            if (rt_any) jb_cstr(&rt, "\n");
+                            jb_raw(&rt, th->s, th->n);
+                            rt_any = 1;
+                        }
+                    } else if (json_str_eq(ty, "tool_use")) {
+                        ncalls++;
+                    }
+                }
+            }
+            char *txt = at.p ? at.p : strdup("");
+            at.p = NULL;
+            if (!txt) { jb_free(&rt); return bad(e, NULL, "out of memory%s", NULL); }
+            trim_inplace(a->m, txt);
+            Msg *am = NULL;
+            if (anthropic_push_msg(ch, &cap, MSG_ASSISTANT, txt, &am)) { jb_free(&rt); return bad(e, NULL, "out of memory%s", NULL); }
+            if (rt_any && rt.p && (a->info.chat == RQ_CHAT_QWEN38 || ch->tmode)) {
+                if (!strstr(rt.p, "</think>") && !strstr(txt, "</think>")) {
+                    am->reasoning = rt.p;
+                    rt.p = NULL;
+                }
+            }
+            jb_free(&rt);
+            if (ncalls > 0 && c && c->t == JS_ARR) {
+                am->calls = calloc((size_t)ncalls, sizeof(MsgCall));
+                if (!am->calls) return bad(e, NULL, "out of memory%s", NULL);
+                for (int k = 0; k < c->n; k++) {
+                    const Js *bl = c->v[k], *ty = json_get(bl, "type");
+                    if (!bl || bl->t != JS_OBJ || !json_str_eq(ty, "tool_use")) continue;
+                    const Js *nm = json_get(bl, "name"), *inp = json_get(bl, "input");
+                    if (!nm || nm->t != JS_STR || nm->n == 0) return bad(e, "messages", "tool_use block needs non-empty 'name'%s", NULL);
+                    MsgCall *mc = &am->calls[am->ncalls++];
+                    if (!(mc->name = strdup(nm->s))) return bad(e, NULL, "out of memory%s", NULL);
+                    if (inp && inp->t == JS_OBJ) mc->args = inp;
+                }
+            }
+        }
+    }
+
+    // tools & tool_choice
+    int parse_calls_flag = has_custom_tools;
+    const Js *tch = json_get(root, "tool_choice");
+    if (tch && tch->t == JS_OBJ) {
+        const Js *tt = json_get(tch, "type");
+        if (json_str_eq(tt, "none")) parse_calls_flag = 0;
+        int dpar = 0;
+        if (get_bool(tch, "disable_parallel_tool_use", &dpar, e)) return -1;
+        j->single_call = dpar;
+    }
+    if (has_custom_tools) {
+        char terr[300] = "";
+        ch->tools = anthropic_compile_tools(tools, terr, sizeof(terr));
+        if (!ch->tools && terr[0]) return bad(e, "tools", "%s", terr);
+        if (ch->tools && parse_calls_flag) j->tools = ch->tools;
+        pthread_mutex_lock(&a->mu);
+        unsigned long long k = ++a->seq;
+        pthread_mutex_unlock(&a->mu);
+        j->call_seed = (unsigned long long)time(NULL) * 1000003ULL + k * 0x9e3779b97f4a7c15ULL + (unsigned long long)(rq_now() * 1e6);
+    }
+
+    // sampling & limits
+    double temp = a->def_temp, topp = a->def_topp;
+    long long topk = a->def_topk;
+    if (get_num(root, "temperature", 0, 2, &temp, e) || get_num(root, "top_p", 0, 1, &topp, e) ||
+        get_int(root, "top_k", -1, 1 << 30, &topk, e))
+        return -1;
+    j->temperature = (float)temp;
+    j->top_p = (float)topp;
+    j->top_k = topk > 0 ? (int)topk : 0;
+
+    pthread_mutex_lock(&a->mu);
+    unsigned long long k = ++a->seq;
+    pthread_mutex_unlock(&a->mu);
+    unsigned long long x = (unsigned long long)time(NULL) * 1000003ULL + k + (unsigned long long)(rq_now() * 1e6);
+    x += 0x9e3779b97f4a7c15ULL;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    j->seed = (x ^ (x >> 31)) | 1;
+
+    long long maxt = 0;
+    if (get_int(root, "max_tokens", 1, 1LL << 30, &maxt, e)) return -1;
+    j->max_new = (int)(maxt ? maxt : a->def_max_tokens);
+
+    const Js *stop = json_get(root, "stop_sequences");
+    if (stop && stop->t != JS_NULL) {
+        if (stop->t != JS_ARR) return bad(e, "stop_sequences", "'stop_sequences' must be an array of strings%s", NULL);
+        int lim = stop->n < 16 ? stop->n : 16;
+        j->stop = calloc(lim ? (size_t)lim : 1, sizeof(char *));
+        if (!j->stop) return bad(e, NULL, "out of memory%s", NULL);
+        for (int i = 0; i < lim; i++) {
+            const Js *s = stop->v[i];
+            if (s->t != JS_STR || s->n > 256 || (int)strlen(s->s) != s->n)
+                return bad(e, "stop_sequences", "each stop sequence must be a string of at most 256 bytes%s", NULL);
+            if (s->n > 0) j->stop[j->nstop++] = strdup(s->s);
+        }
+    }
+    if (get_bool(root, "stream", &ch->stream, e)) return -1;
+    j->top_logprobs = -1;
+    j->no_cache = 0;
+    if (parse_spec(a, root, j, e)) return -1;
+
+    // thinking: Anthropic {"type": "enabled"|"adaptive"|"disabled", "budget_tokens": N}
+    int q38 = a->info.chat == RQ_CHAT_QWEN38, thinking = q38, effort = RQ_THINK_ON;
+    const Js *th = json_get(root, "thinking");
+    if (th && th->t == JS_OBJ) {
+        const Js *tt = json_get(th, "type");
+        if (json_str_eq(tt, "disabled")) thinking = 0;
+        else if (json_str_eq(tt, "enabled") || json_str_eq(tt, "adaptive")) {
+            thinking = 1;
+            long long bt = 0;
+            if (get_int(th, "budget_tokens", 0, 1LL << 30, &bt, e)) return -1;
+            if (q38 && bt > 0) effort = bt <= 2048 ? RQ_THINK_LOW : bt <= 8192 ? RQ_THINK_MEDIUM : RQ_THINK_ON;
+        }
+    }
+    const Js *oc = json_get(root, "output_config");
+    if (oc && oc->t == JS_OBJ) {
+        const Js *ef = json_get(oc, "effort");
+        if (ef && ef->t == JS_STR && rq_chat_effort(ef->s) > 0) { thinking = 1; effort = rq_chat_effort(ef->s); }
+    }
+    if (thinking && q38) thinking = effort;
+    if (a->info.chat == RQ_CHAT_INSTRUCT) thinking = 0;
+    else if (a->info.chat == RQ_CHAT_THINKING) thinking = 1;
+    j->thinking = thinking;
+    return 0;
+}
+
+static int anthropic_parse_call_item(const char *item, char *id_out, size_t id_cap, char *name_out, size_t name_cap, char **args_out) {
+    // Parse one OpenAI tool_calls member item ("id": "...", "type": "function", "function": {"name": ..., "arguments": "..."})
+    size_t len = strlen(item);
+    char *wrapped = malloc(len + 3);
+    if (!wrapped) return -1;
+    wrapped[0] = '{';
+    memcpy(wrapped + 1, item, len);
+    wrapped[len + 1] = '}';
+    wrapped[len + 2] = 0;
+    char perr[128];
+    JsDoc *doc = json_parse(wrapped, len + 2, perr, sizeof(perr));
+    free(wrapped);
+    if (!doc) return -1;
+    const Js *root = json_root(doc), *id = json_get(root, "id"), *fn = json_get(root, "function");
+    const Js *nm = json_get(fn, "name"), *ar = json_get(fn, "arguments");
+    if (!nm || nm->t != JS_STR) { json_free(doc); return -1; }
+    if (id && id->t == JS_STR && !strncmp(id->s, "call_", 5))
+        snprintf(id_out, id_cap, "toolu_%s", id->s + 5);
+    else if (id && id->t == JS_STR)
+        snprintf(id_out, id_cap, "%s", id->s);
+    else
+        snprintf(id_out, id_cap, "toolu_0");
+    snprintf(name_out, name_cap, "%s", nm->s);
+    const char *raw_args = (ar && ar->t == JS_STR && ar->n > 0) ? ar->s : "{}";
+    // Verify raw_args is valid JSON object, else fallback to "{}"
+    JsDoc *adoc = json_parse(raw_args, strlen(raw_args), perr, sizeof(perr));
+    if (adoc && json_root(adoc)->t == JS_OBJ) *args_out = strdup(raw_args);
+    else *args_out = strdup("{}");
+    json_free(adoc);
+    json_free(doc);
+    return *args_out ? 0 : -1;
+}
+
+static void anthropic_close_blk(JBuf *b, int *cur_blk, int *blk_idx) {
+    if (*cur_blk < 0) return;
+    if (*cur_blk == 0) {
+        jb_printf(b, "event: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": %d, "
+                     "\"delta\": {\"type\": \"signature_delta\", \"signature\": \"gwenedeg\"}}\n\n", *blk_idx);
+    }
+    jb_printf(b, "event: content_block_stop\ndata: {\"type\": \"content_block_stop\", \"index\": %d}\n\n", *blk_idx);
+    (*blk_idx)++;
+    *cur_blk = -1;
+}
+
+static void run_anthropic_stream(App *a, HttpConn *c, HttpReq *r, Chat *ch, Job *j, const char *id) {
+    JBuf b = { 0 };
+    size_t sent_c = 0, sent_r = 0;
+    int status = 200, sent_t = 0, cur_blk = -1, blk_idx = 0;
+    double next_check = 0, last = rq_now();
+
+    http_stream_start(c, r, 200, "text/event-stream");
+    jb_printf(&b, "event: message_start\ndata: {\"type\": \"message_start\", \"message\": {\"id\": \"%s\", \"type\": \"message\", "
+                  "\"role\": \"assistant\", \"model\": ", id);
+    jb_strz(&b, ch->model);
+    jb_printf(&b, ", \"content\": [], \"stop_reason\": null, \"stop_sequence\": null, "
+                  "\"usage\": {\"input_tokens\": %d, \"cache_read_input_tokens\": 0, \"cache_creation_input_tokens\": 0, \"output_tokens\": 0}}}\n\n",
+              j->prompt.n);
+    if (http_stream_write(c, b.p, b.n)) __atomic_store_n(&j->cancel, 1, __ATOMIC_RELEASE);
+
+    job_lock(j);
+    for (;;) {
+        int done = j->state == JOB_DONE;
+        if (!done && j->reasoning.n == sent_r && j->content.n == sent_c && j->calls.n == sent_t) {
+            if (sse_keepalive > 0 && rq_now() - last >= sse_keepalive) {
+                const char *ping = "event: ping\ndata: {\"type\": \"ping\"}\n\n";
+                job_unlock(j);
+                if (http_stream_write(c, ping, strlen(ping))) __atomic_store_n(&j->cancel, 1, __ATOMIC_RELEASE);
+                last = rq_now();
+                job_lock(j);
+                continue;
+            }
+            wait_job(c, j, &next_check);
+            continue;
+        }
+        if (j->reasoning.n > sent_r) {
+            jb_reset(&b);
+            if (cur_blk != 0) {
+                anthropic_close_blk(&b, &cur_blk, &blk_idx);
+                jb_printf(&b, "event: content_block_start\ndata: {\"type\": \"content_block_start\", \"index\": %d, "
+                              "\"content_block\": {\"type\": \"thinking\", \"thinking\": \"\"}}\n\n", blk_idx);
+                cur_blk = 0;
+            }
+            jb_printf(&b, "event: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": %d, "
+                          "\"delta\": {\"type\": \"thinking_delta\", \"thinking\": ", blk_idx);
+            jb_str(&b, j->reasoning.p + sent_r, j->reasoning.n - sent_r);
+            sent_r = j->reasoning.n;
+            jb_cstr(&b, "}}\n\n");
+            job_unlock(j);
+            if (http_stream_write(c, b.p, b.n)) __atomic_store_n(&j->cancel, 1, __ATOMIC_RELEASE);
+            last = rq_now();
+            job_lock(j);
+            continue;
+        }
+        if (j->content.n > sent_c) {
+            jb_reset(&b);
+            if (cur_blk != 1) {
+                anthropic_close_blk(&b, &cur_blk, &blk_idx);
+                jb_printf(&b, "event: content_block_start\ndata: {\"type\": \"content_block_start\", \"index\": %d, "
+                              "\"content_block\": {\"type\": \"text\", \"text\": \"\"}}\n\n", blk_idx);
+                cur_blk = 1;
+            }
+            jb_printf(&b, "event: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": %d, "
+                          "\"delta\": {\"type\": \"text_delta\", \"text\": ", blk_idx);
+            jb_str(&b, j->content.p + sent_c, j->content.n - sent_c);
+            sent_c = j->content.n;
+            jb_cstr(&b, "}}\n\n");
+            job_unlock(j);
+            if (http_stream_write(c, b.p, b.n)) __atomic_store_n(&j->cancel, 1, __ATOMIC_RELEASE);
+            last = rq_now();
+            job_lock(j);
+            continue;
+        }
+        if (j->calls.n > sent_t) {
+            jb_reset(&b);
+            anthropic_close_blk(&b, &cur_blk, &blk_idx);
+            char cid[64], cname[256], *cargs = NULL;
+            if (anthropic_parse_call_item(j->calls.v[sent_t], cid, sizeof(cid), cname, sizeof(cname), &cargs) == 0) {
+                jb_printf(&b, "event: content_block_start\ndata: {\"type\": \"content_block_start\", \"index\": %d, "
+                              "\"content_block\": {\"type\": \"tool_use\", \"id\": ", blk_idx);
+                jb_strz(&b, cid);
+                jb_cstr(&b, ", \"name\": ");
+                jb_strz(&b, cname);
+                jb_cstr(&b, ", \"input\": {}}}\n\n");
+                jb_printf(&b, "event: content_block_delta\ndata: {\"type\": \"content_block_delta\", \"index\": %d, "
+                              "\"delta\": {\"type\": \"input_json_delta\", \"partial_json\": ", blk_idx);
+                jb_strz(&b, cargs);
+                jb_cstr(&b, "}}\n\n");
+                jb_printf(&b, "event: content_block_stop\ndata: {\"type\": \"content_block_stop\", \"index\": %d}\n\n", blk_idx);
+                blk_idx++;
+                free(cargs);
+            }
+            sent_t++;
+            job_unlock(j);
+            if (http_stream_write(c, b.p, b.n)) __atomic_store_n(&j->cancel, 1, __ATOMIC_RELEASE);
+            last = rq_now();
+            job_lock(j);
+            continue;
+        }
+        if (done) break;
+        wait_job(c, j, &next_check);
+    }
+
+    jb_reset(&b);
+    if (j->status) {
+        status = j->status;
+        jb_cstr(&b, "event: error\ndata: ");
+        anthropic_err_json(&b, j->status, j->errmsg);
+        jb_cstr(&b, "\n\n");
+    } else {
+        anthropic_close_blk(&b, &cur_blk, &blk_idx);
+        int in_new = j->n_prompt > j->n_cached ? j->n_prompt - j->n_cached : 0;
+        jb_printf(&b, "event: message_delta\ndata: {\"type\": \"message_delta\", \"delta\": {\"stop_reason\": \"%s\", \"stop_sequence\": null}, "
+                      "\"usage\": {\"input_tokens\": %d, \"cache_read_input_tokens\": %d, \"output_tokens\": %d}}\n\n"
+                      "event: message_stop\ndata: {\"type\": \"message_stop\"}\n\n",
+                  anthropic_stop_reason(j), in_new, j->n_cached, j->n_gen);
+    }
+    record_job_stats(a, r, j, status, 1, status != 200 ? "error" : finish_name(j));
+    job_unlock(j);
+    if (!http_stream_write(c, b.p, b.n)) http_stream_end(c);
+    logline(a, r, status, j, status != 200 ? j->errmsg : "anthropic-stream");
+    jb_free(&b);
+}
+
+static void run_anthropic_once(App *a, HttpConn *c, HttpReq *r, Chat *ch, Job *j, const char *id) {
+    double next_check = 0;
+    job_lock(j);
+    while (j->state != JOB_DONE) wait_job(c, j, &next_check);
+    job_unlock(j);
+    if (j->status) {
+        record_job_stats(a, r, j, j->status, 0, j->status == 499 ? "cancel" : "error");
+        if (j->status == 499) {
+            logline(a, r, 499, j, j->errmsg);
+            r->keep_alive = 0;
+            return;
+        }
+        send_anthropic_err(a, c, r, j->status, j->errmsg);
+        return;
+    }
+    JBuf b = { 0 };
+    jb_printf(&b, "{\"id\": \"%s\", \"type\": \"message\", \"role\": \"assistant\", \"model\": ", id);
+    jb_strz(&b, ch->model);
+    jb_cstr(&b, ", \"content\": [");
+    int nb = 0;
+    if (j->thinking && j->reasoning.n > 0) {
+        jb_cstr(&b, "{\"type\": \"thinking\", \"thinking\": ");
+        jb_str(&b, j->reasoning.p, j->reasoning.n);
+        jb_cstr(&b, ", \"signature\": \"gwenedeg\"}");
+        nb++;
+    }
+    if (j->content.n > 0 || (nb == 0 && j->calls.n == 0)) {
+        if (nb++) jb_cstr(&b, ", ");
+        jb_cstr(&b, "{\"type\": \"text\", \"text\": ");
+        jb_str(&b, j->content.p ? j->content.p : "", j->content.n);
+        jb_cstr(&b, "}");
+    }
+    for (int i = 0; i < j->calls.n; i++) {
+        char cid[64], cname[256], *cargs = NULL;
+        if (anthropic_parse_call_item(j->calls.v[i], cid, sizeof(cid), cname, sizeof(cname), &cargs) == 0) {
+            if (nb++) jb_cstr(&b, ", ");
+            jb_cstr(&b, "{\"type\": \"tool_use\", \"id\": ");
+            jb_strz(&b, cid);
+            jb_cstr(&b, ", \"name\": ");
+            jb_strz(&b, cname);
+            jb_cstr(&b, ", \"input\": ");
+            jb_cstr(&b, cargs);
+            jb_cstr(&b, "}");
+            free(cargs);
+        }
+    }
+    int in_new = j->n_prompt > j->n_cached ? j->n_prompt - j->n_cached : 0;
+    jb_printf(&b, "], \"stop_reason\": \"%s\", \"stop_sequence\": null, \"usage\": {\"input_tokens\": %d, "
+                  "\"cache_read_input_tokens\": %d, \"cache_creation_input_tokens\": 0, \"output_tokens\": %d}}",
+              anthropic_stop_reason(j), in_new, j->n_cached, j->n_gen);
+    if (b.oom) {
+        jb_free(&b);
+        send_anthropic_err(a, c, r, 500, "out of memory");
+        return;
+    }
+    http_respond(c, r, 200, "application/json", b.p, b.n, NULL);
+    record_job_stats(a, r, j, 200, 0, finish_name(j));
+    logline(a, r, 200, j, anthropic_stop_reason(j));
+    jb_free(&b);
+}
+
+static void post_messages_run(App *a, HttpConn *c, HttpReq *r, int count_only) {
+    char err[300];
+    if (a->verbose) fprintf(stderr, "[request] %s %s %.*s\n", r->peer, r->target, (int)(r->body_len < 65536 ? r->body_len : 65536), r->body ? r->body : "");
+    JsDoc *doc = json_parse(r->body ? r->body : "", r->body_len, err, sizeof(err));
+    if (!doc) {
+        char msg[400];
+        snprintf(msg, sizeof(msg), "invalid JSON in the request body: %s", err);
+        send_anthropic_err(a, c, r, 400, msg);
+        return;
+    }
+    Chat ch;
+    memset(&ch, 0, sizeof(ch));
+    ReqErr e;
+    memset(&e, 0, sizeof(e));
+    Job *j = job_new();
+    if (!j) {
+        json_free(doc);
+        send_anthropic_err(a, c, r, 500, "out of memory");
+        return;
+    }
+    if (parse_anthropic(a, json_root(doc), &ch, j, &e) == 0 && render_req(a, &ch, j, &e) == 0) {
+        if (count_only) {
+            char buf[64];
+            int n = snprintf(buf, sizeof(buf), "{\"input_tokens\": %d}", j->prompt.n);
+            json_free(doc);
+            chat_free(&ch);
+            job_release(j);
+            http_respond(c, r, 200, "application/json", buf, (size_t)n, NULL);
+            if (a->verbose) logline(a, r, 200, NULL, "count_tokens");
+            return;
+        }
+        if (j->prompt.n >= a->ctx) {
+            e.status = 400;
+            snprintf(e.msg, sizeof(e.msg), "prompt is too long: %d tokens > %d maximum", j->prompt.n, a->ctx);
+        } else {
+            int room = a->ctx - j->prompt.n;
+            if (j->max_new <= 0 || j->max_new > room) j->max_new = room;
+            j->deadline = a->timeout > 0 ? rq_now() + a->timeout : 0;
+        }
+    }
+    json_free(doc);
+    if (e.status) {
+        send_anthropic_err(a, c, r, e.status, e.msg);
+        chat_free(&ch);
+        job_release(j);
+        return;
+    }
+    int q = engine_submit(a->eng, j);
+    if (q) {
+        char msg[200];
+        int running = 0, queued = engine_queued(a->eng, &running);
+        if (q == -1) snprintf(msg, sizeof(msg), "server overloaded: %d requests queued, try again later", queued);
+        send_anthropic_err(a, c, r, 503, q == -1 ? msg : "the server is shutting down");
+        chat_free(&ch);
+        job_release(j);
+        return;
+    }
+    char id[64];
+    pthread_mutex_lock(&a->mu);
+    snprintf(id, sizeof(id), "msg_%llx%08llx", (unsigned long long)a->created, ++a->seq);
+    pthread_mutex_unlock(&a->mu);
+    if (ch.stream) run_anthropic_stream(a, c, r, &ch, j, id);
+    else run_anthropic_once(a, c, r, &ch, j, id);
+    chat_free(&ch);
+    job_release(j);
+}
+
+static void post_messages(App *a, HttpConn *c, HttpReq *r, int count_only) {
+    pthread_mutex_lock(&a->mu);
+    int reject = http_shutting_down() || (a->draining && !a->drain_accept_new);
+    if (!reject) a->active++;
+    pthread_mutex_unlock(&a->mu);
+    if (reject) {
+        send_anthropic_err(a, c, r, 503, "the server is shutting down");
+        return;
+    }
+    post_messages_run(a, c, r, count_only);
+    pthread_mutex_lock(&a->mu);
+    a->active--;
+    pthread_cond_broadcast(&a->cv);
+    pthread_mutex_unlock(&a->mu);
+}
+
 // ------------------------------------------------------------------------------------------ routes
+
+static int key_matches(const char *want, const char *got) {
+    size_t n = strlen(want), m = strlen(got);
+    unsigned d = n != m;
+    for (size_t i = 0; i < n; i++) d |= (unsigned char)want[i] ^ (unsigned char)(i < m ? got[i] : 0);
+    return d == 0;
+}
 
 static int auth_ok(App *a, HttpReq *r) {
     if (!a->api_key) return 1;
-    const char *h = r->auth;
-    if (strncasecmp(h, "Bearer ", 7)) return 0;
-    h += 7;
-    size_t n = strlen(a->api_key), m = strlen(h);
-    unsigned d = n != m;
-    for (size_t i = 0; i < n; i++) d |= (unsigned char)a->api_key[i] ^ (unsigned char)(i < m ? h[i] : 0);
-    return d == 0;
+    if (!strncasecmp(r->auth, "Bearer ", 7) && key_matches(a->api_key, r->auth + 7)) return 1;
+    if (r->x_api_key[0] && key_matches(a->api_key, r->x_api_key)) return 1;
+    return 0;
 }
 
 static void handle(void *app, HttpConn *c, HttpReq *r) {
     App *a = app;
     const char *p = r->path;
     int get = !strcmp(r->method, "GET") || !strcmp(r->method, "HEAD"), post = !strcmp(r->method, "POST");
+    int is_ui = !strcmp(p, "/") || !strcmp(p, "/index.html");
     int is_health = !strcmp(p, "/health") || !strcmp(p, "/v1/health");
+    int is_status = !strcmp(p, "/status") || !strcmp(p, "/v1/status");
     int is_models = !strcmp(p, "/v1/models") || !strcmp(p, "/models");
     const char *model_id = !strncmp(p, "/v1/models/", 11) ? p + 11 : !strncmp(p, "/models/", 8) ? p + 8 : NULL;
     int is_chat = !strcmp(p, "/v1/chat/completions") || !strcmp(p, "/chat/completions");
+    int is_messages = !strcmp(p, "/v1/messages") || !strcmp(p, "/messages");
+    int is_count_tokens = !strcmp(p, "/v1/messages/count_tokens") || !strcmp(p, "/messages/count_tokens");
     int is_shutdown = !strcmp(p, "/shutdown");
-    if (!is_health && !auth_ok(a, r)) {
-        send_err(a, c, r, 401, "invalid or missing API key (Authorization: Bearer ...)", NULL, "invalid_api_key");
+    if (!is_health && !is_ui && !auth_ok(a, r)) {
+        if (is_messages || is_count_tokens)
+            send_anthropic_err(a, c, r, 401, "invalid or missing API key (x-api-key or Authorization: Bearer ...)");
+        else
+            send_err(a, c, r, 401, "invalid or missing API key (Authorization: Bearer ...)", NULL, "invalid_api_key");
         return;
     }
-    if (is_health && get) get_health(a, c, r);
+    if (is_ui && get) get_ui(a, c, r);
+    else if (is_health && get) get_health(a, c, r);
+    else if (is_status && get) get_status(a, c, r);
     else if ((is_models || model_id) && get) get_models(a, c, r, model_id);
     else if (is_chat && post) post_chat(a, c, r);
+    else if (is_messages && post) post_messages(a, c, r, 0);
+    else if (is_count_tokens && post) post_messages(a, c, r, 1);
     else if (is_shutdown && post) post_shutdown(a, c, r);
-    else if (is_health || is_models || model_id || is_chat || is_shutdown) {
+    else if (is_ui || is_health || is_status || is_models || model_id || is_chat || is_messages || is_count_tokens || is_shutdown) {
         char msg[128];
-        snprintf(msg, sizeof(msg), "method %s not allowed here (use %s)", r->method, is_chat || is_shutdown ? "POST" : "GET");
-        send_err(a, c, r, 405, msg, NULL, "method_not_allowed");
+        snprintf(msg, sizeof(msg), "method %s not allowed here (use %s)", r->method,
+                 is_chat || is_messages || is_count_tokens || is_shutdown ? "POST" : "GET");
+        if (is_messages || is_count_tokens) send_anthropic_err(a, c, r, 405, msg);
+        else send_err(a, c, r, 405, msg, NULL, "method_not_allowed");
     } else {
         char msg[300];
         snprintf(msg, sizeof(msg), "unknown endpoint %.200s %.60s", r->method, p);
@@ -1437,6 +2380,17 @@ int serve_main(int argc, char **argv) {
     a.def_max_tokens = maxtok;
     a.timeout = timeout;
     a.created = (long long)time(NULL);
+    a.t_boot = rq_now();
+    a.draft_mtp = draft_mtp > 0;
+    a.repack = repack > 0;
+    snprintf(a.kv_name, sizeof(a.kv_name), "%s", rq_kv_name(kv));
+    {
+        RqModelMem mm = { 0 };
+        if (rq_model_mem(m, &mm) == RQ_OK) {
+            a.weights_gib = (double)mm.weights / 1073741824.0;
+            a.seq_mem_gib = (double)mm.seq.total / 1073741824.0;
+        }
+    }
     if (name) snprintf(a.model_id, sizeof(a.model_id), "%s", name);
     else {
         const char *b = strrchr(path, '/');
@@ -1471,13 +2425,13 @@ int serve_main(int argc, char **argv) {
         rq_model_free(m);
         return 1;
     }
-    char desc[1024];
-    engine_describe(a.eng, desc, sizeof(desc));
+    engine_describe(a.eng, a.engine_desc, sizeof(a.engine_desc));
     fprintf(stderr, "gwenedeg serve: %s as '%s' (context %d of %d, KV %s, activations per %d%s, %d threads, chat template %s, "
             "vocab index %.0f ms)\ngwenedeg serve: %s\n", path, a.model_id, ctx, a.info.ctx_max, rq_kv_name(kv),
             a.info.act256 ? 256 : a.info.group_size, act256 ? "" : " (the file's choice)", rq_threads(), rq_chat_name(a.info.chat),
-            (rq_now() - t0) * 1e3, desc);
-    if (engine_describe_admit(a.eng, desc, sizeof(desc))) fprintf(stderr, "gwenedeg serve: %s\n", desc);
+            (rq_now() - t0) * 1e3, a.engine_desc);
+    if (engine_describe_admit(a.eng, a.admit_desc, sizeof(a.admit_desc)))
+        fprintf(stderr, "gwenedeg serve: %s\n", a.admit_desc);
     if (a.spec_mode != SPEC_OFF || dm) {
         char sd[1024], lk[64] = "off";
         engine_describe_spec(a.eng, sd, sizeof(sd));

@@ -18,6 +18,7 @@ typedef struct {
     int minor;           // HTTP/1.<minor>
     int keep_alive;      // the connection stays open after the response
     char auth[512];      // Authorization header
+    char x_api_key[512]; // x-api-key header (Anthropic API)
     char *body;          // Content-Length bytes (NUL-terminated), or NULL
     size_t body_len;
     char peer[64];       // client address

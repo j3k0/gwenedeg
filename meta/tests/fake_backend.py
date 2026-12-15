@@ -91,6 +91,8 @@ class FakeBackend:
         app.router.add_get("/health", self.health)
         app.router.add_post("/shutdown", self.shutdown)
         app.router.add_post("/v1/chat/completions", self.chat)
+        app.router.add_post("/v1/messages", self.chat)
+        app.router.add_post("/v1/messages/count_tokens", self.chat)
         runner = web.AppRunner(app, access_log=None, handler_cancellation=True)
         await runner.setup()
         site = web.TCPSite(runner, "127.0.0.1", self.args.port)

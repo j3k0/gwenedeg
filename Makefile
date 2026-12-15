@@ -29,7 +29,7 @@ LDLIBS  += -lm -lpthread
 LIB = model gguf forward tokenizer sampler chat threads spec seqfile json
 # gwenedeg serve (an OpenAI-compatible HTTP server; serve.h): linked into the gwenedeg binary, not part of the library
 SRV = constrain http engine serve tools chat_ink
-HDR = $(wildcard src/*.h)
+HDR = $(filter-out src/ui_html.h,$(wildcard src/*.h))
 Q8  = models/Qwen3-0.6B-q8.bin
 B   = build
 
@@ -52,6 +52,8 @@ $(B)/generic/%.o: src/%.c $(HDR) $(B)/generic/.flags
 	$(CC) $(CFLAGS) $(CPPFLAGS) -DGWENEDEG_GENERIC -c $< -o $@
 $(B)/debug/%.o: src/%.c $(HDR) $(B)/debug/.flags
 	$(CC) $(DBGFLAGS) $(CPPFLAGS) -c $< -o $@
+
+$(B)/native/serve.o $(B)/generic/serve.o $(B)/debug/serve.o: src/ui_html.h
 
 gwenedeg: $(LIB:%=$(B)/native/%.o) $(SRV:%=$(B)/native/%.o) $(B)/native/cli.o
 	$(CC) $(CFLAGS) $^ $(LDLIBS) -o $@
@@ -373,6 +375,7 @@ PORTABLE_FLAGS_v4-bf16 = -Ofast -march=x86-64-v4 -mavx512vnni -mavx512vbmi -mavx
 define PORTABLE_TIER_RULES
 $(B)/portable/$(1)/.flags: FORCE
 	@mkdir -p $$(@D); f='$$(CC) $$(PORTABLE_FLAGS_$(1)) $$(CPPFLAGS)'; echo "$$$$f" | cmp -s - $$@ || echo "$$$$f" > $$@
+$(B)/portable/$(1)/serve.o: src/ui_html.h
 $(B)/portable/$(1)/%.o: src/%.c $$(HDR) $(B)/portable/$(1)/.flags
 	$$(CC) $$(PORTABLE_FLAGS_$(1)) $$(CPPFLAGS) -c $$< -o $$@
 $(B)/portable/gwenedeg-$(1): $$(LIB:%=$(B)/portable/$(1)/%.o) $$(SRV:%=$(B)/portable/$(1)/%.o) $(B)/portable/$(1)/cli.o

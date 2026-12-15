@@ -295,14 +295,41 @@ class SupervisorIntegrationTest(unittest.IsolatedAsyncioTestCase):
         assert self.client
         async with self.client.get(self.base_url + "/v1/models") as response:
             self.assertEqual(response.status, 401)
+        async with self.client.get(self.base_url + "/status") as response:
+            self.assertEqual(response.status, 401)
         self.assertEqual((await self.chat("alpha"))[0], 401)
         async with self.client.get(self.base_url + "/health") as response:
             self.assertEqual(response.status, 200)
+        async with self.client.get(self.base_url + "/") as response:
+            self.assertEqual(response.status, 200)
+            self.assertIn("text/html", response.headers.get("Content-Type", ""))
+            self.assertIn("Gwenedeg", await response.text())
+        async with self.client.get(
+            self.base_url + "/status", headers={"Authorization": "Bearer secret"}
+        ) as response:
+            self.assertEqual(response.status, 200)
+            payload = await response.json()
+            self.assertEqual(payload["mode"], "meta")
+            self.assertEqual([m["id"] for m in payload["models"]], ["alpha", "beta"])
         async with self.client.post(
             self.base_url + "/v1/chat/completions",
             json={"model": "alpha"}, headers={"Authorization": "Bearer secret"},
         ) as response:
             self.assertEqual(response.status, 200)
+        # Anthropic /v1/messages supports x-api-key and falls back to active model for claude-* helper names
+        async with self.client.post(
+            self.base_url + "/v1/messages",
+            json={"model": "claude-haiku-4-5-20251001", "text": "anth"},
+        ) as response:
+            self.assertEqual(response.status, 401)
+            self.assertEqual((await response.json())["type"], "error")
+        async with self.client.post(
+            self.base_url + "/v1/messages",
+            json={"model": "claude-haiku-4-5-20251001", "text": "anth"},
+            headers={"x-api-key": "secret"},
+        ) as response:
+            self.assertEqual(response.status, 200)
+            self.assertEqual(await response.json(), {"model": "alpha", "text": "alpha:anth"})
 
     async def test_models_health_and_validation(self) -> None:
         models = {

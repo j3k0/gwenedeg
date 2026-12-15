@@ -17,6 +17,7 @@ Ships as a C library (`src/gwenedeg.h`), a CLI, an OpenAI-compatible HTTP server
 ```sh
 docker run --rm -p 8080:8080 -v gwenedeg-models:/models \
   jeko/gwenedeg serve qwen4-35b-a3b-q4t
+# Open http://localhost:8080 for the built-in dashboard & chat playground
 ```
 
 Single portable image: auto-detects AVX-512 BF16, AVX-512 VNNI, AVX2, or SSE4.2 at startup. Run `docker run --rm jeko/gwenedeg list-models` for smaller shortcuts (`qwen3-0.6b`, `qwen3.5-0.8b`, `qwen3.5-4b`).
@@ -39,7 +40,7 @@ scripts/download_models.py q8gguf            # Qwen3-0.6B Q8_0 (639 MB)
 - **Exact MTP speculative decoding.** Uses the model's built-in MTP head (`blk.40` on Qwen4, `blk.64` on Qwen3.8-27B), a draft model, or prompt lookup — output is bit-identical to plain decoding.
 - **Bit-exact determinism within one build.** Same logits regardless of thread count, prefill chunk size (`-b 1 == -b 7 == -b 64`), or batch composition. Different compilers, compiler versions, ISAs, or libc/libm implementations can change the last bits; per-ISA/GCC test references live in `tests/golden/`.
 - **Small memory footprint.** 8-bit / 4-bit KV caches (`q8`, `q4`, `q4k4`), disk-backed KV persistence (`--kv-disk`), and SSD-paged Engram tables for Qwen4 (~1.5 GiB KV at 128K context).
-- **Zero-dependency server.** OpenAI-compatible `/v1/chat/completions` with streaming, continuous batching, prefix reuse, tool calls, constrained JSON decoding, and memory-aware admission.
+- **Zero-dependency server & built-in dashboard.** OpenAI (`/v1/chat/completions`) and Anthropic (`/v1/messages`, direct Claude Code support) HTTP APIs with streaming, continuous batching, prefix reuse, tool calls, constrained JSON decoding, memory-aware admission, live `/status` telemetry, and an embedded offline web dashboard + chat playground at `/`.
 
 ---
 

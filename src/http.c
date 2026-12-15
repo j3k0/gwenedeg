@@ -325,6 +325,8 @@ static int read_request(HttpConn *c, HttpReq *r) {
             else { send_error(c, 417, "unsupported Expect"); return -1; }
         } else if (!strcasecmp(p, "Authorization")) {
             snprintf(r->auth, sizeof(r->auth), "%s", v);
+        } else if (!strcasecmp(p, "x-api-key")) {
+            snprintf(r->x_api_key, sizeof(r->x_api_key), "%s", v);
         }
         p = next;
     }

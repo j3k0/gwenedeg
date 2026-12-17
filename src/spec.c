@@ -79,6 +79,17 @@ int rq_spec_pick(const float *lg, int V, const unsigned char *allow, float tau, 
                 vm = _mm512_max_ps(vm, _mm512_loadu_ps(lg + i));
             mx = _mm512_reduce_max_ps(vm);
         }
+#elif defined(__AVX2__) && !defined(GWENEDEG_GENERIC)
+        if (V >= 8) {
+            __m256 vm = _mm256_loadu_ps(lg);
+            for (i = 8; i + 8 <= V; i += 8)
+                vm = _mm256_max_ps(vm, _mm256_loadu_ps(lg + i));
+            __m128 hi = _mm256_extractf128_ps(vm, 1);
+            __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(vm), hi);
+            m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+            m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+            mx = _mm_cvtss_f32(m4);
+        }
 #endif
         for (; i < V; i++)
             if (lg[i] > mx) mx = lg[i];
@@ -88,6 +99,12 @@ int rq_spec_pick(const float *lg, int V, const unsigned char *allow, float tau, 
         for (; i + 16 <= V; i += 16) {
             __mmask16 k = _mm512_cmp_ps_mask(_mm512_loadu_ps(lg + i), vm, _CMP_EQ_OQ);
             if (k) { best = i + __builtin_ctz(k); break; }
+        }
+#elif defined(__AVX2__) && !defined(GWENEDEG_GENERIC)
+        __m256 vm = _mm256_set1_ps(mx);
+        for (; i + 8 <= V; i += 8) {
+            int k = _mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(lg + i), vm, _CMP_EQ_OQ));
+            if (k) { best = i + __builtin_ctz((unsigned)k); break; }
         }
 #endif
         if (best < 0)
@@ -111,6 +128,18 @@ int rq_spec_pick(const float *lg, int V, const unsigned char *allow, float tau, 
                 __m512 vcut = _mm512_set1_ps(cut);
                 for (; i + 16 <= i1; i += 16) {
                     __mmask16 m = _mm512_cmp_ps_mask(_mm512_loadu_ps(lg + i), vcut, _CMP_GT_OQ);
+                    while (m) {
+                        int j = i + __builtin_ctz(m);
+                        m &= m - 1;
+                        part += expf(lg[j] - mx);
+                    }
+                }
+            }
+#elif defined(__AVX2__) && !defined(GWENEDEG_GENERIC)
+            if (!allow) {
+                __m256 vcut = _mm256_set1_ps(cut);
+                for (; i + 8 <= i1; i += 8) {
+                    unsigned m = (unsigned)_mm256_movemask_ps(_mm256_cmp_ps(_mm256_loadu_ps(lg + i), vcut, _CMP_GT_OQ));
                     while (m) {
                         int j = i + __builtin_ctz(m);
                         m &= m - 1;

@@ -2316,7 +2316,7 @@ int serve_main(int argc, char **argv) {
     const char *ka = rq_getenv("GWENEDEG_SSE_KEEPALIVE"); // (seconds; tests use a short one)
     if (ka && atof(ka) > 0) sse_keepalive = atof(ka);
     const char *path = argv[1], *name = NULL, *host = "127.0.0.1", *key = NULL;
-    int port = 8080, ctx = 8192, kv = RQ_KV_DEFAULT, batch = RQ_BATCH_MAX, slots = 0, queue = 64, conns = 128, threads = 0, verbose = 0, maxtok = 0;
+    int port = 8080, ctx = 8192, kv = RQ_KV_DEFAULT, batch = RQ_BATCH_DEFAULT, slots = 0, queue = 64, conns = 128, threads = 0, verbose = 0, maxtok = 0;
     int parallel = 16, chunk = 64, copy_min = 32, ckpts = 4;
     const char *draft_path = NULL, *kv_disk = NULL;
     int mtp_vocab = -1; // (--mtp-vocab; -1: RQ_MTP_VOCAB_DEFAULT if the vocabulary is larger, else all)

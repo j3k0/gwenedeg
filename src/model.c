@@ -1564,7 +1564,7 @@ static void q4e_repack_all(RqModel *m, int fd, int drop, LoadErr *e) {
     const Hybrid *hy = &m->hy;
     int D = p->dim, H = p->n_heads, KV = p->n_kv_heads, hd = p->head_dim;
     int hc_dim = q->hc * D, hc_lr = q->hc_lr;
-    int cap = p->n_layers * 24 + 8;
+    int cap = (p->n_layers + (q->has_mtp ? 1 : 0)) * 24 + 16;
     Q4eRpItem *items = malloc((size_t)cap * sizeof(*items));
     if (!items) load_fail(e, "malloc failed!");
     int n = 0;
@@ -1628,6 +1628,44 @@ static void q4e_repack_all(RqModel *m, int fd, int drop, LoadErr *e) {
     }
     q4e_rp_add(items, &n, cap, &off, mask, &q->hc_head.down, hc_lr, hc_dim, 0);
     q4e_rp_add(items, &n, cap, &off, mask, &q->hc_head.up, hc_dim, hc_lr, 0);
+    if (q->has_mtp) {
+        Q4eLayer *ML = &q->mtp_layer;
+        if (ML->hc_attn.down_inject.b)
+            q4e_rp_add(items, &n, cap, &off, mask, &ML->hc_attn.down_inject, hc_lr + q->hc, hc_dim, 0);
+        else {
+            q4e_rp_add(items, &n, cap, &off, mask, &ML->hc_attn.down, hc_lr, hc_dim, 0);
+            q4e_rp_add(items, &n, cap, &off, mask, &ML->hc_attn.inject, q->hc, hc_dim, 0);
+        }
+        q4e_rp_add(items, &n, cap, &off, mask, &ML->hc_attn.up, hc_dim, hc_lr, 0);
+        if (ML->hc_ffn.down_inject.b)
+            q4e_rp_add(items, &n, cap, &off, mask, &ML->hc_ffn.down_inject, hc_lr + q->hc, hc_dim, 0);
+        else {
+            q4e_rp_add(items, &n, cap, &off, mask, &ML->hc_ffn.down, hc_lr, hc_dim, 0);
+            q4e_rp_add(items, &n, cap, &off, mask, &ML->hc_ffn.inject, q->hc, hc_dim, 0);
+        }
+        q4e_rp_add(items, &n, cap, &off, mask, &ML->hc_ffn.up, hc_dim, hc_lr, 0);
+        q4e_rp_add(items, &n, cap, &off, mask, &ML->wq, 2 * H * hd, D, 0);
+        q4e_rp_add(items, &n, cap, &off, mask, &ML->wk, KV * hd, D, 0);
+        q4e_rp_add(items, &n, cap, &off, mask, &ML->wv, KV * hd, D, 0);
+        q4e_rp_add(items, &n, cap, &off, mask, &ML->wo, D, H * hd, 0);
+        if (ML->compress_ratio > 0) {
+            q4e_rp_add(items, &n, cap, &off, mask, &ML->idx_q, q->idx_n_head * q->idx_head_dim, D, 0);
+            q4e_rp_add(items, &n, cap, &off, mask, &ML->idx_k, q->idx_head_dim, D, 0);
+        }
+        if (ML->exps_fused) {
+            q4e_rp_add(items, &n, cap, &off, mask, &ML->gate_up_exps, 2 * q->exp_ffn, D, q->n_experts);
+        } else {
+            q4e_rp_add(items, &n, cap, &off, mask, &ML->gate_exps, q->exp_ffn, D, q->n_experts);
+            q4e_rp_add(items, &n, cap, &off, mask, &ML->up_exps, q->exp_ffn, D, q->n_experts);
+        }
+        q4e_rp_add(items, &n, cap, &off, mask, &ML->down_exps, D, q->exp_ffn, q->n_experts);
+        q4e_rp_add(items, &n, cap, &off, mask, &ML->sh_gate, q->shexp_ffn, D, 0);
+        q4e_rp_add(items, &n, cap, &off, mask, &ML->sh_up, q->shexp_ffn, D, 0);
+        q4e_rp_add(items, &n, cap, &off, mask, &ML->sh_down, D, q->shexp_ffn, 0);
+        q4e_rp_add(items, &n, cap, &off, mask, &q->mtp_eh_proj, D, 2 * D, 0);
+        q4e_rp_add(items, &n, cap, &off, mask, &q->mtp_hc_head.down, hc_lr, hc_dim, 0);
+        q4e_rp_add(items, &n, cap, &off, mask, &q->mtp_hc_head.up, hc_dim, hc_lr, 0);
+    }
     if (q->head.b && q->head.b != q->embd.b)
         q4e_rp_add(items, &n, cap, &off, mask, &q->head, p->vocab_size, D, 0);
 
@@ -2312,7 +2350,7 @@ static void model_mem(RqModel *m, int kv_type, int ck) {
         o->weights = q->read_mapped + q->buf_bytes;
         o->read = q->read_mapped + q->buf_bytes;
         o->runtime = V * (sizeof(char *) + 3 * sizeof(int)) + cap * 8 + 2 * meta +
-                     ctx_mem(m, RQ_BATCH_MAX, m->config.seq_len, rq_threads()) + ((size_t)64 << 20);
+                     ctx_mem(m, RQ_BATCH_DEFAULT, m->config.seq_len, rq_threads()) + ((size_t)64 << 20);
         seq_mem(m, m->config.seq_len, kv_type, ck, &o->seq);
         o->total = o->weights + o->runtime + o->seq.total;
         return;
@@ -2333,8 +2371,8 @@ static void model_mem(RqModel *m, int kv_type, int ck) {
         // scratch, MoE op and rows (rq_ink_ctx_bytes: at RQ_BATCH_MAX rows and the model's whole context this is the
         // larger of the two - hundreds of MB at a real dim - and it is what --mem's admission must see)
         o->runtime = V * (sizeof(char *) + 3 * sizeof(int)) + cap * 8 + 2 * meta +
-                     ctx_mem(m, RQ_BATCH_MAX, m->config.seq_len, rq_threads()) +
-                     rq_ink_ctx_bytes(m, RQ_BATCH_MAX, m->config.seq_len, rq_threads()) + ((size_t)8 << 20);
+                     ctx_mem(m, RQ_BATCH_DEFAULT, m->config.seq_len, rq_threads()) +
+                     rq_ink_ctx_bytes(m, RQ_BATCH_DEFAULT, m->config.seq_len, rq_threads()) + ((size_t)8 << 20);
         seq_mem(m, m->config.seq_len, kv_type, ck, &o->seq);
         o->total = o->weights + o->runtime + o->seq.total;
         return;
@@ -2366,10 +2404,10 @@ static void model_mem(RqModel *m, int kv_type, int ck) {
     while (cap < 2 * V) cap <<= 1;
     size_t meta = m->is_gguf ? m->gguf.data_off : 16 * V;
     if (m->mtp_of) // (an MTP view: a context only; the tokenizer, the metadata and the process are the target's)
-        o->runtime = ctx_mem(m, RQ_BATCH_MAX, m->config.seq_len, rq_threads());
+        o->runtime = ctx_mem(m, RQ_BATCH_DEFAULT, m->config.seq_len, rq_threads());
     else
         o->runtime = V * (sizeof(char *) + 3 * sizeof(int)) + cap * 8 + 2 * meta +
-                     ctx_mem(m, RQ_BATCH_MAX, m->config.seq_len, rq_threads()) + ((size_t)8 << 20);
+                     ctx_mem(m, RQ_BATCH_DEFAULT, m->config.seq_len, rq_threads()) + ((size_t)8 << 20);
     seq_mem(m, m->config.seq_len, kv_type, ck, &o->seq);
     o->total = o->weights + o->runtime + o->seq.total;
 }

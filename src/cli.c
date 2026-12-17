@@ -886,7 +886,7 @@ static void error_usage(void) {
     fprintf(stderr, "              -Thinking-2507: always; Qwen3.8: 1 by default; the chat template variant is read from the GGUF)\n");
     fprintf(stderr, "  -e <string> reasoning effort with thinking (Qwen3.8's template): xhigh (default) | high (= xhigh) | medium | low\n");
     fprintf(stderr, "  -n <int>    max new tokens per response, 0 (default) = unlimited\n");
-    fprintf(stderr, "  -b <int>    prefill chunk size (batched prompt processing), default %d, max %d;\n", RQ_BATCH_MAX, RQ_BATCH_MAX);
+    fprintf(stderr, "  -b <int>    prefill chunk size (batched prompt processing), default %d, max %d;\n", RQ_BATCH_DEFAULT, RQ_BATCH_MAX);
     fprintf(stderr, "              0 or 1 = one token at a time\n");
     fprintf(stderr, "  -k <string> KV cache type: f32|bf16|f16|bf16-dot|f16-dot|q8|q4|q4k4 (+ -dot), default %s (16-bit: half the memory and bandwidth);\n", rq_kv_name(RQ_KV_DEFAULT));
     fprintf(stderr, "              bf16-dot / f16-dot: that cache with the bf16 dot-product attention (q, K, V and the softmax weights\n");
@@ -1132,7 +1132,7 @@ int main(int argc, char *argv[]) {
     int effort_given = 0;
     int ctx_length = 0;         // context length
     char *out_path = NULL;      // output file for -m logits
-    int prefill_chunk = RQ_BATCH_MAX; // -b: rows per batched prefill chunk (0 / 1: token by token)
+    int prefill_chunk = RQ_BATCH_DEFAULT; // -b: rows per batched prefill chunk (0 / 1: token by token)
     int kv_type = RQ_KV_DEFAULT;
     double mem = 0;             // --mem: GiB, < 0 no check, 0 MemAvailable
     int mem_given = 0, page_cache = 0;

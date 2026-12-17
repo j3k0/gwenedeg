@@ -1013,29 +1013,103 @@ static inline __attribute__((always_inline)) void q4e_rp512_q8_0_tile(
     }
 }
 
+// L1-tiled K-chunk helper for AVX-512 VNNI Q8_0 (accumulates g0..g1 into acc[a_off..a_off+NC-1][0..15]).
+static inline __attribute__((always_inline)) void q4e_rp512_q8_0_kchunk(
+    const uint8_t *tile_base, int g0, int g1, const Q4eQxView *V, int t0, int bn,
+    float acc[][16], int a_off, const int NC) {
+    const int8_t *qxp[12];
+    const float *sxp[12];
+    const int32_t *sum32p[12];
+    for (int t = 0; t < NC; t++) {
+        int ti = t < bn ? t : 0;
+        qxp[t] = V->qx + (size_t)(t0 + ti) * V->qx_stride;
+        sxp[t] = V->sx + (size_t)(t0 + ti) * V->sx_stride;
+        sum32p[t] = V->sumx32 + (size_t)(t0 + ti) * V->s32_stride;
+    }
+    __m512 val[12];
+    for (int t = 0; t < NC; t++) val[t] = _mm512_loadu_ps(acc[a_off + t]);
+    for (int g = g0; g < g1; g++) {
+        const uint8_t *o = tile_base + (size_t)g * Q4E_RP_TILE_Q8_0;
+        __m512 D = _mm512_load_ps((const float *)o);
+        const uint8_t *wup = o + 64;
+        __m512i p[12];
+        for (int t = 0; t < NC; t++)
+            p[t] = _mm512_set1_epi32(-128 * sum32p[t][g]);
+        for (int c = 0; c < 8; c++) {
+            __m512i w = _mm512_load_si512((const void *)(wup + (size_t)c * 64));
+            size_t xoff = (size_t)g * 32 + (size_t)c * 4;
+            for (int t = 0; t < NC; t++)
+                p[t] = _mm512_dpbusd_epi32(p[t], w, q4e_rp_bc4_512(qxp[t] + xoff));
+        }
+        for (int t = 0; t < NC; t++) {
+            __m512 ds = _mm512_mul_ps(D, _mm512_set1_ps(sxp[t][g]));
+            val[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(p[t]), ds, val[t]);
+        }
+    }
+    for (int t = 0; t < NC; t++) {
+        if (t < bn) _mm512_storeu_ps(acc[a_off + t], val[t]);
+    }
+}
+
 static void q4e_rp512_q8_0_qx(const uint8_t *kp, int k, const Q4eQxView *V, float *out, int ldo,
                               int nb, int i0, int i1) {
     const int ng = k >> 5;
     const size_t tb = (size_t)ng * Q4E_RP_TILE_Q8_0;
+    if (nb <= 12 || ng <= 40) {
+        for (int r = i0; r < i1; r += 16) {
+            int nrows = i1 - r < 16 ? i1 - r : 16;
+            const uint8_t *tile = kp + (size_t)(r >> 4) * tb;
+            float *ob = out + r;
+            int t0 = 0;
+            for (; t0 + 11 < nb; t0 += 12)
+                q4e_rp512_q8_0_tile(tile, ng, nrows, V, t0, 12, ob, ldo, 12);
+            int rem = nb - t0;
+            if (rem >= 8) {
+                q4e_rp512_q8_0_tile(tile, ng, nrows, V, t0, 8, ob, ldo, 8);
+                t0 += 8; rem -= 8;
+            }
+            if (rem >= 4) {
+                q4e_rp512_q8_0_tile(tile, ng, nrows, V, t0, 4, ob, ldo, 4);
+                t0 += 4; rem -= 4;
+            }
+            if (rem == 1) q4e_rp512_q8_0_tile(tile, ng, nrows, V, t0, 1, ob, ldo, 1);
+            else if (rem == 2) q4e_rp512_q8_0_tile(tile, ng, nrows, V, t0, 2, ob, ldo, 2);
+            else if (rem == 3) q4e_rp512_q8_0_tile(tile, ng, nrows, V, t0, 3, ob, ldo, 3);
+        }
+        return;
+    }
+    // L1-tiled Q8_0 GEMM: G_BLK=40 (23 KiB) stays 100% inside 32 KiB L1d across T_BLK=48 tokens (4x12 no-spill!).
+    const int G_BLK = 40;
+    const int T_BLK = 48;
+    float acc[48][16] __attribute__((aligned(64)));
     for (int r = i0; r < i1; r += 16) {
         int nrows = i1 - r < 16 ? i1 - r : 16;
         const uint8_t *tile = kp + (size_t)(r >> 4) * tb;
         float *ob = out + r;
-        int t0 = 0;
-        for (; t0 + 11 < nb; t0 += 12)
-            q4e_rp512_q8_0_tile(tile, ng, nrows, V, t0, 12, ob, ldo, 12);
-        int rem = nb - t0;
-        if (rem >= 8) {
-            q4e_rp512_q8_0_tile(tile, ng, nrows, V, t0, 8, ob, ldo, 8);
-            t0 += 8; rem -= 8;
+        for (int tb0 = 0; tb0 < nb; tb0 += T_BLK) {
+            int tbn = nb - tb0 < T_BLK ? nb - tb0 : T_BLK;
+            memset(acc, 0, (size_t)tbn * 16 * sizeof(float));
+            for (int g0 = 0; g0 < ng; g0 += G_BLK) {
+                int g1 = g0 + G_BLK < ng ? g0 + G_BLK : ng;
+                int to = 0;
+                for (; to + 12 <= tbn; to += 12)
+                    q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, 12, acc, to, 12);
+                int rem = tbn - to;
+                if (rem >= 8) {
+                    q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, 8, acc, to, 8);
+                    to += 8; rem -= 8;
+                }
+                if (rem >= 4) {
+                    q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, 4, acc, to, 4);
+                    to += 4; rem -= 4;
+                }
+                if (rem == 1) q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, 1, acc, to, 1);
+                else if (rem == 2) q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, 2, acc, to, 2);
+                else if (rem == 3) q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, 3, acc, to, 3);
+            }
+            for (int t = 0; t < tbn; t++)
+                q4e_rp_store16_512(ob + (size_t)(tb0 + t) * ldo, _mm512_load_ps(acc[t]), nrows);
         }
-        if (rem >= 4) {
-            q4e_rp512_q8_0_tile(tile, ng, nrows, V, t0, 4, ob, ldo, 4);
-            t0 += 4; rem -= 4;
-        }
-        if (rem == 1) q4e_rp512_q8_0_tile(tile, ng, nrows, V, t0, 1, ob, ldo, 1);
-        else if (rem == 2) q4e_rp512_q8_0_tile(tile, ng, nrows, V, t0, 2, ob, ldo, 2);
-        else if (rem == 3) q4e_rp512_q8_0_tile(tile, ng, nrows, V, t0, 3, ob, ldo, 3);
     }
 }
 

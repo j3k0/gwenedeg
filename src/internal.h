@@ -509,6 +509,12 @@ struct RqSeq {
     float *q4e_idx_raw;  // [n_attn][kpool][idx_head_dim]: raw indexer keys of the current incomplete block
     float *q4e_idx_pool; // [n_attn][cap / kpool][idx_head_dim]: pooled + normed + rotated indexer keys
     size_t q4e_idx_raw_n, q4e_idx_pool_n;
+    // Qwen4 fast speculative rollback: saves S(P+1) once in ck[q4e_rb_ck] + lightweight DeltaNet inputs / convs
+    // for rows b=1..q4e_rb_nd-1 instead of writing (nd-1)*62.9 MiB of SSM checkpoints during verify.
+    int q4e_rb_on, q4e_rb_valid, q4e_rb_pos0, q4e_rb_nd, q4e_rb_ck, q4e_rb_cap;
+    size_t q4e_rb_dn_stride, q4e_rb_conv_stride;
+    float *q4e_rb_dn;    // [cap][n_ssm][nk*dk + nv*dv + 2*nv]
+    float *q4e_rb_conv;  // [cap][n_ssm * ssm_conv_floats + q4e_extra_floats]
 };
 
 // bytes of a cache offset of e elements (a whole number of tiles: layers, blocks of ATT_P positions, kv_tile) in the

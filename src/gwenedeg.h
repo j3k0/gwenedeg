@@ -344,8 +344,11 @@ float rq_rng_f32(unsigned long long *state);
 // ---------------------------------------------------------------------------------- compute context
 typedef struct RqCtx RqCtx;
 
+#ifndef RQ_BATCH_DEFAULT
+#define RQ_BATCH_DEFAULT 512 // default rows per batched forward pass (prefill chunk)
+#endif
 #ifndef RQ_BATCH_MAX // (-DRQ_BATCH_MAX=N: a build for measuring bigger chunks, PP-RESULTS.md)
-#define RQ_BATCH_MAX 512 // rows per batched forward pass (prefill chunk), at most
+#define RQ_BATCH_MAX 2048 // rows per batched forward pass (prefill chunk), at most
 #endif
 
 // max_batch: rows per batched pass (<= RQ_BATCH_MAX; 0 or 1: no batched buffers, prefill token by

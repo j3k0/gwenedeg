@@ -69,17 +69,59 @@ int rq_spec_pick(const float *lg, int V, const unsigned char *allow, float tau, 
     // probability, 1 / sum exp(l - max), only compared with tau: the sum stops once it shows p1 < tau
     int best = -1;
     float mx = 0;
-    for (int i = 0; i < V; i++)
-        if ((!allow || allow[i]) && (best < 0 || lg[i] > mx)) best = i, mx = lg[i];
+    if (!allow && V > 0) {
+        int i = 0;
+        mx = lg[0];
+#if defined(__AVX512F__) && !defined(GWENEDEG_GENERIC)
+        if (V >= 16) {
+            __m512 vm = _mm512_loadu_ps(lg);
+            for (i = 16; i + 16 <= V; i += 16)
+                vm = _mm512_max_ps(vm, _mm512_loadu_ps(lg + i));
+            mx = _mm512_reduce_max_ps(vm);
+        }
+#endif
+        for (; i < V; i++)
+            if (lg[i] > mx) mx = lg[i];
+        i = 0;
+#if defined(__AVX512F__) && !defined(GWENEDEG_GENERIC)
+        __m512 vm = _mm512_set1_ps(mx);
+        for (; i + 16 <= V; i += 16) {
+            __mmask16 k = _mm512_cmp_ps_mask(_mm512_loadu_ps(lg + i), vm, _CMP_EQ_OQ);
+            if (k) { best = i + __builtin_ctz(k); break; }
+        }
+#endif
+        if (best < 0)
+            for (; i < V; i++)
+                if (lg[i] == mx) { best = i; break; }
+    } else {
+        for (int i = 0; i < V; i++)
+            if ((!allow || allow[i]) && (best < 0 || lg[i] > mx)) best = i, mx = lg[i];
+    }
     *p1 = 1;
     if (best >= 0 && tau > 0) {
         float lim = 1 / tau, sum = 0;
+        const float cut = mx - 88.0f; // expf(x - mx) == 0.0f in float32 for x <= mx - 88.73
         const int B = 4096;
         for (int i0 = 0; i0 < V && sum <= lim; i0 += B) {
             int i1 = i0 + B < V ? i0 + B : V;
             float part = 0;
-            for (int i = i0; i < i1; i++)
-                part += (!allow || allow[i]) ? expf(lg[i] - mx) : 0;
+            int i = i0;
+#if defined(__AVX512F__) && !defined(GWENEDEG_GENERIC)
+            if (!allow) {
+                __m512 vcut = _mm512_set1_ps(cut);
+                for (; i + 16 <= i1; i += 16) {
+                    __mmask16 m = _mm512_cmp_ps_mask(_mm512_loadu_ps(lg + i), vcut, _CMP_GT_OQ);
+                    while (m) {
+                        int j = i + __builtin_ctz(m);
+                        m &= m - 1;
+                        part += expf(lg[j] - mx);
+                    }
+                }
+            }
+#endif
+            for (; i < i1; i++)
+                if ((!allow || allow[i]) && lg[i] > cut)
+                    part += expf(lg[i] - mx);
             sum += part;
         }
         *p1 = sum <= lim ? 1 / sum : 0;

@@ -39,6 +39,53 @@ static void q4e_scratch_free(struct Q4eScratch *S);
 static int q4e_phases(const RqModel *m, int has_logits);
 static size_t q4e_extra_floats(const RqModel *m);
 static size_t q4e_ple_conv_floats(const RqModel *m);
+static void q4e_rb_replay(RqSeq *s, int n_steps);
+static inline size_t ssm_conv_floats(const Hybrid *hy);
+
+static void ssm_populate(void *p, size_t bytes) {
+#if !defined(_WIN32) && defined(MADV_POPULATE_WRITE)
+    if (p && bytes > 0) madvise(p, bytes, MADV_POPULATE_WRITE);
+#else
+    (void)p; (void)bytes;
+#endif
+}
+
+static void q4e_ssm_repoint(RqSeq *s) {
+    if (!s->m || !s->m->hy.on || !s->ssm) return;
+    size_t q4e_ex = q4e_extra_floats(s->m);
+    if (q4e_ex) {
+        size_t pf = q4e_ple_conv_floats(s->m);
+        s->q4e_ple_conv = s->ssm + (size_t)s->m->n_ssm * s->m->ssm_layer;
+        s->q4e_ple_conv_n = pf;
+        s->q4e_idx_raw = s->q4e_ple_conv + pf;
+        s->q4e_idx_raw_n = q4e_ex - pf;
+    }
+}
+
+static int q4e_rb_ensure(RqSeq *s, int nd) {
+    const RqModel *m = s->m;
+    const Hybrid *hy = &m->hy;
+    int need = nd - 1;
+    if (need <= 0) return 0;
+    size_t dn_layer = (size_t)hy->nk * hy->dk + (size_t)hy->nv * hy->dv + (size_t)2 * hy->nv;
+    size_t dn_stride = (size_t)m->n_ssm * dn_layer;
+    size_t conv_stride = (size_t)m->n_ssm * ssm_conv_floats(hy) + q4e_extra_floats(m);
+    if (s->q4e_rb_cap >= need && s->q4e_rb_dn && s->q4e_rb_conv) return 0;
+    free(s->q4e_rb_dn);
+    free(s->q4e_rb_conv);
+    s->q4e_rb_dn = malloc((size_t)need * dn_stride * sizeof(float));
+    s->q4e_rb_conv = malloc((size_t)need * conv_stride * sizeof(float));
+    if (!s->q4e_rb_dn || !s->q4e_rb_conv) {
+        free(s->q4e_rb_dn); free(s->q4e_rb_conv);
+        s->q4e_rb_dn = s->q4e_rb_conv = NULL;
+        s->q4e_rb_cap = 0;
+        return -1;
+    }
+    s->q4e_rb_cap = need;
+    s->q4e_rb_dn_stride = dn_stride;
+    s->q4e_rb_conv_stride = conv_stride;
+    return 0;
+}
 
 // rows b0..b0+n-1 of a batched pass: seq's positions pos0..; the segment's logits mode, its hidden rows' output and its
 // MTP view's h input rows (RqSegment.hidden / h_in, NULL: none / zeros)
@@ -210,6 +257,7 @@ RqSeq *rq_seq_new(const RqModel *m, int capacity, int kv_type, int *err) {
         s->ssm_bytes = ((size_t)m->n_ssm * m->ssm_layer + q4e_ex) * sizeof(float);
         s->ssm = alloc_big(s->ssm_bytes);
         if (!s->ssm) { e = RQ_ERR_NOMEM; goto fail; }
+        ssm_populate(s->ssm, s->ssm_bytes);
         if (q4e_ex) {
             size_t pf = q4e_ple_conv_floats(m);
             s->q4e_ple_conv = s->ssm + (size_t)m->n_ssm * m->ssm_layer;
@@ -239,6 +287,8 @@ void rq_seq_free(RqSeq *s) {
     free(s->ink_conv);
     if (!s->m || !s->m->hy.on) { free(s->q4e_ple_conv); free(s->q4e_idx_raw); }
     free(s->q4e_idx_pool);
+    free(s->q4e_rb_dn);
+    free(s->q4e_rb_conv);
     free(s);
 }
 
@@ -260,6 +310,7 @@ static void ck_unplan(RqSeq *s) {
         s->ck[s->ckw.slot[i]].wr = 0;
     }
     s->ckw.n = 0;
+    s->q4e_rb_on = 0;
 }
 
 static void ck_drop(RqSeq *s, int above) {
@@ -288,7 +339,10 @@ static int ck_slot(RqSeq *s) {
         for (int i = 1; i < s->nck; i++)
             if (s->ck[i].pos < s->ck[b].pos) b = i;
     }
-    if (!s->ck[b].st && !(s->ck[b].st = alloc_big(s->ssm_bytes))) return -1;
+    if (!s->ck[b].st) {
+        if (!(s->ck[b].st = alloc_big(s->ssm_bytes))) return -1;
+        ssm_populate(s->ck[b].st, s->ssm_bytes);
+    }
     if (s->ck[b].wr) { // (the plan's lowest: its first entry)
         CkPass *w = &s->ckw;
         int j = 0;
@@ -340,6 +394,8 @@ void rq_seq_reset(RqSeq *s) {
     s->len = 0;
     s->hvalid = 0;
     s->hpos = -1;
+    s->q4e_rb_on = 0;
+    s->q4e_rb_valid = 0;
     ck_forget_pending(s);
     ck_drop(s, -1);
 }
@@ -448,6 +504,8 @@ int rq_seq_keep(const RqSeq *s, int n) {
     if (n < 0 || n > s->len) return RQ_ERR_ARG;
     if (s->m->ink) return n == s->len ? n : 0; // (Inkling's conv histories cannot be rewound: no checkpoints)
     if (!s->m->hy.on || n == s->len) return n;
+    if (s->q4e_rb_valid && n >= s->q4e_rb_pos0 + 1 && n <= s->q4e_rb_pos0 + s->q4e_rb_nd)
+        return n;
     int b = ck_best(s, n);
     return b >= 0 ? s->ck[b].pos : 0;
 }
@@ -466,10 +524,39 @@ int rq_seq_truncate(RqSeq *s, int n) {
     if (s->m->hy.on) {
         ck_forget_pending(s);
         if (n < s->len) {
-            int b = ck_best(s, n);
-            n = b >= 0 ? s->ck[b].pos : 0;
-            if (b >= 0) memcpy(s->ssm, s->ck[b].st, s->ssm_bytes);
-            ck_drop(s, n);
+            if (s->q4e_rb_valid && n >= s->q4e_rb_pos0 + 1 && n <= s->q4e_rb_pos0 + s->q4e_rb_nd &&
+                s->q4e_rb_ck >= 0 && s->ck[s->q4e_rb_ck].st && s->ck[s->q4e_rb_ck].pos == s->q4e_rb_pos0 + 1) {
+                int j = n - (s->q4e_rb_pos0 + 1);
+                int b0 = s->q4e_rb_ck;
+                float *old_ssm = s->ssm;
+                s->ssm = s->ck[b0].st;
+                s->ck[b0].st = old_ssm;
+                s->ck[b0].pos = -1;
+                s->ck[b0].rows = 0;
+                q4e_ssm_repoint(s);
+                if (j > 0) q4e_rb_replay(s, j);
+                s->q4e_rb_valid = 0;
+                ck_drop(s, n);
+            } else {
+                s->q4e_rb_valid = 0;
+                int b = ck_best(s, n);
+                n = b >= 0 ? s->ck[b].pos : 0;
+                if (b >= 0) {
+                    if (s->m->q4e && s->ck[b].rows) {
+                        float *old_ssm = s->ssm;
+                        s->ssm = s->ck[b].st;
+                        s->ck[b].st = old_ssm;
+                        s->ck[b].pos = -1;
+                        s->ck[b].rows = 0;
+                        q4e_ssm_repoint(s);
+                    } else {
+                        memcpy(s->ssm, s->ck[b].st, s->ssm_bytes);
+                    }
+                }
+                ck_drop(s, n);
+            }
+        } else {
+            s->q4e_rb_valid = 0;
         }
     }
     s->len = n;
@@ -615,6 +702,8 @@ int rq_seq_copy(RqSeq *dst, const RqSeq *src, int n) {
         if (n > 0) memcpy(dst->ssm, b >= 0 ? src->ck[b].st : src->ssm, src->ssm_bytes);
         ck_forget_pending(dst);
         ck_drop(dst, -1);
+        dst->q4e_rb_on = 0;
+        dst->q4e_rb_valid = 0;
     }
     if (n > 0) {
         CopyJob j = { dst, src, n, 0 };
@@ -2612,6 +2701,37 @@ static void ck_plan(RqSeq *s, int pos0, int n) {
     // before a pass adding positions pos0..pos0+n-1 to s: a slot for each pending checkpoint the pass reaches (s->ckw;
     // no memory: that checkpoint is dropped)
     if (s->ckw.n) ck_unplan(s);
+    s->q4e_rb_on = 0;
+    s->q4e_rb_valid = 0;
+    // Fast Qwen4 speculative rollback: if every pending checkpoint reached by this pass is a consecutive rows=1
+    // checkpoint at pos0+1..pos0+m (m >= 2), only snapshot S(pos0+1) in one ck slot and record lightweight
+    // DeltaNet inputs for rows 1..m-1 instead of writing (m-1)*62.9 MiB of full SSM states during verify.
+    if (s->m->q4e && !s->m->mtp_of && s->m->hy.on && s->m->n_ssm > 0 && n > 2) {
+        int m = 0, all_rows = 1;
+        for (int i = 0; i < s->npend && s->pend[i].pos <= pos0 + n; i++) {
+            if (!s->pend[i].rows || s->pend[i].pos != pos0 + 1 + m) { all_rows = 0; break; }
+            m++;
+        }
+        if (all_rows && m >= 2 && m <= 16 && q4e_rb_ensure(s, m) == 0) {
+            int b = ck_slot(s);
+            if (b >= 0) {
+                CkPass *w = &s->ckw;
+                s->ck[b].pos = pos0 + 1;
+                s->ck[b].wr = 1;
+                s->ck[b].rows = 1;
+                w->at[0] = pos0 + 1;
+                w->row[0] = 0;
+                w->slot[0] = b;
+                w->st[0] = s->ck[b].st;
+                w->n = 1;
+                s->q4e_rb_on = 1;
+                s->q4e_rb_pos0 = pos0;
+                s->q4e_rb_nd = m;
+                s->q4e_rb_ck = b;
+                return;
+            }
+        }
+    }
     for (int i = 0; i < s->npend && s->pend[i].pos <= pos0 + n;) {
         int at = s->pend[i].pos, b = ck_slot(s);
         if (b < 0) {
@@ -2635,6 +2755,10 @@ static void ck_done(RqSeq *s) {
     for (int i = 0; i < s->ckw.n; i++)
         s->ck[s->ckw.slot[i]].wr = 0;
     s->ckw.n = 0;
+    if (s->q4e_rb_on) {
+        s->q4e_rb_on = 0;
+        s->q4e_rb_valid = 1;
+    }
     int k = 0;
     while (k < s->npend && s->pend[k].pos <= s->len) k++;
     if (k) memmove(s->pend, s->pend + k, (size_t)(s->npend -= k) * sizeof(s->pend[0]));

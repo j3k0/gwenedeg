@@ -331,24 +331,24 @@
     },
     "amd_zen4": {
      "estimated": true,
-     "basis": "Extrapolated from Zen 4 UD-IQ4_XS (306 pp / 34.2 tg) by active bytes/tok (~1.75x)",
-     "prefill_tok_s": 310,
-     "decode_tok_s": 19.5,
-     "mtp_decode_tok_s": 24.0
+     "basis": "Extrapolated from Zen 4 UD-IQ4_XS --repack v0.9 (437.8 pp / 41.2 tg / 55.0 MTP) by active bytes/tok (~1.75x)",
+     "prefill_tok_s": 440,
+     "decode_tok_s": 23.5,
+     "mtp_decode_tok_s": 31.5
     },
     "amd_zen5": {
      "estimated": true,
      "basis": "Native 512-bit AVX-512 (~1.4x Zen 4 prefill)",
-     "prefill_tok_s": 430,
-     "decode_tok_s": 22.0,
-     "mtp_decode_tok_s": 27.0
+     "prefill_tok_s": 620,
+     "decode_tok_s": 26.5,
+     "mtp_decode_tok_s": 35.5
     },
     "intel_avx512": {
      "estimated": true,
      "basis": "Scaled from Zen 4 AVX-512 VNNI (~0.9x)",
-     "prefill_tok_s": 280,
-     "decode_tok_s": 18.0,
-     "mtp_decode_tok_s": 22.0
+     "prefill_tok_s": 400,
+     "decode_tok_s": 21.0,
+     "mtp_decode_tok_s": 28.5
     }
    }
   },

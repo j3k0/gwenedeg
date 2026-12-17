@@ -52,10 +52,10 @@ Every table below holds the machine and workload fixed and varies one thing at a
 
 ![Qwen4-35B-A3B on Zen 4 AVX-512](docs/img/card1_qwen4_zen4.png)
 
-| Engine | `pp512` / `pp504` | `pp2389` QSA | `tg128` plain | `tg128` 128K MTP | Fits 30 GiB RAM |
+| Engine | `pp512` / `pp504` | `pp2400` QSA | `tg128` plain | `tg128` 128K MTP | Fits 30 GiB RAM |
 |---|---:|---:|---:|---:|---|
-| **Gwenedeg (`--repack`)** | **305.8 tok/s** *(peak 344)* | 246.0 tok/s | 34.2 tok/s | **34.2 tok/s** | **Yes** |
-| `ik_llama.cpp` (`-fa on -rtr 0`) | 236.3 tok/s | **370.1 tok/s** | 35.7 tok/s | — | Yes |
+| **Gwenedeg v0.9 (`--repack`)** | **437.8 tok/s** *(481.5 @ 14T)* | **492.2 tok/s** *(497.4 `-b 2048`, 564.0 @ 16T)* | **41.2 tok/s** | **55.0 tok/s** *(64.0 @ 14T)* | **Yes** |
+| `ik_llama.cpp` (`-fa on -rtr 0`) | 236.3 tok/s | 370.1 tok/s | 35.7 tok/s | — | Yes |
 | `ik_llama.cpp` (`-fa on -rtr 1`) | — | — | — | — | OOM-killed |
 
 ### 2. Qwen4-35B-A3B on Haswell AVX2 — quants & engines compared (same box, 6C/12T, 251 GiB RAM)

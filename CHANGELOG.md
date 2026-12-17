@@ -7,6 +7,45 @@ and the README can be updated without re-measuring anything.
 Numbers live in [README.md](README.md#headline-numbers) (current, one set) and [BENCHMARKS.md](BENCHMARKS.md) (every
 table, labelled with its release). Measurements and setups behind a figure are linked from each.
 
+## v0.9 — 2026-12-17
+
+Major Qwen4-35B-A3B (`qwen4exp`) optimization release across both **AVX-512 VNNI+BF16** and **AVX2+FMA**, plus
+dashboard streaming scroll and Model/Client telemetry improvements. On Zen 4 AVX-512 (`devbox3`, 12T, `UD-IQ4_XS`),
+Gwenedeg now beats `ik_llama.cpp` on **every** column — short prefill, long-context QSA sparse prefill (`2×` faster
+than `v0.6`), plain decode, and 128K MTP speculative decode — while remaining 100% bit-exact (`-b 1 == -b 512 == -b 2048`
+and `plain == MTP`).
+
+- **Qwen4-35B-A3B AVX-512 & AVX2 kernel, MTP, QSA, and MoE prefill optimizations (`src/q4e.h`, `src/q4e_repack.h`, `src/spec.c`, `src/forward.c`, `src/model.c`, `src/internal.h`):**
+  - **MTP drafting & zero-copy SSM rollback:** repacked `blk.40` (`mtp_layer`, `mtp_eh_proj`, `mtp_hc_head`) in
+    `q4e_repack_all()`; replaced `(nd-1) × 62.9 MiB` verify SSM checkpoint writes with a single `S(P+1)` snapshot +
+    lightweight DeltaNet input replay (`q4e_rb_*` on both AVX-512 and AVX2) + `MADV_POPULATE_WRITE` pre-faulting +
+    zero-copy pointer-swap rollback on `q4e`; vectorized `rq_spec_pick()` on both AVX-512 and AVX2 to skip
+    `RQ_LOGIT_OFF` / underflowing (`< max - 88`) logits (~1.2–1.7 ms/step draft latency with `--mtp-vocab 16384`).
+  - **Chunk-cached Sparse QSA Attention (AVX-512 BF16 & AVX2/VNNI FP32):** deduplicates touched `ATT_T = 16` KV tiles
+    once per chunk across threads (`q4e_qsa_bf16_block16` using `vdpbf16ps` on AVX-512 BF16; quarter-contiguous FP32
+    tile cache + 8-chunk Split-K `q4e_qsa_f32_avx2_pair4` on AVX2 & AVX-512 VNNI), eliminating ~95% of redundant KV
+    dequantization at long context (`pos >= 2048`) while keeping `plain == MTP` bit-exact (and `-b 1 == -b 2048`
+    0-ULP bit-exact on AVX2; `mean_KL = 3.45e-05` and 100/100 top-1 vs FP32 on AVX-512 BF16).
+  - **256-expert MoE prefill scaling (`-b 2048`):** raised `RQ_BATCH_MAX` from `512` to `2048` (`RQ_BATCH_DEFAULT 512`),
+    raising per-expert batch size 4× (`16 → 64` tokens/expert) to cut 17.5 GiB MoE weight DRAM streaming on long
+    prompts; added L1d-tiled AVX-512 `Q8_0` (`G_BLK = 40`, `T_BLK = 48`, `NC = 12`).
+  - **DeltaNet, hyper-connections & barrier fusion:** no-spill L1-tiled 1-pass `pred_carry` DeltaNet on both AVX-512
+    and AVX2 (read-only Pass 1 + fused Pass 2/Pass 1 even during MTP verify checkpoints); fused `hc_up + hc_mix`,
+    `dn_qkv + dn_z + dn_ba`, `wq + wk + wv`, `moe_qx` gather epilogue, `hc_lo` prequant epilogue, and `sh_h` prequant
+    piggyback (~190 fewer barriers/pass); L2-tiled router GEMM + vectorized `q4e_expf_v16`/`q4e_expf_v8` softmax,
+    AVX-512/AVX2 `q4e_mat_bf16`, parallel NVMe Engram reads (`nb <= 8`), and dense attention via `attention_part()`.
+- **Zen 4 AVX-512 (`devbox3`, 16-vCPU Genoa, 30 GiB RAM, `UD-IQ4_XS`, `--repack -k q8-dot`, 128K context):**
+  - `12T` head-to-head vs `v0.6` (`305.8 / 246.0 / 34.2 / 34.2`) and `ik_llama.cpp` (`236.3 / 370.1 / 35.7 / —`):
+    - `pp504`: `305.8` → **437.8 tok/s** (**+43%**, **1.85×** `ik_llama.cpp`; **481.5 tok/s** @ 14T).
+    - `pp2400` QSA: `246.0` → **492.2 tok/s** (`-b 512`) / **497.4 tok/s** (`-b 2048`, **2.02×** `v0.6`, **1.34×** `ik_llama.cpp`; **564.0 tok/s** @ 16T `-b 2048` on `pp4800`).
+    - `tg128` plain: `34.2` → **41.2 tok/s** (**+20%**, **1.15×** `ik_llama.cpp`).
+    - `tg128` 128K MTP (`-G 3 --tau 0.5 --mtp-vocab 16384`): `34.2` → **55.0 tok/s** (**+61%**; **64.0 tok/s** @ 14T, 78.9% accept).
+  - Same-box AVX2-only (`gwenedeg-v3`, `12T`): **184.8 tok/s** `pp504`, **174.9 tok/s** `pp2400` QSA (`-b 2048`), **27.7 → 37.2 tok/s** `tg128` plain/MTP (**45.3 tok/s** MTP on C coding chat).
+- **Dashboard & telemetry (`9c1009f`, `src/ui.html`, `meta/gwenedeg_meta/`, `src/serve.c`, `src/http.c`, `src/engine.c`):**
+  - Fixed chat playground scroll-lock during live streaming refreshes by updating the active assistant message node in place instead of rebuilding the DOM on every token.
+  - Added `model`, `client` (detected harness/requester such as `Claude Code`, `OpenCode`, `Playground`, `User-Agent`), and `peer` (honoring `X-Forwarded-For`) to `Recent Completions` and `Active Requests` in both `gwenedeg serve` and `gwenedeg-meta`, preserving history across model switches.
+- **Verified:** `make gwenedeg`, `make portable` (all 4 ISA tiers, 0 warnings), `make q4e-simd-test` (`21/21 + 11/11` bit-exact on both AVX-512 VNNI and AVX2 INT8), `make meta-test` (`19/19`), byte-for-byte `-b 1 == -b 512 == -b 2048` and `plain == MTP3` across dense & QSA on both AVX-512 and AVX2.
+
 ## v0.8 — 2026-12-15
 
 Built-in zero-dependency web dashboard, live in-flight request progress telemetry, and native Anthropic Messages API

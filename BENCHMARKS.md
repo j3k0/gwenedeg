@@ -175,15 +175,17 @@ Measured on `main` (`088814d`), combining lossless 11-format 16-row tiled `--rep
 (`vdpbf16ps`), shared `H_->up` prequant, AVX2 8-wide FMA QSA attention, and native pre-tiled `GGML_Q4T = 200`
 ([docs/q4t-format.md](docs/q4t-format.md), 4.50 bpw, 0 ms load-time repack).
 
-### 1. Zen 4 AVX-512 VNNI — `Qwen4-35B-A3B-UD-IQ4_XS` (`devbox3`, 16-vCPU Genoa VM, 12 threads)
+### 1. Zen 4 AVX-512 VNNI — `Qwen4-35B-A3B-UD-IQ4_XS` (`devbox3`, 16-vCPU Genoa VM, 12–16 threads, `v0.9`)
 
-Shared VM (same host as the v0.5 table below; `-t 0 -r 0 -b 512 --page-cache keep`).
+Shared VM (same host as the v0.5 table below; `-t 0 -k q8-dot -c 131072`; MTP `-D mtp -G 3 --tau 0.5 --mtp-vocab 16384`, 100% bit-exact with plain).
 
-| Build / Mode | `nb=512` prefill | 2,340-tok QSA prefill | Plain decode | MTP verify (`-G 3 -n 64`) |
+| Build / Mode | `pp504` | `pp2400` QSA | `tg128` plain | `tg128` 128K MTP |
 |---|---:|---:|---:|---:|
-| Raw baseline (`d856807`, `--no-repack`) | 139.0 tok/s *(3.68 s)* | 118.5 tok/s | 25.1 tok/s | 5.49 s |
-| Native `Q4T` (`a8cba61`, 0 ms repack) | 182.0 tok/s *(pp504)* | 197.8 tok/s *(pp2587)* | 24.0 tok/s *(tg16)* | — |
-| **`--repack` (`088814d`, lossless 11-format)** | **325–344 tok/s** *(1.49–1.57 s)* | **211–228 tok/s** | **30.7–33.2 tok/s** | **1.77–1.87 s** *(3.1×)* |
+| **`gwenedeg` `v0.9` AVX-512 (`--repack`, 12T)** | **437.8 tok/s** | **492.2 tok/s** *(497.4 `-b 2048`)* | **41.2 tok/s** | **55.0 tok/s** *(78.9% acc)* |
+| **`gwenedeg` `v0.9` AVX-512 (`--repack`, 14T / 16T `-b 2048`)** | **481.5 tok/s** *(14T)* | **564.0 tok/s** *(16T `pp4800`)* | **42.7 tok/s** *(14T)* | **64.0 tok/s** *(14T)* |
+| **`gwenedeg` `v0.9` AVX2-only (`gwenedeg-v3`, `--repack`, 12T)** | 184.8 tok/s | 174.9 tok/s *(`-b 2048`)* | 27.7 tok/s | 37.2 tok/s *(45.3 code chat)* |
+| `gwenedeg` `v0.6` (`088814d`, `--repack`, 12T) | 305.8 tok/s | 246.0 tok/s | 34.2 tok/s | 34.2 tok/s |
+| `ik_llama.cpp` (`acb18b1 -fa on -rtr 0`, 12T) | 236.3 tok/s | 370.1 tok/s | 35.7 tok/s | — |
 
 ### 2. Haswell AVX2 — `Qwen4-35B-A3B` across quants vs `ik_llama.cpp` (`tripster-2`, `v0.7`)
 

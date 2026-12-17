@@ -1,38 +1,42 @@
 {
  "schema": 2,
- "updated_at": "2026-12-13",
- "release": "v0.7",
- "commit": "4490c19",
+ "updated_at": "2026-12-17",
+ "release": "v0.9",
+ "commit": "v0.9",
  "source_url": "https://raw.githubusercontent.com/j3k0/gwenedeg/main/bench/benchmarks.json",
- "notes": "Canonical current benchmark & recipe dataset for fovea.cc/gwenedeg (v0.7). Snapshot of current performance; unmeasured CPU entries remain marked estimated: true.",
+ "notes": "Canonical current benchmark & recipe dataset for fovea.cc/gwenedeg (v0.9). Snapshot of current performance; unmeasured CPU entries remain marked estimated: true.",
  "hero": {
   "model": "Qwen4-35B-A3B",
   "quant": "Q4T-v1 / UD-IQ4_XS --repack",
-  "prefill_tok_s": 306,
-  "prefill_peak_tok_s": 344,
-  "decode_tok_s": 34.2,
-  "mtp_decode_tok_s": 34.2,
+  "prefill_tok_s": 438,
+  "prefill_peak_tok_s": 564,
+  "decode_tok_s": 41.2,
+  "mtp_decode_tok_s": 55.0,
+  "mtp_decode_peak_tok_s": 64.0,
   "context": "128K",
-  "footnote": "16-vCPU AMD EPYC Genoa (Zen 4) VM, 12 threads, 30 GiB RAM, warm page cache (2026-12-08)."
+  "footnote": "16-vCPU AMD EPYC Genoa (Zen 4) VM, 12 threads (peak 14T MTP / 16T -b 2048 QSA), 30 GiB RAM, warm page cache (v0.9, 2026-12-17)."
  },
  "qwen4_zen4": {
   "title": "Qwen4-35B-A3B on Zen 4 AVX-512 VNNI (same-box head-to-head)",
-  "date": "2026-12-08",
+  "date": "2026-12-17",
   "host": "AMD EPYC Genoa (Zen 4), 16 vCPUs, 30 GiB RAM, 12 threads, AVX-512 VNNI / VBMI / BF16",
   "model": "Qwen4-35B-A3B (UD-IQ4_XS, 19.2 GiB core + 11.5 GB SSD-paged Engram)",
   "rows": [
    {
     "engine": "Gwenedeg",
-    "version": "e8749cc (--repack)",
+    "version": "v0.9 (--repack)",
     "threads": 12,
-    "pp512_tok_s": 305.8,
-    "pp512_chunk_peak_tok_s": 343.5,
-    "pp2389_qsa_tok_s": 246.0,
-    "tg128_plain_tok_s": 34.2,
-    "tg128_mtp_128k_tok_s": 34.2,
-    "mtp_accept_pct": 69.3,
+    "pp512_tok_s": 437.8,
+    "pp512_chunk_peak_tok_s": 481.5,
+    "pp2389_qsa_tok_s": 492.2,
+    "pp2389_qsa_b2048_tok_s": 497.4,
+    "pp4800_qsa_16t_b2048_tok_s": 564.0,
+    "tg128_plain_tok_s": 41.2,
+    "tg128_mtp_128k_tok_s": 55.0,
+    "tg128_mtp_128k_14t_tok_s": 64.0,
+    "mtp_accept_pct": 78.9,
     "fits_30gb_ram": true,
-    "note": "Lossless 11-format VNNI tiled repack; drops source page cache per tensor; Engram demand-paged from SSD; 128K q8-dot KV cache."
+    "note": "Lossless 11-format VNNI tiled repack (+ blk.40 MTP repack), chunk-cached BF16 sparse QSA, zero-copy SSM rollback, --mtp-vocab 16384, -b 512 / -b 2048; Engram demand-paged from SSD; 128K q8-dot KV cache."
    },
    {
     "engine": "ik_llama.cpp",
@@ -390,11 +394,11 @@
     },
     "amd_zen4": {
      "estimated": true,
-     "basis": "Anchored to Zen 4 UD-IQ4_XS --repack (305.8 pp / 34.2 tg, same 4-bit MoE kernel)",
-     "prefill_tok_s": 310,
-     "qsa_prefill_tok_s": 245,
-     "decode_tok_s": 31.0,
-     "mtp_decode_tok_s": 34.0
+     "basis": "Anchored to Zen 4 UD-IQ4_XS --repack v0.9 (437.8 pp / 492.2 QSA / 41.2 tg / 55.0 MTP, same 4-bit MoE kernel)",
+     "prefill_tok_s": 440,
+     "qsa_prefill_tok_s": 490,
+     "decode_tok_s": 40.0,
+     "mtp_decode_tok_s": 54.0
     },
     "amd_zen5": {
      "estimated": true,

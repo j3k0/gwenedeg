@@ -1,0 +1,10 @@
+# Generated PDFs, vector figures, and LaTeX build artifacts
+*.pdf
+*.aux
+*.log
+*.out
+*.toc
+*.fls
+*.fdb_latexmk
+*.synctex.gz
+*/figs/

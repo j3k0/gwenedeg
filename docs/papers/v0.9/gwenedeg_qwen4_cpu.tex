@@ -1,0 +1,630 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage[margin=0.64in,top=0.76in,bottom=0.70in,headheight=19pt,columnsep=0.24in]{geometry}
+\usepackage{mathpazo}
+\usepackage[scaled=0.90]{helvet}
+\usepackage{courier}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{color}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{fancyhdr}
+\usepackage[colorlinks=true,linkcolor=linkblue,citecolor=linkblue,urlcolor=linkblue]{hyperref}
+
+\definecolor{linkblue}{rgb}{0.10,0.32,0.62}
+\definecolor{rulegray}{rgb}{0.75,0.77,0.80}
+\definecolor{codebg}{rgb}{0.96,0.97,0.98}
+\definecolor{muted}{rgb}{0.40,0.43,0.48}
+
+% Clean booktabs-style horizontal rules without external booktabs.sty
+\newcommand{\toprule}{\noalign{\hrule height 0.85pt}\noalign{\vskip 2.5pt}}
+\newcommand{\midrule}{\noalign{\vskip 2.0pt}\noalign{\hrule height 0.45pt}\noalign{\vskip 2.5pt}}
+\newcommand{\bottomrule}{\noalign{\vskip 2.0pt}\noalign{\hrule height 0.85pt}}
+
+% Crisp section headings
+\makeatletter
+\renewcommand\section{\@startsection{section}{1}{\z@}%
+  {-1.4ex \@plus -0.4ex \@minus -0.2ex}%
+  {0.7ex \@plus 0.2ex}%
+  {\normalfont\large\bfseries\sffamily}}
+\renewcommand\subsection{\@startsection{subsection}{2}{\z@}%
+  {-1.0ex \@plus -0.3ex \@minus -0.1ex}%
+  {0.4ex \@plus 0.1ex}%
+  {\normalfont\normalsize\bfseries\sffamily}}
+\makeatother
+
+% Running header/footer
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\sffamily\textcolor{muted}{Gwenedeg v0.9: Deterministic High-Throughput CPU Inference for Hybrid MoE--DeltaNet--QSA Models}}
+\fancyhead[R]{\footnotesize\sffamily\textcolor{muted}{\thepage}}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{rulegray}\leaders\hrule height \headrulewidth\hfill}}
+
+\setlength{\parskip}{1.5pt}
+\setlength{\parindent}{1em}
+\setlength{\textfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\dbltextfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\intextsep}{6pt plus 2pt minus 2pt}
+
+\newcommand{\gw}{\textsc{Gwenedeg}}
+\newcommand{\ik}{\texttt{ik\_llama.cpp}}
+\newcommand{\llcpp}{\texttt{llama.cpp}}
+\newcommand{\qt}{\texttt{Q4T}}
+
+\begin{document}
+
+\twocolumn[{%
+\begin{center}
+  {\LARGE\bfseries\sffamily Deterministic High-Throughput CPU Inference for\\[3pt]
+  Hybrid MoE--DeltaNet--QSA Transformers in Plain C\par}
+  \vspace{8pt}
+  {\normalsize\sffamily Jean-Christophe Hoelt}\\[2pt]
+  {\small\sffamily Fovea (\href{https://fovea.cc/gwenedeg/}{fovea.cc/gwenedeg}) \quad$\cdot$\quad
+  \href{https://github.com/j3k0/gwenedeg}{github.com/j3k0/gwenedeg} \quad$\cdot$\quad Release \texttt{v0.9} (December 17, 2026)}
+\end{center}
+\vspace{4pt}
+\begin{center}
+\begin{minipage}{0.94\textwidth}
+\small
+\noindent\textbf{Abstract.}\;
+Modern frontier open-weight transformers increasingly combine sparse Mixture-of-Experts (MoE) feed-forward blocks,
+non-rewindable linear-attention recurrences (Gated DeltaNet), sparse long-context attention (QSA), multi-stream
+hyper-connections, disk-scale lookup tables (Engram), and built-in Multi-Token Prediction (MTP) heads.
+Serving such architectures---exemplified by \textbf{Qwen4-35B-A3B} (35B total / $\sim$3.8B active parameters plus an
+11.5\,GiB Engram table)---on memory-constrained, CPU-only hosts exposes bottlenecks that generic tensor-graph engines
+struggle to eliminate without breaking output determinism or exceeding host RAM.
+
+We present \gw{} \texttt{v0.9}, a zero-dependency plain-C CPU inference engine targeting AVX-512 (VNNI/BF16) and AVX2
+(FMA/F16C) processors. We introduce four architecture-aware optimizations that jointly preserve strict \textbf{0-ULP
+bit-exactness} between single-token decoding, batched prefill ($-b \in [1, 2048]$), and MTP speculative decoding:
+(1)~\emph{zero-copy SSM rollback with selective DeltaNet replay} (\texttt{q4e\_rb}), replacing $(k{-}1)\times 62.9$\,MiB
+verify-pass state copies with a single snapshot and 0.47\,MiB/row input logs (134$\times$ less state traffic);
+(2)~\emph{L3-resident MTP drafting} (\texttt{--mtp-vocab 16384} fitting the draft classifier inside Zen~4's 32\,MiB L3
+cache) paired with vectorized masked-logit selection (\texttt{rq\_spec\_pick}) and \texttt{blk.40} tile repacking;
+(3)~\emph{chunk-cached sparse QSA attention}, deduplicating touched KV tiles once per chunk across threads
+(\texttt{vdpbf16ps} on AVX-512 BF16; quarter-contiguous FP32 with 8-chunk Split-K on AVX2, yielding a $2.9\times$
+sparse-attention speedup); and
+(4)~\emph{high-batch MoE prefill} (\texttt{-b 2048}) with epilogue-folded pre-quantization and $\sim$190 fewer thread
+barriers per forward pass, alongside an experimental SIMD-pre-tiled 4.50\,bpw on-disk format (\qt{}).
+
+On a 16-vCPU AMD EPYC Genoa (Zen~4) VM with 30\,GiB RAM, \gw{} \texttt{v0.9} achieves \textbf{437.8--564.0\,tok/s}
+prefill, \textbf{41.2\,tok/s} plain decode, and \textbf{55.0--64.0\,tok/s} bit-exact 128K MTP decode on
+\texttt{Qwen4-35B-A3B UD-IQ4\_XS}---outperforming \ik{} across every metric ($1.85\times$ dense prefill, $1.34\times$
+QSA sparse prefill, $1.15\times$ plain decode) while fitting comfortably in 30\,GiB RAM where \ik{} \texttt{-rtr 1} is
+OOM-killed. On a 6-core Haswell AVX2 host, \gw{} maintains flat \texttt{Q8\_0} throughput from 512 to 32K context
+(69.9 $\to$ 57.9\,tok/s prefill; 9.1\,tok/s plain / 14.4\,tok/s MTP decode). We also document two negative results---wide
+\texttt{NC=16} VNNI blocking on double-pumped Zen~4 ($-25$ to $-42\%$ regression) and chunkwise WY DeltaNet
+(routing-flip KL $= 1.39\times 10^{-2}$ across 256-expert MoE)---that guided our final design.
+\end{minipage}
+\end{center}
+\vspace{8pt}
+}]
+
+\thispagestyle{empty}
+
+% ============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Self-hosting capable 30B--40B class language models on CPU-only servers (or low-cost cloud VMs with 30--64\,GiB RAM
+and no GPUs) has become practical thanks to sparse Mixture-of-Experts (MoE) architectures that activate only
+$\sim$3--4B parameters per token. However, recent hybrid models such as \textbf{Qwen4-35B-A3B} replace uniform
+dense-attention transformer stacks with a heterogeneous pipeline combining five distinct mechanisms:
+(i)~30 layers of \emph{Gated DeltaNet} linear attention with large, non-rewindable matrix states,
+(ii)~10 layers of \emph{QSA} (Query-Sparse Attention) over pooled KV pages,
+(iii)~256 routed experts (top-8) plus a shared expert per layer,
+(iv)~4-stream \emph{Hyper-Connections} (HC) around every mixer and FFN,
+(v)~an 11.5\,GiB \emph{Engram} per-layer token embedding table stored in a second GGUF shard, and
+(vi)~a built-in \emph{Multi-Token Prediction (MTP)} layer (\texttt{blk.40}) for speculative decoding.
+
+General-purpose inference frameworks (\llcpp{}~\cite{llamacpp}, \ik{}~\cite{ikllama}) execute models through
+graph-level operators and generic buffer allocators. While portable, that abstraction makes four CPU-critical
+optimizations difficult:
+\begin{enumerate}
+  \item \textbf{Tight RAM budgeting under weight repacking.} Repacking GGUF weights for AVX-512 VNNI or AVX2 INT8
+        typically duplicates the resident file size during load; on a 30\,GiB RAM VM, \ik{} with \texttt{-rtr 1}
+        is OOM-killed loading \texttt{Qwen4-35B-A3B UD-IQ4\_XS} (19.2\,GiB core + 11.5\,GiB Engram).
+  \item \textbf{Bit-exact speculative decoding over recurrent state.} Unlike KV-cache attention, Gated DeltaNet
+        cannot rewind its state $S_t$ upon rejecting speculative drafts. Naive verify-pass checkpointing writes
+        $(k{-}1)\times 62.9$\,MiB of state per pass to DRAM, erasing speculative speedups.
+  \item \textbf{Eliminating redundant work across heterogeneous ops.} Across 40 layers, naive per-operator barriers
+        and per-token KV tile dequantization during sparse QSA dominate runtime once GEMMs are vectorized.
+  \item \textbf{Strict determinism.} Maintaining bit-for-bit equivalence between plain single-token decoding,
+        batched prefill, and speculative verification is notoriously fragile in 256-expert top-8 MoE models, where
+        $10^{-5}$ rounding drift can flip the 8th vs.\ 9th routed expert and cascade across layers.
+\end{enumerate}
+
+We address these challenges in \gw{} \texttt{v0.9}, a standalone plain-C engine (only \texttt{libc}, \texttt{libm},
+and \texttt{pthreads}) compiling to a self-dispatching multi-ISA binary covering SSE4.2, AVX2, AVX-512 VNNI, and
+AVX-512 BF16. Because \gw{} owns its flat scratch arena, thread pool, and per-layer pass loop directly, we can fuse
+across hyper-connections, pre-quantization, QSA tile caching, and DeltaNet rollback with zero framework tax.
+
+\paragraph{Contributions.}
+\begin{itemize}
+  \item \textbf{Zero-copy SSM rollback (\S\ref{sec:ssm}):} We snapshot $S_{P+1}$ once per verify pass and record
+        0.47\,MiB/row DeltaNet inputs for parallel SIMD replay of accepted steps, cutting state write traffic
+        $134\times$ for $k{>}1$ drafts while preserving \textbf{0-ULP bit-exactness} with plain decoding.
+  \item \textbf{L3-resident MTP drafting (\S\ref{sec:mtp}):} We repack \texttt{blk.40} into VNNI/AVX2 tiles, fit the
+        MTP draft head inside Zen~4's 32\,MiB L3 (\texttt{--mtp-vocab 16384}), and vectorize masked-logit selection
+        (\texttt{rq\_spec\_pick}) on AVX-512 and AVX2, reaching \textbf{1.24\,ms/step} drafting and
+        \textbf{55.0--64.0\,tok/s} exact 128K decode.
+  \item \textbf{Chunk-cached sparse QSA \& \texttt{-b 2048} MoE prefill (\S\ref{sec:qsa}):} We deduplicate selected
+        \texttt{ATT\_T=16} KV tiles once per chunk (BF16 \texttt{vdpbf16ps} on AVX-512; quarter-contiguous FP32 with
+        8-chunk Split-K on AVX2), cutting sparse QSA attention $2.9\times$, and raise \texttt{RQ\_BATCH\_MAX} to
+        2048 so each of 256 experts averages 64 tokens (cutting MoE DRAM reads $4\times$).
+  \item \textbf{Negative results \& microarchitectural lessons (\S\ref{sec:neg}):} We quantify why \texttt{NC=16}
+        VNNI tiling regresses 25--42\% on double-pumped Zen~4 and why chunkwise WY DeltaNet causes MoE expert flips
+        ($\mathrm{KL} = 1.39\times 10^{-2}$), motivating our 0-ULP L1-tiled 1-pass \texttt{pred\_carry} kernel.
+\end{itemize}
+
+% ============================================================================
+\section{Qwen4-35B-A3B Architecture \& Memory Model}
+\label{sec:arch}
+
+\begin{table}[t]
+\centering
+\caption{Qwen4-35B-A3B structural dimensions and actual per-tensor quantization breakdown in Unsloth \texttt{UD-IQ4\_XS}
+(two GGUF shards: 19.19\,GiB core + 11.5\,GiB Engram).}
+\label{tab:arch}
+\scriptsize
+\setlength{\tabcolsep}{3pt}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Component} & \textbf{Dimensions / Count} & \textbf{\texttt{UD-IQ4\_XS} Types} \\
+\midrule
+Trunk / Vocab & $L{=}40$, $D{=}2048$, $V{=}248$K & \texttt{Q5\_K} embd; \texttt{Q6\_K} head \\
+DeltaNet (30L) & $n_k{=}16$, $n_v{=}48$, $d{=}128$ & 60 \texttt{Q8\_0}, 120 \texttt{F32} \\
+QSA Attn (10L) & $H{=}16$, $KV{=}2$, $h_d{=}256$ & 30 \texttt{Q8\_0}, 30 \texttt{Q5\_K}, \texttt{BF16} \\
+Hyper-Conn. & $hc{=}4$, $4D{=}8192$, $r{=}256$ & 82 \texttt{Q8\_0}, 80 \texttt{Q6\_K}, 81 \texttt{F32} \\
+MoE Routers & $40{+}1$L, $E{=}256$, $K_u{=}8$ & \textbf{100\% \texttt{F32}} (80 + 2) \\
+Shared Experts & $40$L, $I_s{=}512$ & \textbf{100\% \texttt{Q8\_0}} (120) \\
+Routed Experts & $256{\times}40$L, $I{=}512$ & 80 \texttt{IQ4\_XS}, 40 \texttt{Q4\_K} \\
+MTP (\texttt{blk.40}) & 1 QSA + MoE + \texttt{eh\_proj} & \texttt{Q5\_K}, \texttt{F32} rt, \texttt{BF16} idx \\
+Engram (Sh.\ 2) & \texttt{per\_layer\_token\_embd} & \texttt{IQ4\_NL} (11.5\,GiB, SSD) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:arch} summarizes the Qwen4-35B-A3B model geometry and the exact quantization layout we extracted from
+Unsloth's \texttt{UD-IQ4\_XS} GGUF shards. Three architectural facts govern CPU performance and numerical stability:
+
+\paragraph{1. Dynamic quantization protects sensitive pathways.}
+In \texttt{UD-IQ4\_XS}, compression is concentrated almost entirely in the 256 routed MoE experts (\texttt{IQ4\_XS}
+and \texttt{Q4\_K}) and the Shard-2 Engram lookup table (\texttt{IQ4\_NL}). Every MoE router stays in \texttt{F32},
+every QSA sparse indexer stays in \texttt{BF16}, every shared expert stays in \texttt{Q8\_0}, and the DeltaNet,
+attention, and hyper-connection weights stay in \texttt{Q8\_0}/\texttt{Q6\_K}/\texttt{Q5\_K}. Consequently, we
+observed zero expert collapse across 128K--262K reasoning workloads without manual per-layer overrides.
+
+\paragraph{2. Fitting 30.7\,GiB of weights in 30\,GiB RAM.}
+\gw{} keeps Shard~2 (11.5\,GiB Engram) demand-paged from NVMe via \texttt{pread}/\texttt{mmap} (parallelized across
+threads for $n_b \le 8$), consuming negligible resident RAM. For Shard~1 (19.19\,GiB), \gw{}'s \texttt{--repack}
+converts all 11 dominant GGUF formats (\texttt{Q8\_0}, \texttt{Q4\_K}--\texttt{Q6\_K}, \texttt{IQ1\_M}--\texttt{IQ4\_XS})
+into lossless 16-row VNNI/AVX2 tiles while immediately calling \texttt{madvise(MADV\_DONTNEED)} and
+\texttt{posix\_fadvise(POSIX\_FADV\_DONTNEED)} on each source tensor as soon as it is repacked. Peak RAM therefore
+stays near $\sim$20\,GiB instead of $\sim$39\,GiB, avoiding the OOM kill observed with \ik{} \texttt{-rtr 1}.
+
+\paragraph{3. Native pre-tiled \qt{} format (0\,ms repack).}
+To eliminate load-time repacking altogether, \gw{} also defines an experimental on-disk format \texttt{GGML\_Q4T}
+(\texttt{type = 200}, 4.50\,bpw): 64-byte aligned 16$\times$64 tiles with K-interleaved nibbles and 16-row scales,
+unpackable in a single \texttt{vpshufb} instruction on both AVX-512 VNNI (\texttt{vpdpbusd}) and AVX2+F16C
+(\texttt{vpshufb} + \texttt{vpsignb} + \texttt{vpmaddubsw}). Our \texttt{Q4T-v1} mix mirrors \texttt{UD-IQ4\_XS}'s
+sensitivity split (high-precision trunk + \qt{} routed experts), achieving 9.187 PPL / 0.219 KL vs.\ \texttt{Q8\_0}
+on Beagle (\S\ref{sec:eval}).
+
+% ============================================================================
+\section{Zero-Copy Speculative Rollback for Gated DeltaNet}
+\label{sec:ssm}
+
+Each of the 30 Gated DeltaNet layers maintains $n_v = 48$ value heads with matrix state
+$S^{(l,h)} \in \mathbb{R}^{128 \times 128}$ (FP32) plus a depthwise causal convolution buffer. Across all 30 layers,
+one complete recurrent state occupies:
+\begin{equation}
+  \mathrm{Bytes}(S) = 30 \times \bigl(48 \cdot 128^2 + \mathrm{conv}\bigr) \times 4\text{\,B} \approx 62.9\text{\,MiB}.
+  \label{eq:ssm_size}
+\end{equation}
+At token step $t$, given L2-normalized $q_t, k_t \in \mathbb{R}^{128}$, value $v_t \in \mathbb{R}^{128}$, gate
+$\beta_t = \sigma(\tilde{\beta}_t)$, and log-decay $g_t = a_h \cdot \mathrm{softplus}(\tilde{\alpha}_t + \Delta t_h)
+\le 0$ with $d_t = e^{g_t}$, the state updates as:
+\begin{align}
+  \hat{v}_t &= (d_t S_{t-1})^\top k_t, \qquad \delta_t = \beta_t (v_t - \hat{v}_t), \label{eq:dn_pred}\\
+  S_t &= d_t S_{t-1} + k_t \delta_t^\top, \qquad o_t = S_t^\top q_t. \label{eq:dn_upd}
+\end{align}
+
+\subsection{The Verify-Pass Rollback Problem}
+In speculative decoding with $k$ draft tokens $[d_1, \dots, d_k]$ appended after the target token $t$ at position $P$,
+a single batched verification pass evaluates $k{+}1$ rows producing states $S_{P+1}, \dots, S_{P+k+1}$. If the target
+accepts $j \in \{0, \dots, k\}$ drafts, the sequence must revert to state $S_{P+1+j}$. Because Eq.~\eqref{eq:dn_upd}
+is not cleanly invertible in finite precision (especially when $d_t \to 0$), naive checkpointing snapshots all $k$
+intermediate states $S_{P+1}, \dots, S_{P+k}$ during the verify pass, writing $k \times 62.9$\,MiB (188.7\,MiB for
+$k{=}3$) to DRAM plus another 62.9\,MiB \texttt{memcpy} on rollback (Fig.~\ref{fig:rollback}a).
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.94\textwidth]{figs/fig2_ssm_rollback.pdf}
+\caption{Comparison of (a)~naive verify-pass SSM checkpointing vs.\ (b)~\gw{}'s zero-copy \texttt{q4e\_rb} rollback
+and selective DeltaNet replay. Recording per-row $(k, v, \alpha, \beta)$ inputs shrinks intermediate rollback data by
+$134\times$ (0.47\,MiB vs.\ 62.9\,MiB per draft row) while remaining 0-ULP bit-exact.}
+\label{fig:rollback}
+\end{figure*}
+
+\subsection{Algorithm: \texttt{q4e\_rb} Zero-Copy Rollback \& Replay}
+Observe that Eq.~\eqref{eq:dn_pred}--\eqref{eq:dn_upd} depends only on $(S_{t-1}, k_t, v_t, \alpha_t, \beta_t)$---not
+on $q_t$, $z_t$, attention, or MoE. Per verify row, those inputs across all 30 DeltaNet layers occupy only:
+\begin{equation}
+  30 \times \bigl(16{\cdot}128 + 48{\cdot}128 + 2{\cdot}48\bigr) \times 4\text{\,B} = 0.99\text{\,MiB}
+\end{equation}
+(0.47\,MiB if $k$ is stored once per key head + conv tail, i.e., $>60\text{--}134\times$ smaller than $S$). Our
+rollback mechanism (\texttt{src/forward.c}, \texttt{src/q4e.h}) works as follows (Fig.~\ref{fig:rollback}b):
+
+\begin{center}
+\fbox{\begin{minipage}{0.95\columnwidth}
+\footnotesize\sffamily
+\textbf{Algorithm 1: Zero-Copy \texttt{q4e\_rb} Rollback (Verify $k$ Drafts)}\vspace{2pt}\hrule\vspace{3pt}
+\textbf{1. Pre-fault:} Allocate \texttt{s->ssm} and checkpoint buffers with \texttt{MADV\_POPULATE\_WRITE} at
+sequence creation (eliminating first-touch page faults during verify).\\
+\textbf{2. Verify pass ($b = 0 \dots k$):}
+\begin{itemize}
+  \setlength{\itemsep}{1pt}\setlength{\topsep}{1pt}
+  \item At $b{=}0$: snapshot $S_{P+1}$ into a single slot \texttt{ck[$b_0$]}.
+  \item At $b \in [1, k{-}1]$: record post-conv $(k_b, v_b, \alpha_b, \beta_b)$ and conv history (0.47\,MiB/row) into
+        \texttt{q4e\_rb\_dn} / \texttt{q4e\_rb\_conv}. Skip writing full $S_{P+1+b}$.
+\end{itemize}
+\textbf{3. Truncate to $n = P{+}1{+}j$ ($0 \le j < k$):}
+\begin{itemize}
+  \setlength{\itemsep}{1pt}\setlength{\topsep}{1pt}
+  \item $O(1)$ pointer swap: \texttt{swap(s->ssm, ck[$b_0$].st)} and repoint embedded PLE/indexer slices
+        (\texttt{q4e\_ssm\_repoint}). Zero 62.9\,MiB \texttt{memcpy}!
+  \item If $j > 0$: restore conv tail for step $j{-}1$, then dispatch \texttt{q4e\_rb\_replay\_worker} in parallel
+        across all $30 \times 48 = 1{,}440$ heads, executing Eq.~\eqref{eq:dn_pred}--\eqref{eq:dn_upd} for
+        $\mathrm{step} = 0 \dots j{-}1$ using identical SIMD FMA order.
+\end{itemize}
+\end{minipage}}
+\end{center}
+
+\paragraph{0-ULP Bit-Exactness Proof.}
+In step~3, \texttt{s->ssm} starts from the exact bitwise snapshot $S_{P+1}$, and \texttt{q4e\_rb\_replay\_worker}
+consumes the exact post-conv float arrays $(k_b, v_b, \alpha_b, \beta_b)$ with the identical FMA order
+$\mathrm{fmadd}(k_i, \delta, \mathrm{mul}(S_{i,:}, d_t))$ as the forward pass. Hence the restored state $S_{P+1+j}$
+is bit-for-bit identical (0-ULP) to running plain sequential decoding up to position $P{+}1{+}j$.
+
+\subsection{L1-Tiled 1-Pass \texttt{pred\_carry} DeltaNet Kernel}
+A single $128\times 128$ FP32 head state $S_h$ is 64\,KiB---twice Zen~4's 32\,KiB L1d cache. Naive execution streams
+$S_h$ twice per token (once to compute $\hat{v}_t$ and write decayed $d_t S_{t-1}$, once to apply $+k_t \delta_t^\top$
+and compute $o_t$). We eliminate both inefficiencies on AVX-512 and AVX2:
+\begin{enumerate}
+  \item \textbf{Read-only Pass~1:} On $n_b{=}1$ decode (and $b{=}0$), Pass~1 computes $\hat{v}_t$ via
+        $\mathrm{fmadd}(\mathrm{mul}(S_{i,:}, d_t), k_i, p)$ \emph{without} storing $d_t S_{t-1}$ back to $S_h$,
+        halving state write traffic.
+  \item \textbf{L1-tiled 1-pass \texttt{pred\_carry} fusion:} For every $b{+}1 < n_b$, we precompute
+        $(k_{b+1}, d_{b+1})$ and tile the column dimension $d_v{=}128$ into 32\,KiB L1d-resident strips ($j_0 \in
+        \{0, 64\}$ using 18 ZMMs on AVX-512; $j_0 \in \{0, 16, \dots, 112\}$ using 14 YMMs on AVX2---strictly zero
+        register spills!). Each pass reads $S_h$ once, writes the \emph{un-decayed} $S_{b+1}$, accumulates $o_b$,
+        and simultaneously computes $\hat{v}_{b+1} = (d_{b+1} S_{b+1})^\top k_{b+1}$ into \texttt{pred\_carry}.
+\end{enumerate}
+Crucially, because $S_h$ remains un-decayed $S_{b+1}$ at the end of token $b$, this 1-pass fusion works even when
+verify checkpoints are active (\texttt{s->ckw.n > 0}), halving DeltaNet memory traffic during both prefill and MTP
+verification while remaining 0-ULP bit-exact with $n_b{=}1$.
+
+% ============================================================================
+\section{L3-Resident MTP Drafting \& Vectorized Selection}
+\label{sec:mtp}
+
+Qwen4-35B-A3B embeds an MTP transformer block (\texttt{blk.40}) trained to predict token $t{+}2$ from the hidden state
+$h_{t}$ and embedding $e_{t+1}$. Profiling early MTP runs on Zen~4 revealed two hidden bottlenecks in drafting:
+
+\paragraph{1. Vocabulary-head L3 cache cliff (\texttt{--mtp-vocab 16384}).}
+The full \texttt{Q6\_K} classifier weight ($248{,}320 \times 2048$) occupies $\sim$210\,MB. Even with a default
+32,768-token draft subset, the head is 55.6\,MB---exceeding Zen~4's 32\,MiB L3 cache and forcing DRAM streaming on
+every draft step. Lowering \texttt{--mtp-vocab} to \texttt{16384} shrinks the draft head to \textbf{27.8\,MB}, fitting
+entirely inside L3 (Fig.~\ref{fig:qsa_mtp}b). Because the target model still verifies over the full 248,320 vocabulary,
+restricting the draft vocabulary has \textbf{zero effect on output distribution or exactness}.
+
+\paragraph{2. Vectorized masked-logit selection (\texttt{rq\_spec\_pick}).}
+When \texttt{--mtp-vocab 16384} is active, the remaining $\sim$231,936 logits are filled with \texttt{RQ\_LOGIT\_OFF}
+($-10^{30}$). Previously, computing the adaptive stopping probability $p_1 = 1 / \sum_i e^{l_i - m}$ executed
+248,320 scalar \texttt{expf()} calls per draft step ($\sim$1.1\,ms wasted on underflowing zeros). We replaced this in
+\texttt{src/spec.c} with an AVX-512 / AVX2 scan that finds $m = \max_i l_i$ and skips all lanes with
+$l_i \le m - 88.0$ (since $e^{-88.73} = 0$ in IEEE-754 float32), evaluating \texttt{expf()} only on the tiny sparse
+set of active lanes. Combined with repacking \texttt{blk.40}, \texttt{mtp\_eh\_proj}, and \texttt{mtp\_hc\_head} into
+VNNI/AVX2 tiles, total draft latency fell from 2.60\,ms/step to \textbf{1.24\,ms/step} on AVX-512 (14T) and
+\textbf{1.71\,ms/step} on AVX2 (12T)---a $2.1\times$ drafting speedup.
+
+% ============================================================================
+\section{Chunk-Cached Sparse QSA \& High-Batch MoE Prefill}
+\label{sec:qsa}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.94\textwidth]{figs/fig3_qsa_and_mtp.pdf}
+\caption{(a)~Sparse QSA prefill scaling across batch sizes and ISAs (Zen~4 16-vCPU host, \texttt{UD-IQ4\_XS}):
+chunk-cached BF16 tiles + \texttt{-b 2048} push QSA prefill from 246 to 564\,tok/s on AVX-512 and 90 to 182\,tok/s
+on AVX2. (b)~MTP draft step latency vs.\ classifier footprint relative to Zen~4's 32\,MiB L3 cache.}
+\label{fig:qsa_mtp}
+\end{figure*}
+
+\subsection{Chunk-Cached Sparse QSA Attention}
+Beyond position 2,048, Qwen4's 10 attention layers switch to QSA: a lightweight \texttt{BF16} indexer scores pooled
+4-token pages ($k_{\mathrm{pool}}{=}4$) and selects the top 512 pages (2,048 keys) per query token. When prefilling a
+chunk of $n_b \in [8, 2048]$ tokens, consecutive queries exhibit heavy overlap in their selected KV pages. In prior
+versions, each query token independently dequantized its 512 selected pages from the quantized KV cache
+(\texttt{q8-dot} / \texttt{q4-dot}), causing up to $500\times$ redundant KV dequantization at \texttt{-b 2048}.
+
+We eliminate this redundancy in two stages:
+\begin{enumerate}
+  \item \textbf{Unique-tile deduplication (\texttt{qsa\_idx} epilogue):} Immediately after parallel top-$K$ page
+        selection, a single-threaded epilogue scans the selected page indices across all $n_b$ tokens and builds a
+        compact table of the $n_u$ unique \texttt{ATT\_T=16} tiles touched by the chunk.
+  \item \textbf{Parallel once-per-chunk tile conversion:} All threads convert the $KV \times n_u$ unique tiles
+        \emph{once} into compute-ready layouts:
+        \begin{itemize}
+          \setlength{\itemsep}{1pt}
+          \item \textbf{AVX-512 BF16 (\texttt{q4e\_qsa\_bf16\_block16}):} Converts each unique tile via
+                \texttt{att512\_q\_dot} into interleaved BF16, then computes QK and PV over 4 selected quarters
+                (16 keys) $\times$ 8 GQA query heads using \texttt{vdpbf16ps}. On \texttt{pp4377}, QSA attention
+                dropped from \textbf{260.2\,ms to 90\,ms} ($2.9\times$ faster), with $\mathrm{mean\_KL} = 3.45\times
+                10^{-5}$ and \textbf{100/100 top-1 agreement} vs.\ FP32 (\texttt{-k q8}).
+          \item \textbf{AVX2 \& AVX-512 VNNI (\texttt{q4e\_qsa\_f32\_avx2\_pair4}):} Dequantizes each unique tile once
+                into quarter-contiguous FP32 K tiles ($[4][h_d][4]$, avoiding strided loads across $h_d$) and V tiles
+                ($[16][h_d]$), and executes the exact 8-chunk Split-K merge order of $n_b{=}1$ decode---achieving
+                \textbf{0-ULP bit-exactness} between \texttt{-b 7}, \texttt{-b 512}, and \texttt{-b 2048} on AVX2
+                while doubling QSA prefill throughput (89.9 $\to$ 182.3\,tok/s; Fig.~\ref{fig:qsa_mtp}a).
+        \end{itemize}
+\end{enumerate}
+
+\subsection{Crossing the 256-Expert MoE Ridge Point (\texttt{-b 2048})}
+With $E{=}256$ experts and $K_u{=}8$ active per token, a standard prefill chunk of \texttt{-b 512} dispatches on
+average only $512 \times 8 / 256 = 16$ tokens per expert. At 4.5\,bpw, 16 tokens yield $\sim$58\,OPS/byte---well below
+Zen~4's AVX-512 VNNI compute/bandwidth ridge point ($\sim$95\,OPS/byte)---forcing the CPU to stream $\sim$17.5\,GiB
+of MoE weights from DRAM every 512 tokens. Raising \texttt{RQ\_BATCH\_MAX} from 512 to \textbf{2048} (while keeping
+\texttt{RQ\_BATCH\_DEFAULT = 512} for low-RAM hosts) increases average expert batch size to 64 tokens, cutting MoE
+weight DRAM traffic $4\times$ and lifting Zen~4 long-context QSA prefill to \textbf{564.0\,tok/s} (16T).
+
+\subsection{Barrier Elimination, Fusion \& L1-Tiled \texttt{Q8\_0}}
+Finally, we profiled every phase of \texttt{q4e\_pass} and eliminated $\sim$190 thread barriers per forward pass via
+cross-operator fusion:
+(i)~fusing \texttt{hc\_up + hc\_mix} (removing 16\,MB of \texttt{Sc->hc\_gate} DRAM traffic and 80 barriers/pass),
+(ii)~fusing \texttt{dn\_qkv + dn\_z + dn\_ba} ($-$60 barriers/pass) and \texttt{wq + wk + wv} ($-$10 barriers/pass),
+(iii)~folding \texttt{moe\_qx} gather into the router/top-$K$ epilogue ($-$40 barriers/pass on MTP verify), folding
+\texttt{hc\_lo} pre-quantization into \texttt{hc\_down}, and piggybacking \texttt{sh\_h} pre-quantization onto
+\texttt{dn\_qmode} (\texttt{moe\_dn}: 115.8 $\to$ 92.3\,ms),
+(iv)~adding L2-tiled router GEMMs ($4\times 6$ AVX-512, $2\times 4$ AVX2) with vectorized \texttt{q4e\_expf\_v16}/\texttt{v8}
+softmax and 4-token shared-\texttt{pk} QSA indexing (\texttt{rt+pk}: 112.9 $\to$ 41\,ms), and
+(v)~implementing an L1d-tiled AVX-512 \texttt{Q8\_0} repacked kernel (\texttt{G\_BLK=40} = 23\,KiB in L1d,
+\texttt{T\_BLK=48}, \texttt{NC=12}).
+
+% ============================================================================
+\section{Negative Results \& Microarchitectural Lessons}
+\label{sec:neg}
+
+Two seemingly promising optimizations failed empirical validation and were reverted. We report them because they
+illuminate concrete hardware and model constraints on CPU-hosted MoE--DeltaNet systems.
+
+\paragraph{1. Wide \texttt{NC=16} VNNI Blocking on Double-Pumped Zen~4.}
+Zen~4 executes 512-bit AVX-512 instructions by double-pumping 256-bit execution units while offering 32 architectural
+ZMM registers. Widening our repacked VNNI microkernels from register-resident \texttt{NC=8} to \texttt{NC=16}
+exhausted ZMM registers, forcing auxiliary scale arrays (\texttt{I\_s[16]}) onto the L1d stack. Store-forwarding
+stalls and pointer spills caused a \textbf{25--42\% slowdown} across \texttt{dn\_p}, \texttt{moe\_gu}, \texttt{moe\_dn},
+and \texttt{hc\_up} (total \texttt{nb=512} prefill regressed from 1,037\,ms to 1,223\,ms). Keeping all accumulators
+strictly register-resident (\texttt{NC=8} for 4--6 bit quants, \texttt{NC=12} for \texttt{Q8\_0}) outperformed wider
+tiles decisively.
+
+\paragraph{2. Chunkwise WY DeltaNet vs.\ 256-Expert MoE Routing Stability.}
+To reduce DeltaNet state traffic during long prefill, we implemented an AVX-512 chunkwise WY recurrence ($C{=}64$),
+converting sequential state updates into $4\times 64$ inter-chunk FMA GEMMs plus $O(C^2)$ intra-chunk triangular
+substitutions~\cite{deltanet}. In standalone unit tests, the WY kernel was highly accurate ($\max|\Delta o| \le
+2.2\times 10^{-5}$, $\max|\Delta S| \le 2.3\times 10^{-6}$). Yet on the full 40-layer model, it suffered two fatal
+flaws: (a)~because $C{=}64$ WY performs $\sim 2\times$ the FLOPs of sequential recurrence and Zen~4 was already near
+peak FP32 FMA throughput (779\,GFLOP/s), it saved only \textbf{6\,ms} (0.6\% of a 1,000\,ms \texttt{nb=512} pass);
+and (b)~across 30 DeltaNet + 40 top-8/256 MoE layers, $10^{-5}$ perturbations occasionally flipped the 8th vs.\ 9th
+selected expert, pushing full-model \texttt{-b 63} vs.\ \texttt{-b 64} divergence to $\mathrm{mean\_KL} = 1.39\times
+10^{-2}$ (top-1 agreement 101/107). Removing WY restored \textbf{0.0000e+00 byte-for-byte identity} across
+\texttt{-b 1} through \texttt{-b 2048} at virtually zero speed cost.
+
+% ============================================================================
+\section{Experimental Evaluation}
+\label{sec:eval}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.94\textwidth]{figs/fig1_zen4_head2head.pdf}
+\caption{Head-to-head throughput on the same 16-vCPU AMD EPYC Genoa (Zen~4, 30\,GiB RAM) host for
+\texttt{Qwen4-35B-A3B UD-IQ4\_XS} (\texttt{-k q8-dot}, 128K context). \gw{} \texttt{v0.9} outperforms \ik{} on every
+metric while remaining 100\% bit-exact under MTP speculative decoding.}
+\label{fig:zen4}
+\end{figure*}
+
+\subsection{Experimental Setup}
+We evaluate on two CPU-only Linux x86-64 hosts with warm page cache and greedy decoding (\texttt{-t 0}):
+\begin{itemize}
+  \setlength{\itemsep}{1pt}
+  \item \textbf{Zen~4 AVX-512 (\texttt{devbox3}):} 16-vCPU AMD EPYC Genoa VM (AVX-512 VNNI/VBMI/BF16, 32\,KiB L1d,
+        1\,MiB L2/core, 32\,MiB L3), 30\,GiB RAM, NVMe SSD. Model: \texttt{Qwen4-35B-A3B UD-IQ4\_XS} (19.19\,GiB
+        core + 11.5\,GiB Engram), 128K \texttt{q8-dot} KV cache. We also run the pure AVX2 tier
+        (\texttt{build/portable/gwenedeg-v3}, \texttt{-march=x86-64-v3}, zero AVX-512 instructions) on the same box.
+  \item \textbf{Haswell AVX2 (\texttt{tripster-2}):} Intel Xeon E5-1650~v3 (6C/12T, AVX2+FMA+F16C, 251\,GiB RAM),
+        evaluating \texttt{Q8\_0}, \texttt{Q4T-v1}, native \texttt{Q4T} (\texttt{--all}), and \texttt{ISTA IQ3\_XXS}
+        head-to-head against \ik{} (\texttt{acb18b1}, \texttt{-DGGML\_NATIVE=ON -fa on -rtr 1}).
+\end{itemize}
+
+\subsection{Zen 4 AVX-512 Head-to-Head Results}
+Table~\ref{tab:zen4} and Fig.~\ref{fig:zen4} report our Zen~4 head-to-head measurements. At identical 12-thread
+settings on the exact same \texttt{UD-IQ4\_XS} file, \gw{} \texttt{v0.9} lifts dense prefill from 305.8 to
+\textbf{437.8\,tok/s} ($+43\%$, $1.85\times$ \ik{}), doubles sparse QSA prefill from 246.0 to \textbf{492.2\,tok/s}
+(\texttt{-b 512}) / \textbf{497.4\,tok/s} (\texttt{-b 2048}, $1.34\times$ \ik{}), raises plain decode to
+\textbf{41.2\,tok/s} ($1.15\times$ \ik{}), and accelerates bit-exact 128K MTP3 decode by $+61\%$ to
+\textbf{55.0\,tok/s}. At optimal thread/batch settings on this 16-vCPU VM, \gw{} reaches \textbf{64.0\,tok/s}
+128K MTP3 decode (14T, 78.9\% accept, 1.24\,ms/draft step) and \textbf{564.0\,tok/s} long-context QSA prefill
+(\texttt{pp4800}, 16T, \texttt{-b 2048}).
+
+\begin{table*}[t]
+\centering
+\caption{Zen~4 AVX-512 head-to-head on \texttt{Qwen4-35B-A3B UD-IQ4\_XS} (\texttt{devbox3}, 16-vCPU EPYC Genoa,
+30\,GiB RAM, \texttt{-k q8-dot}, 128K context, MTP \texttt{-G 3 --tau 0.5 --mtp-vocab 16384}). All \gw{} MTP rows are
+100\% bit-exact with plain decoding.}
+\label{tab:zen4}
+\footnotesize
+\setlength{\tabcolsep}{5pt}
+\begin{tabular}{@{}lrrrrrc@{}}
+\toprule
+\textbf{Engine / Configuration} & \textbf{Thr.} & \textbf{\texttt{pp504}} & \textbf{\texttt{pp2400} QSA} & \textbf{\texttt{tg128} plain} & \textbf{\texttt{tg128} 128K MTP} & \textbf{Fits 30\,GiB} \\
+\midrule
+\textbf{\gw{} \texttt{v0.9} AVX-512 (\texttt{--repack})} & 12 & \textbf{437.8} & \textbf{492.2} \textit{(497.4 \texttt{-b 2048})} & \textbf{41.2} & \textbf{55.0} \textit{(78.9\% acc)} & \textbf{Yes} \\
+\textbf{\gw{} \texttt{v0.9} AVX-512 (peak 14T / 16T)} & 14/16 & \textbf{481.5} & \textbf{564.0} \textit{(\texttt{pp4800 -b 2048})} & \textbf{42.7} & \textbf{64.0} \textit{(78.9\% acc)} & \textbf{Yes} \\
+\gw{} \texttt{v0.9} AVX2-only (\texttt{gwenedeg-v3}) & 12 & 184.8 & 174.9 \textit{(\texttt{-b 2048})} & 27.7 & 37.2 \textit{(45.3 code)} & Yes \\
+\gw{} \texttt{v0.6} AVX-512 (\texttt{--repack}, prior) & 12 & 305.8 & 246.0 & 34.2 & 34.2 \textit{(69.3\% acc)} & Yes \\
+\ik{} (\texttt{acb18b1 -fa on -rtr 0}) & 12 & 236.3 & 370.1 & 35.7 & --- & Yes \\
+\ik{} (\texttt{acb18b1 -fa on -rtr 1}) & 12 & --- & --- & --- & --- & OOM-killed \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+On the real-world C coding prompt (\texttt{-m chat -r 0 -n 256}), \gw{} \texttt{v0.9} improves throughput from
+22.3\,tok/s (no-repack default, 12T) to \textbf{38.9\,tok/s} plain (\texttt{--repack}, 12T) and
+\textbf{45.6--53.9\,tok/s} with bit-exact MTP3 ($2.04\text{--}2.42\times$ over no-repack). Under pure AVX2 execution
+(\texttt{gwenedeg-v3}, 12T), the same C coding prompt runs at 33.9\,tok/s plain and \textbf{45.3\,tok/s} MTP3.
+
+\subsection{Haswell AVX2 Quant Sweep \& 32K Long-Context Scaling}
+Table~\ref{tab:haswell} and Fig.~\ref{fig:haswell} confirm that \gw{}'s architecture-specific optimizations generalize
+to older AVX2 hardware without AVX-512. On Haswell (Xeon E5-1650~v3, 6C/12T), \gw{} beats \ik{} across prefill, QSA
+prefill, and decode on both native \qt{} (\texttt{--all}, 0\,ms repack, 13.8\,tok/s plain) and \texttt{ISTA IQ3\_XXS}
+(12.1 plain / 12.7 MTP vs.\ 11.1\,tok/s). On full-precision \texttt{Q8\_0}, prefill stays flat from 512 to 32K context
+(69.9 $\to$ 57.9\,tok/s, $4.2\times$ faster than pre-QSA at 8K), while plain decode stays flat at 8.9--9.3\,tok/s and
+MTP rises to \textbf{14.4\,tok/s} (88.9\% accept) at 32K with exact needle recall.
+
+\begin{table}[t]
+\centering
+\caption{Haswell AVX2 quant \& engine sweep (\texttt{tripster-2}, 6C/12T, 251\,GiB RAM, \texttt{-k q8-dot}).}
+\label{tab:haswell}
+\scriptsize
+\setlength{\tabcolsep}{3.0pt}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+\textbf{Engine / Quant} & \textbf{KL}$^\dagger$ & \textbf{\texttt{pp504}} & \textbf{\texttt{pp2587}} & \textbf{\texttt{tg} pln} & \textbf{\texttt{tg} MTP} \\
+\midrule
+\gw{} \texttt{Q8\_0} (12T) & 0.000 & \textbf{67.0} & \textbf{55.6} & 9.0 & 10.0$^*$ \\
+\gw{} \texttt{Q4T-v1} (12T) & \textbf{0.219} & \textbf{64.1} & \textbf{54.7} & 10.2 & \textbf{12.0} \\
+\gw{} \texttt{Q4T --all} (0\,ms) & --- & 60.9 & 54.0 & \textbf{13.8} & 11.4 \\
+\gw{} \texttt{IQ3\_XXS} (12T) & 0.429 & 58.4 & 52.6 & 12.1 & \textbf{12.7} \\
+\ik{} \texttt{IQ3\_XXS} (6T) & 0.429 & 59.7 & 53.9 & 11.1 & --- \\
+\bottomrule
+\multicolumn{6}{@{}l}{\scriptsize $^\dagger$Beagle KL vs.\ \texttt{Q8\_0}. $^*$Rises to 13.4--14.4\,tok/s at 8K--32K context.}
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.94\textwidth]{figs/fig4_haswell_longctx.pdf}
+\caption{Long-context \texttt{Q8\_0} scaling on Haswell AVX2 (Xeon E5-1650~v3, 12T): both prefill and plain decode
+remain flat from 512 to 32,768 tokens while MTP throughput increases with higher long-context acceptance (up to
+88.9\% at 32K).}
+\label{fig:haswell}
+\end{figure*}
+
+\subsection{Bit-Exactness \& Numerical Verification}
+Table~\ref{tab:exact} summarizes our deterministic verification matrix across both AVX-512 and AVX2 builds. Every
+non-BF16 path achieves \textbf{0-ULP byte-for-byte identity} across batch sizes and speculative modes, and our
+AVX-512 BF16 chunk-cached QSA path achieves $\mathrm{mean\_KL} = 3.45\times 10^{-5}$ with 100/100 top-1 token match
+against FP32 QSA (\texttt{-k q8}) at sparse positions 2,540--2,639.
+
+\begin{table}[t]
+\centering
+\caption{Exactness and kernel verification summary for \gw{} \texttt{v0.9} (\texttt{Qwen4-35B-A3B UD-IQ4\_XS},
+\texttt{--repack -k q8-dot}).}
+\label{tab:exact}
+\scriptsize
+\setlength{\tabcolsep}{3.0pt}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Invariant / Test} & \textbf{ISA} & \textbf{Result} \\
+\midrule
+Logits \texttt{-b 1 == 512 == 2048} & AVX-512 & \textbf{0 bits diff} (150\,MB) \\
+Logits \texttt{-b 1 == 512 == 2048} & AVX2    & \textbf{0 bits diff} (150\,MB) \\
+QSA \texttt{pp2640 -b 7 == 512 == 2048}   & AVX2    & \textbf{Bit-exact} \\
+\texttt{plain == MTP3} (dense/QSA/code) & Both    & \textbf{100\% bit-exact} \\
+BF16 vs.\ FP32 QSA (\texttt{2540..2639}) & AVX-512 & KL $3.45{\times}10^{-5}$, 100/100 \\
+\texttt{q4e-simd-test} (21 + 11 types) & Both  & \textbf{21/21 + 11/11 pass} \\
+Portable (\texttt{v2/v3/v4-vnni/bf16}) & All 4 & \textbf{0 warnings} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ============================================================================
+\section{Related Work \& Discussion}
+\label{sec:related}
+
+\paragraph{CPU LLM Engines.}
+\llcpp{}~\cite{llamacpp} and \ik{}~\cite{ikllama} provide broad model and hardware coverage through the \texttt{ggml}
+graph runtime, with \ik{} pioneering high-speed CPU i-quant repacking (\texttt{-rtr 1}). \gw{} takes the opposite
+point in the design space: a minimal plain-C engine specialized for the Qwen3/3.5/3.8/4 and Inkling families, trading
+arbitrary graph generality for direct cross-op fusion, per-tensor page-cache eviction under tight RAM, and strict
+batch/speculation determinism.
+
+\paragraph{Speculative Decoding \& Linear Attention.}
+Lossless speculative decoding~\cite{leviathan2023} and Multi-Token Prediction~\cite{gloeckle2024,deepseekv3} assume
+cheap rollback of rejected tokens. For linear-attention / state-space hybrids (Mamba, RWKV, Gated
+DeltaNet~\cite{deltanet}), exact rollback requires either full state snapshots or selective recomputation. Our
+\texttt{q4e\_rb} design exploits the asymmetry between DeltaNet's large matrix state (62.9\,MiB) and small per-step
+update inputs (0.47\,MiB) to make bit-exact rollback nearly free on CPUs.
+
+\paragraph{Limitations \& Future Work.}
+\gw{}'s \texttt{Q4T} on-disk format remains experimental (subject to header revision before \texttt{v1.1}). On
+multi-socket NUMA systems, weight pinning and socket-local scratch arenas remain future work; similarly, integrating
+AMX tile instructions on Intel Sapphire/Emerald Rapids could further accelerate \texttt{-b 2048} MoE prefill.
+
+% ============================================================================
+\section{Artifacts \& Reproducibility}
+\label{sec:repro}
+
+\gw{} \texttt{v0.9} (commit \texttt{0379f5d}, MIT License) is open-source at
+\href{https://github.com/j3k0/gwenedeg}{github.com/j3k0/gwenedeg}, with documentation and benchmarks at
+\href{https://fovea.cc/gwenedeg/}{fovea.cc/gwenedeg} and experimental \texttt{Q4T-v1} weights at
+\href{https://huggingface.co/fovea-cc/Qwen4-35B-A3B-Q4T-GGUF}{huggingface.co/fovea-cc/Qwen4-35B-A3B-Q4T-GGUF}.
+Multi-ISA Docker images (\texttt{jeko/gwenedeg:v0.9} and \texttt{jeko/gwenedeg-meta:v0.9}) auto-dispatch at startup:
+{\scriptsize
+\begin{verbatim}
+docker run --rm -p 8080:8080 \
+  -v gwenedeg-models:/models \
+  jeko/gwenedeg:v0.9 serve qwen4-35b-a3b-q4t
+\end{verbatim}}
+\noindent To reproduce Table~\ref{tab:zen4} from source (\texttt{make -j4 gwenedeg}):
+{\scriptsize
+\begin{verbatim}
+OMP_NUM_THREADS=14 ./gwenedeg MODEL \
+  --repack -k q8-dot -c 131072 -b 2048 \
+  -D mtp -G 3 --tau 0.5 --mtp-vocab 16384 \
+  -m generate -t 0 -n 128 -i PROMPT
+\end{verbatim}}
+
+% ============================================================================
+\begin{thebibliography}{9}
+\footnotesize
+\setlength{\itemsep}{2pt}
+
+\bibitem{llamacpp}
+G.~Gerganov et al., \emph{llama.cpp: LLM inference in C/C++}, GitHub repository,
+\url{https://github.com/ggml-org/llama.cpp}, 2023--2026.
+
+\bibitem{ikllama}
+I.~Kawakami (ikawrakow), \emph{ik\_llama.cpp: llama.cpp fork with SOTA quants and improved CPU performance},
+\url{https://github.com/ikawrakow/ik_llama.cpp}, 2024--2026.
+
+\bibitem{leviathan2023}
+Y.~Leviathan, M.~Kalman, and Y.~Matias, ``Fast inference from transformers via speculative decoding,''
+in \emph{Proc.\ ICML}, 2023.
+
+\bibitem{gloeckle2024}
+F.~Gloeckle et al., ``Better \& faster large language models via multi-token prediction,''
+in \emph{Proc.\ ICML}, 2024.
+
+\bibitem{deepseekv3}
+DeepSeek-AI, ``DeepSeek-V3 Technical Report,'' \emph{arXiv:2412.19437}, 2024.
+
+\bibitem{deltanet}
+S.~Yang, B.~Wang, Y.~Zhang, Y.~Shen, and Y.~Kim, ``Gated Delta Networks: Improving Mamba2 with Delta Rule,''
+in \emph{Proc.\ ICLR}, 2025.
+
+\end{thebibliography}
+
+\end{document}

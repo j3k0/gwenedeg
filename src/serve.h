@@ -177,6 +177,7 @@ struct Job {
     // with --admit bound on Qwen3.5 / 3.8, the guesses capped at what one -c job can hold, >= the server's spec_kmax)
     int spec, spec_k, spec_lookup, spec_lmin;
     float spec_tau;
+    char client[64];            // calling agent harness / client label (for /status telemetry)
 
     // output (written by the engine under mu; serve.c reads it under mu)
     void *mu, *cv;              // pthread mutex / condition (engine.c)
@@ -256,6 +257,7 @@ typedef struct {                // --admit bound / chunk, /health (bytes; live: 
 typedef struct {                // live in-flight / queued job progress snapshot for /status
     int id, slot;
     char state[16];             // "prefill", "decode", "queued", "waiting_mem", "parked", "swapped", "yielded"
+    char client[64];            // calling agent harness / client label
     int prompt_total, prompt_cached;
     int prefill_done, prefill_total;
     int gen_done, gen_max;

@@ -21,6 +21,8 @@ class FakeBackend:
         self.closed = False
         self.stop = asyncio.Event()
         self.events = Path(args.events)
+        self.recent: list[dict[str, object]] = []
+        self.seq = 0
 
     def event(self, name: str) -> None:
         with self.events.open("a", encoding="utf-8") as stream:
@@ -37,6 +39,12 @@ class FakeBackend:
             {"status": "shutting down" if self.draining else "ok", "model": self.args.model,
              "running": self.active, "queued": 0},
             status=503 if self.draining else 200,
+        )
+
+    async def status(self, request: web.Request) -> web.Response:
+        return web.json_response(
+            {"engine": "gwenedeg", "mode": "serve", "status": "ok", "boot_id": os.getpid(),
+             "model": {"id": self.args.model}, "recent": self.recent}
         )
 
     async def shutdown(self, request: web.Request) -> web.Response:
@@ -78,6 +86,23 @@ class FakeBackend:
                 await response.write_eof()
                 return response
             await asyncio.sleep(delay)
+            self.seq += 1
+            self.recent.append({
+                "seq": self.seq,
+                "ts": self.seq,
+                "status": 200,
+                "model": self.args.model,
+                "client": request.headers.get("X-Gwenedeg-Client") or request.headers.get("User-Agent", ""),
+                "peer": request.headers.get("X-Forwarded-For", ""),
+                "prompt_n": 10,
+                "cache_n": 0,
+                "gen_n": 5,
+                "pp_tps": 100.0,
+                "tg_tps": 20.0,
+                "mtp_accept_pct": -1.0,
+                "total_s": 0.25,
+                "finish": "stop",
+            })
             return web.json_response({"model": self.args.model, "text": text})
         finally:
             self.active -= 1
@@ -89,6 +114,7 @@ class FakeBackend:
             print("x" * 70000, file=__import__("sys").stderr, flush=True)
         app = web.Application()
         app.router.add_get("/health", self.health)
+        app.router.add_get("/status", self.status)
         app.router.add_post("/shutdown", self.shutdown)
         app.router.add_post("/v1/chat/completions", self.chat)
         app.router.add_post("/v1/messages", self.chat)

@@ -327,6 +327,22 @@ static int read_request(HttpConn *c, HttpReq *r) {
             snprintf(r->auth, sizeof(r->auth), "%s", v);
         } else if (!strcasecmp(p, "x-api-key")) {
             snprintf(r->x_api_key, sizeof(r->x_api_key), "%s", v);
+        } else if (!strcasecmp(p, "User-Agent")) {
+            snprintf(r->user_agent, sizeof(r->user_agent), "%s", v);
+        } else if (!strcasecmp(p, "X-Gwenedeg-Client")) {
+            snprintf(r->client_hdr, sizeof(r->client_hdr), "%s", v);
+        } else if (!strcasecmp(p, "X-Title")) {
+            snprintf(r->title_hdr, sizeof(r->title_hdr), "%s", v);
+        } else if (!strcasecmp(p, "x-app")) {
+            snprintf(r->x_app, sizeof(r->x_app), "%s", v);
+        } else if (!strcasecmp(p, "HTTP-Referer")) {
+            snprintf(r->referer, sizeof(r->referer), "%s", v);
+        } else if (!strcasecmp(p, "Referer")) {
+            if (!r->referer[0]) snprintf(r->referer, sizeof(r->referer), "%s", v);
+        } else if (!strcasecmp(p, "X-Forwarded-For")) {
+            snprintf(r->forwarded_for, sizeof(r->forwarded_for), "%s", v);
+        } else if (!strcasecmp(p, "X-Real-IP")) {
+            if (!r->forwarded_for[0]) snprintf(r->forwarded_for, sizeof(r->forwarded_for), "%s", v);
         }
         p = next;
     }

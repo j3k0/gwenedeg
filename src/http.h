@@ -17,9 +17,15 @@ typedef struct {
     char path[2048];     // without the query string
     int minor;           // HTTP/1.<minor>
     int keep_alive;      // the connection stays open after the response
-    char auth[512];      // Authorization header
-    char x_api_key[512]; // x-api-key header (Anthropic API)
-    char *body;          // Content-Length bytes (NUL-terminated), or NULL
+    char auth[512];          // Authorization header
+    char x_api_key[512];     // x-api-key header (Anthropic API)
+    char user_agent[256];    // User-Agent header
+    char client_hdr[128];    // X-Gwenedeg-Client header
+    char title_hdr[128];     // X-Title header (OpenCode, Cline, Roo Code, Aider, Open WebUI, ...)
+    char x_app[64];          // x-app header (Claude Code sends "cli")
+    char referer[256];       // HTTP-Referer / Referer header
+    char forwarded_for[128]; // X-Forwarded-For / X-Real-IP header
+    char *body;              // Content-Length bytes (NUL-terminated), or NULL
     size_t body_len;
     char peer[64];       // client address
     double t0;           // rq_now() when the request was complete

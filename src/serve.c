@@ -42,13 +42,18 @@ int serve_render(RqModel *m, const Js *body, RqTokens *out, int *thinking, char 
 #include "http.h"
 #include "ui_html.h"
 
-#define RECENT_MAX 12
+#define RECENT_MAX 24
 
 typedef struct {
+    unsigned long long seq;
     long long ts;
     int status, n_prompt, n_cached, n_gen, stream;
     double pp_tps, tg_tps, mtp_accept_pct, total_s;
     char finish[16];
+    char model[128];
+    char client[64];
+    char peer[64];
+    char ua[128];
 } RecentReq;
 
 typedef struct {
@@ -126,6 +131,108 @@ static double process_rss_bytes(void) {
 #endif
 }
 
+static int ci_contains(const char *hay, const char *needle) {
+    if (!hay || !needle || !needle[0]) return 0;
+    size_t nl = strlen(needle);
+    for (const char *p = hay; *p; p++) {
+        size_t i = 0;
+        while (i < nl && p[i]) {
+            unsigned char a = (unsigned char)p[i], b = (unsigned char)needle[i];
+            if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
+            if (b >= 'A' && b <= 'Z') b = (unsigned char)(b - 'A' + 'a');
+            if (a != b) break;
+            i++;
+        }
+        if (i == nl) return 1;
+    }
+    return 0;
+}
+
+static void effective_peer(const HttpReq *r, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    if (!r) return;
+    if (r->forwarded_for[0]) {
+        const char *p = r->forwarded_for;
+        while (*p == ' ' || *p == '\t') p++;
+        const char *comma = strchr(p, ',');
+        size_t len = comma ? (size_t)(comma - p) : strlen(p);
+        while (len > 0 && (p[len - 1] == ' ' || p[len - 1] == '\t')) len--;
+        if (len > 0) {
+            if (len >= cap) len = cap - 1;
+            memcpy(out, p, len);
+            out[len] = 0;
+            return;
+        }
+    }
+    snprintf(out, cap, "%s", r->peer);
+}
+
+static void detect_client(const HttpReq *r, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = 0;
+    if (!r) return;
+    if (r->client_hdr[0]) {
+        snprintf(out, cap, "%s", r->client_hdr);
+        return;
+    }
+    if (r->title_hdr[0]) {
+        snprintf(out, cap, "%s", r->title_hdr);
+        return;
+    }
+    const char *ua = r->user_agent;
+    const char *ref = r->referer;
+    const char *label = NULL;
+    if (ci_contains(ua, "claude-cli") ||
+        (!strcasecmp(r->x_app, "cli") && (ci_contains(ua, "anthropic") || ci_contains(r->path, "/messages"))))
+        label = "Claude Code";
+    else if (ci_contains(ua, "opencode") || ci_contains(ref, "opencode")) label = "OpenCode";
+    else if (ci_contains(ua, "pi-coding-agent") || ci_contains(ua, "pi-agent") || ci_contains(ua, "pi-ai")) label = "Pi";
+    else if (ci_contains(ua, "aider") || ci_contains(ref, "aider.chat")) label = "Aider";
+    else if (ci_contains(ua, "codex_cli") || ci_contains(ua, "codex/")) label = "Codex CLI";
+    else if (ci_contains(ua, "roo-code") || ci_contains(ua, "roocode") || ci_contains(ref, "roocode")) label = "Roo Code";
+    else if (ci_contains(ua, "cline") || ci_contains(ref, "cline.bot")) label = "Cline";
+    else if (ci_contains(ua, "kilocode") || ci_contains(ref, "kilocode")) label = "Kilo Code";
+    else if (ci_contains(ua, "cursor")) label = "Cursor";
+    else if (ci_contains(ua, "continue")) label = "Continue";
+    else if (ci_contains(ua, "zed/")) label = "Zed";
+    else if (ci_contains(ua, "open-webui") || ci_contains(ua, "openwebui") || ci_contains(ref, "openwebui")) label = "Open WebUI";
+    else if (ci_contains(ua, "litellm")) label = "LiteLLM";
+    else if (ci_contains(ua, "multica")) label = "Multica";
+    else if (ci_contains(ua, "hermes")) label = "Hermes";
+    else if (ci_contains(ua, "openclaw")) label = "OpenClaw";
+    else if (ci_contains(ua, "langchain")) label = "LangChain";
+    else if (ci_contains(ua, "ai-sdk")) label = "Vercel AI SDK";
+    else if (ci_contains(ua, "anthropic/js") || ci_contains(ua, "anthropic-typescript")) label = "Anthropic JS";
+    else if (ci_contains(ua, "anthropic/python") || ci_contains(ua, "anthropic-python")) label = "Anthropic Python";
+    else if (ci_contains(ua, "openai/python") || ci_contains(ua, "asyncopenai/python")) label = "OpenAI Python";
+    else if (ci_contains(ua, "openai/js") || ci_contains(ua, "openai/node")) label = "OpenAI JS";
+    else if (ci_contains(ua, "curl/")) label = "curl";
+    else if (ci_contains(ua, "httpie/")) label = "HTTPie";
+    else if (ci_contains(ua, "python-httpx")) label = "httpx";
+    else if (ci_contains(ua, "python-requests")) label = "requests";
+    else if (ci_contains(ua, "aiohttp")) label = "aiohttp";
+    else if (ci_contains(ua, "go-http-client")) label = "Go HTTP";
+    else if (ci_contains(ua, "undici") || ci_contains(ua, "node/")) label = "Node.js";
+    else if (ci_contains(ua, "mozilla/5.0")) label = "Browser";
+    if (label) {
+        snprintf(out, cap, "%s", label);
+        return;
+    }
+    if (ua[0]) {
+        const char *p = ua;
+        while (*p == ' ' || *p == '\t') p++;
+        size_t n = strcspn(p, " \t;");
+        if (n > 0) {
+            if (n >= cap) n = cap - 1;
+            memcpy(out, p, n);
+            out[n] = 0;
+            return;
+        }
+    }
+    effective_peer(r, out, cap);
+}
+
 static void record_job_stats(App *a, const HttpReq *r, const Job *j, int status, int stream, const char *finish) {
     int p_new = j->n_prompt > j->n_cached ? j->n_prompt - j->n_cached : 0;
     double pre = j->t_first > 0 ? j->t_first - j->t_start : 0.0;
@@ -153,6 +260,7 @@ static void record_job_stats(App *a, const HttpReq *r, const Job *j, int status,
     if (pp_tps > 0.0) a->last_pp_tps = pp_tps;
     if (tg_tps > 0.0) a->last_tg_tps = tg_tps;
     RecentReq *slot = &a->recent[a->recent_head];
+    slot->seq = a->req_total;
     slot->ts = (long long)time(NULL);
     slot->status = status;
     slot->n_prompt = j->n_prompt;
@@ -164,6 +272,11 @@ static void record_job_stats(App *a, const HttpReq *r, const Job *j, int status,
     slot->mtp_accept_pct = mtp_pct;
     slot->total_s = total_s > 0.0 ? total_s : 0.0;
     snprintf(slot->finish, sizeof(slot->finish), "%s", finish ? finish : "");
+    snprintf(slot->model, sizeof(slot->model), "%s", a->model_id);
+    if (j->client[0]) snprintf(slot->client, sizeof(slot->client), "%s", j->client);
+    else detect_client(r, slot->client, sizeof(slot->client));
+    effective_peer(r, slot->peer, sizeof(slot->peer));
+    snprintf(slot->ua, sizeof(slot->ua), "%s", r ? r->user_agent : "");
     a->recent_head = (a->recent_head + 1) % RECENT_MAX;
     if (a->recent_n < RECENT_MAX) a->recent_n++;
     pthread_mutex_unlock(&a->mu);
@@ -325,8 +438,8 @@ static void get_status(App *a, HttpConn *c, HttpReq *r) {
     int st = http_shutting_down() || draining ? 503 : 200;
 
     JBuf b = { 0 };
-    jb_printf(&b, "{\"engine\": \"gwenedeg\", \"mode\": \"serve\", \"status\": \"%s\", \"uptime_s\": %.1f, \"isa\": ",
-              st == 200 ? "ok" : "shutting down", rq_now() - a->t_boot);
+    jb_printf(&b, "{\"engine\": \"gwenedeg\", \"mode\": \"serve\", \"status\": \"%s\", \"boot_id\": %lld, \"uptime_s\": %.1f, \"isa\": ",
+              st == 200 ? "ok" : "shutting down", a->created, rq_now() - a->t_boot);
     jb_strz(&b, gwenedeg_isa_name());
     jb_printf(&b, ", \"threads\": %d, \"model\": {\"id\": ", rq_threads());
     jb_strz(&b, a->model_id);
@@ -360,9 +473,17 @@ static void get_status(App *a, HttpConn *c, HttpReq *r) {
     jb_cstr(&b, ", \"recent\": [");
     for (int i = 0; i < rec_n; i++) {
         if (i) jb_cstr(&b, ", ");
-        jb_printf(&b, "{\"ts\": %lld, \"status\": %d, \"prompt_n\": %d, \"cache_n\": %d, \"gen_n\": %d, \"stream\": %s, "
+        jb_printf(&b, "{\"seq\": %llu, \"ts\": %lld, \"status\": %d, \"model\": ", rec[i].seq, rec[i].ts, rec[i].status);
+        jb_strz(&b, rec[i].model);
+        jb_cstr(&b, ", \"client\": ");
+        jb_strz(&b, rec[i].client);
+        jb_cstr(&b, ", \"peer\": ");
+        jb_strz(&b, rec[i].peer);
+        jb_cstr(&b, ", \"ua\": ");
+        jb_strz(&b, rec[i].ua);
+        jb_printf(&b, ", \"prompt_n\": %d, \"cache_n\": %d, \"gen_n\": %d, \"stream\": %s, "
                       "\"pp_tps\": %.2f, \"tg_tps\": %.2f, \"mtp_accept_pct\": %.1f, \"total_s\": %.3f, \"finish\": ",
-                  rec[i].ts, rec[i].status, rec[i].n_prompt, rec[i].n_cached, rec[i].n_gen, rec[i].stream ? "true" : "false",
+                  rec[i].n_prompt, rec[i].n_cached, rec[i].n_gen, rec[i].stream ? "true" : "false",
                   rec[i].pp_tps, rec[i].tg_tps, rec[i].mtp_accept_pct, rec[i].total_s);
         jb_strz(&b, rec[i].finish);
         jb_cstr(&b, "}");
@@ -385,6 +506,10 @@ static void get_status(App *a, HttpConn *c, HttpReq *r) {
         if (i) jb_cstr(&b, ", ");
         jb_printf(&b, "{\"id\": %d, \"slot\": %d, \"state\": ", s->id, s->slot);
         jb_strz(&b, s->state);
+        jb_cstr(&b, ", \"model\": ");
+        jb_strz(&b, a->model_id);
+        jb_cstr(&b, ", \"client\": ");
+        jb_strz(&b, s->client);
         jb_printf(&b, ", \"prompt_total\": %d, \"prompt_cached\": %d, \"prefill_done\": %d, \"prefill_total\": %d, "
                       "\"prefill_pct\": %.1f, \"prefill_tps\": %.2f, \"eta_s\": %.1f, "
                       "\"gen_done\": %d, \"gen_max\": %d, \"decode_tps\": %.2f, \"mtp_accept_pct\": %.1f, "
@@ -1253,6 +1378,7 @@ static void post_chat_run(App *a, HttpConn *c, HttpReq *r) {
         job_release(j);
         return;
     }
+    detect_client(r, j->client, sizeof(j->client));
     int q = engine_submit(a->eng, j);
     if (q) {
         char msg[200];
@@ -1995,6 +2121,7 @@ static void post_messages_run(App *a, HttpConn *c, HttpReq *r, int count_only) {
         job_release(j);
         return;
     }
+    detect_client(r, j->client, sizeof(j->client));
     int q = engine_submit(a->eng, j);
     if (q) {
         char msg[200];

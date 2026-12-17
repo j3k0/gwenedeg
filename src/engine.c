@@ -2408,6 +2408,7 @@ static void jobs_publish(Engine *e) {
         const char *st = r->swap ? "swapped" : r->park ? "parked" : r->yld ? "yielded"
                        : r->phase == R_PREFILL ? "prefill" : "decode";
         snprintf(s->state, sizeof(s->state), "%s", st);
+        snprintf(s->client, sizeof(s->client), "%s", j->client);
         s->prompt_total = j->prompt.n;
         s->prompt_cached = j->n_cached;
         int ptot = j->prompt.n > j->n_cached ? j->prompt.n - j->n_cached : 0;
@@ -2435,6 +2436,7 @@ static void jobs_publish(Engine *e) {
         s->id = 0;
         s->slot = -1;
         snprintf(s->state, sizeof(s->state), "%s", j == e->mwj ? "waiting_mem" : "queued");
+        snprintf(s->client, sizeof(s->client), "%s", j->client);
         s->prompt_total = j->prompt.n;
         s->prefill_total = j->prompt.n;
         s->gen_max = j->max_new;
@@ -4060,6 +4062,7 @@ int engine_submit(Engine *e, Job *j) {
             memset(s, 0, sizeof(*s));
             s->slot = -1;
             snprintf(s->state, sizeof(s->state), "queued");
+            snprintf(s->client, sizeof(s->client), "%s", j->client);
             s->prompt_total = j->prompt.n;
             s->prefill_total = j->prompt.n;
             s->gen_max = j->max_new;

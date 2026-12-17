@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import hmac
 import json
 import logging
@@ -51,6 +52,8 @@ class MetaApplication:
     def __init__(self, supervisor: ModelSupervisor, *, api_key: str | None = None) -> None:
         self.supervisor = supervisor
         self.api_key = api_key
+        self._recent: deque[dict[str, Any]] = deque(maxlen=30)
+        self._seen_recent: set[tuple[Any, ...]] = set()
         self.app = web.Application(client_max_size=supervisor.config.client_max_size)
         self.app.router.add_get("/", self.ui)
         self.app.router.add_get("/index.html", self.ui)
@@ -112,6 +115,8 @@ class MetaApplication:
                         backend_status = await resp.json()
             except Exception:
                 backend_status = None
+        if isinstance(backend_status, dict):
+            self._merge_recent(url or "", backend_status)
         payload: dict[str, Any] = {
             "engine": "gwenedeg-meta",
             "mode": "meta",
@@ -131,9 +136,38 @@ class MetaApplication:
                 }
                 for model in self.supervisor.models.values()
             ],
+            "recent": list(self._recent),
             "backend": backend_status,
         }
         return web.json_response(payload, headers={"Cache-Control": "no-store"})
+
+    def _merge_recent(self, backend_url: str, backend_status: dict[str, Any]) -> None:
+        items = backend_status.get("recent")
+        if not isinstance(items, list):
+            return
+        boot_id = backend_status.get("boot_id", 0)
+        model_id = None
+        model_obj = backend_status.get("model")
+        if isinstance(model_obj, dict):
+            model_id = model_obj.get("id")
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            seq = item.get("seq")
+            if seq is not None:
+                key: tuple[Any, ...] = (backend_url, boot_id, seq)
+            else:
+                key = (backend_url, item.get("ts"), item.get("prompt_n"), item.get("gen_n"), item.get("total_s"))
+            if key in self._seen_recent:
+                continue
+            self._seen_recent.add(key)
+            if len(self._seen_recent) > 200:
+                self._seen_recent.clear()
+                self._seen_recent.add(key)
+            rec = dict(item)
+            if not rec.get("model") and model_id:
+                rec["model"] = model_id
+            self._recent.append(rec)
 
     @staticmethod
     def _model_object(model: ModelConfig) -> dict[str, Any]:
@@ -247,6 +281,16 @@ class MetaApplication:
         headers = response_headers(request.headers)
         headers.pop(hdrs.HOST, None)
         headers.pop(hdrs.CONTENT_LENGTH, None)
+        if request.remote:
+            existing_xff = next((v for k, v in headers.items() if k.lower() == "x-forwarded-for"), None)
+            if existing_xff:
+                if request.remote not in [p.strip() for p in existing_xff.split(",")]:
+                    for k in list(headers):
+                        if k.lower() == "x-forwarded-for":
+                            del headers[k]
+                    headers["X-Forwarded-For"] = f"{existing_xff}, {request.remote}"
+            else:
+                headers["X-Forwarded-For"] = request.remote
         session = self.supervisor.backend_session()
         upstream = await session.request(request.method, base_url + request.path, data=body, headers=headers)
         try:

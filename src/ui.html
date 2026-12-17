@@ -552,13 +552,13 @@ Key facts about Gwenedeg:
         <table>
           <thead>
             <tr>
-              <th>Time</th><th>Status</th><th class="num">Prompt</th><th class="num">Cached</th>
+              <th>Time</th><th>Model</th><th>Client</th><th>Status</th><th class="num">Prompt</th><th class="num">Cached</th>
               <th class="num">Gen</th><th class="num">Prefill</th><th class="num">Decode</th>
               <th class="num">MTP</th><th class="num">Total</th><th>Finish</th>
             </tr>
           </thead>
           <tbody id="recent-body">
-            <tr><td colspan="10" style="color:var(--dim);text-align:center;padding:18px">No requests recorded yet. Send a message in Playground or call /v1/chat/completions.</td></tr>
+            <tr><td colspan="12" style="color:var(--dim);text-align:center;padding:18px">No requests recorded yet. Send a message in Playground or call /v1/chat/completions.</td></tr>
           </tbody>
         </table>
       </div>
@@ -602,6 +602,8 @@ Key facts about Gwenedeg:
     lastCtxMax: 0,
     pollTimer: null,
     authRequired: false,
+    autoScroll: true,
+    lastScrollTop: 0,
   };
 
   function esc(s) {
@@ -634,8 +636,8 @@ Key facts about Gwenedeg:
     return h;
   }
 
-  function renderMarkdown(text) {
-    if (!text) return "";
+  function renderMarkdownBlocks(text) {
+    if (!text) return [];
     const blocks = [];
     let src = String(text).replace(/```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
       const idx = blocks.length;
@@ -645,28 +647,49 @@ Key facts about Gwenedeg:
         `<button class="code-copy" data-copy="${encodeURIComponent(cleanCode)}">Copy</button></div>` +
         `<pre><code>${esc(cleanCode)}</code></pre></div>`
       );
-      return `\x00BLOCK${idx}\x00`;
+      return `\n\n\x00BLOCK${idx}\x00\n\n`;
     });
 
-    const parts = src.split(/\n{2,}/).map((para) => {
+    const out = [];
+    for (const para of src.split(/\n{2,}/)) {
       const trimmed = para.trim();
-      if (!trimmed) return "";
-      if (/^\x00BLOCK\d+\x00$/.test(trimmed)) return trimmed;
+      if (!trimmed) continue;
+      const m = trimmed.match(/^\x00BLOCK(\d+)\x00$/);
+      if (m) { out.push(blocks[Number(m[1])]); continue; }
       const lines = trimmed.split("\n");
+      let html;
       if (lines.every((l) => /^\s*[-*]\s+/.test(l))) {
         const items = lines.map((l) => `<li>${inlineFmt(l.replace(/^\s*[-*]\s+/, ""))}</li>`).join("");
-        return `<ul>${items}</ul>`;
-      }
-      if (lines.every((l) => /^\s*\d+\.\s+/.test(l))) {
+        html = `<ul>${items}</ul>`;
+      } else if (lines.every((l) => /^\s*\d+\.\s+/.test(l))) {
         const items = lines.map((l) => `<li>${inlineFmt(l.replace(/^\s*\d+\.\s+/, ""))}</li>`).join("");
-        return `<ol>${items}</ol>`;
+        html = `<ol>${items}</ol>`;
+      } else {
+        html = `<p>${lines.map(inlineFmt).join("<br>")}</p>`;
       }
-      return `<p>${lines.map(inlineFmt).join("<br>")}</p>`;
-    });
+      out.push(html.replace(/\x00BLOCK(\d+)\x00/g, (_, i) => blocks[Number(i)]));
+    }
+    return out;
+  }
 
-    let html = parts.join("");
-    blocks.forEach((b, idx) => { html = html.replace(`\x00BLOCK${idx}\x00`, b); });
-    return html;
+  function patchBlocks(container, cache, blocks) {
+    const tpl = document.createElement("template");
+    for (let i = 0; i < blocks.length; i++) {
+      if (cache[i] === blocks[i]) continue;
+      tpl.innerHTML = blocks[i];
+      const node = tpl.content.firstElementChild;
+      if (!node) continue;
+      if (i < container.children.length) {
+        container.replaceChild(node, container.children[i]);
+      } else {
+        container.appendChild(node);
+      }
+      cache[i] = blocks[i];
+    }
+    while (container.children.length > blocks.length) {
+      container.removeChild(container.lastElementChild);
+    }
+    cache.length = blocks.length;
   }
 
   function inlineFmt(line) {
@@ -778,6 +801,8 @@ Key facts about Gwenedeg:
       const label = isPre ? "PREFILLING" : isDec ? "DECODING" : st.toUpperCase().replace("_", " ");
       const slotTag = j.slot >= 0 ? `<span class="meta-tag">slot ${j.slot}</span>` : "";
       const idTag = j.id > 0 ? `<span class="meta-tag">#${j.id}</span>` : "";
+      const clientTag = j.client ? `<span class="meta-tag cy">${esc(j.client)}</span>` : "";
+      const modelTag = j.model ? `<span class="meta-tag">${esc(j.model)}</span>` : "";
 
       let barCls = "queued", barPct = 0, statsHtml = "";
       if (isPre) {
@@ -807,7 +832,7 @@ Key facts about Gwenedeg:
       }
       return `<div class="job-row">
         <div class="job-top">
-          <div class="job-left"><span class="pill ${pillCls}"><span class="dot"></span>${esc(label)}</span>${idTag}${slotTag}</div>
+          <div class="job-left"><span class="pill ${pillCls}"><span class="dot"></span>${esc(label)}</span>${clientTag}${modelTag}${idTag}${slotTag}</div>
           <div class="job-stats">${statsHtml}</div>
         </div>
         <div class="job-bar"><div class="job-bar-fill ${barCls}" style="width:${barPct.toFixed(1)}%"></div></div>
@@ -940,7 +965,8 @@ Key facts about Gwenedeg:
     $("kpi-uptime").textContent = active ? `up ${fmtUptime(active.uptime_s)}` : `up --`;
 
     // Sparkline from recent decode speeds
-    const recent = (active && Array.isArray(active.recent)) ? active.recent : [];
+    const backendRecent = (active && Array.isArray(active.recent)) ? active.recent : [];
+    const recent = (isMeta && Array.isArray(d.recent) && d.recent.length > 0) ? d.recent : backendRecent;
     const tgSeries = recent.filter((r) => r.tg_tps > 0).map((r) => r.tg_tps);
     renderSparkline($("spark-tg"), tgSeries, "#10b981");
 
@@ -1050,13 +1076,21 @@ Key facts about Gwenedeg:
     // Recent completions
     $("recent-count").textContent = `${recent.length} recorded`;
     if (recent.length === 0) {
-      $("recent-body").innerHTML = `<tr><td colspan="10" style="color:var(--dim);text-align:center;padding:18px">No requests recorded yet.</td></tr>`;
+      $("recent-body").innerHTML = `<tr><td colspan="12" style="color:var(--dim);text-align:center;padding:18px">No requests recorded yet.</td></tr>`;
     } else {
       $("recent-body").innerHTML = [...recent].reverse().map((r) => {
         const t = r.ts ? new Date(r.ts * 1000).toLocaleTimeString() : "--";
         const stCls = r.status === 200 ? "color:#6ee7b7" : "color:#fda4af";
+        const modName = r.model || (model && model.id) || "--";
+        const cliName = r.client || r.peer || "--";
+        const cliTipParts = [];
+        if (r.peer) cliTipParts.push(r.peer);
+        if (r.ua) cliTipParts.push(r.ua);
+        const cliTitle = cliTipParts.length ? ` title="${esc(cliTipParts.join(" · "))}"` : "";
         return `<tr>
           <td>${esc(t)}</td>
+          <td>${esc(modName)}</td>
+          <td${cliTitle}><span class="meta-tag cy">${esc(cliName)}</span></td>
           <td style="${stCls}">${r.status}</td>
           <td class="num">${r.prompt_n}</td>
           <td class="num">${r.cache_n}</td>
@@ -1097,6 +1131,10 @@ Key facts about Gwenedeg:
     ).join("");
   }
 
+  function isNearBottom(el, threshold = 48) {
+    return (el.scrollHeight - el.scrollTop - el.clientHeight) <= threshold;
+  }
+
   function addMessageEl(role) {
     const empty = $("empty-state");
     if (empty) empty.style.display = "none";
@@ -1109,9 +1147,11 @@ Key facts about Gwenedeg:
     return wrap;
   }
 
-  function scrollChat() {
+  function scrollChat(force = false) {
+    if (!force && !state.autoScroll) return;
     const el = $("chat-log");
     el.scrollTop = el.scrollHeight;
+    state.lastScrollTop = el.scrollTop;
   }
 
   async function sendMessage(overrideText) {
@@ -1121,6 +1161,7 @@ Key facts about Gwenedeg:
     if (!text) return;
     input.value = "";
     input.style.height = "auto";
+    state.autoScroll = true;
 
     state.messages.push({ role: "user", content: text });
     const uEl = addMessageEl("user");
@@ -1129,7 +1170,18 @@ Key facts about Gwenedeg:
     const aEl = addMessageEl("assistant");
     const bubble = aEl.querySelector(".bubble");
     const metaEl = aEl.querySelector(".msg-meta");
-    bubble.innerHTML = `<span style="color:var(--muted);font-family:var(--mono);font-size:12.5px">prefilling...</span>`;
+    const placeholderEl = document.createElement("span");
+    placeholderEl.style.cssText = "color:var(--muted);font-family:var(--mono);font-size:12.5px";
+    placeholderEl.textContent = "prefilling...";
+    bubble.appendChild(placeholderEl);
+
+    // Persistent DOM nodes so scrolling, selection & <details> toggle state are never reset while streaming
+    let thinkDetails = null, thinkLabel = null, thinkBody = null, thinkTextNode = null;
+    let thinkUserToggled = false, thinkAutoCollapsed = false, thinkAutoScroll = true, thinkLastScrollTop = 0;
+    const answerEl = document.createElement("div");
+    answerEl.className = "answer-body";
+    const answerBlocks = [];
+    bubble.appendChild(answerEl);
 
     const reqMsgs = [];
     const sys = $("ctrl-sys").value.trim();
@@ -1160,25 +1212,75 @@ Key facts about Gwenedeg:
 
     let content = "", reasoning = "", usage = null, timings = null;
     let firstTokAt = 0, tokChunks = 0;
+    let lastRenderedContent = "", lastRenderedReasoning = "";
+    let rafId = 0;
     const tStart = performance.now();
 
     function paintAssistant(isDone) {
-      let html = "";
-      if (reasoning) {
-        const openAttr = (!content && !isDone) ? " open" : "";
-        const label = (!content && !isDone) ? "Reasoning (streaming...)" : `Reasoning (${reasoning.length} chars)`;
-        html += `<details class="think"${openAttr}><summary><span>${label}</span><span>toggle</span></summary><div class="think-body">${esc(reasoning)}</div></details>`;
+      if (reasoning || content || isDone) {
+        placeholderEl.style.display = "none";
       }
-      if (content) html += renderMarkdown(content);
-      else if (!reasoning && !isDone) html += `<span style="color:var(--muted);font-family:var(--mono);font-size:12.5px">prefilling...</span>`;
-      bubble.innerHTML = html || `<span style="color:var(--dim)">(empty response)</span>`;
+      if (reasoning) {
+        if (!thinkDetails) {
+          thinkDetails = document.createElement("details");
+          thinkDetails.className = "think";
+          thinkDetails.open = true;
+          const summary = document.createElement("summary");
+          thinkLabel = document.createElement("span");
+          const tog = document.createElement("span");
+          tog.textContent = "toggle";
+          summary.appendChild(thinkLabel);
+          summary.appendChild(tog);
+          summary.addEventListener("click", () => { thinkUserToggled = true; });
+          thinkBody = document.createElement("div");
+          thinkBody.className = "think-body";
+          thinkTextNode = document.createTextNode("");
+          thinkBody.appendChild(thinkTextNode);
+          thinkBody.addEventListener("scroll", () => {
+            const st = thinkBody.scrollTop;
+            if (st < thinkLastScrollTop) thinkAutoScroll = false;
+            else if (isNearBottom(thinkBody, 16)) thinkAutoScroll = true;
+            thinkLastScrollTop = st;
+          }, { passive: true });
+          thinkDetails.appendChild(summary);
+          thinkDetails.appendChild(thinkBody);
+          bubble.insertBefore(thinkDetails, answerEl);
+        }
+        thinkLabel.textContent = (!content && !isDone) ? "Reasoning (streaming...)" : `Reasoning (${reasoning.length} chars)`;
+        if (reasoning.length > lastRenderedReasoning.length) {
+          thinkTextNode.appendData(reasoning.slice(lastRenderedReasoning.length));
+          lastRenderedReasoning = reasoning;
+          if (thinkAutoScroll && thinkDetails.open) {
+            thinkBody.scrollTop = thinkBody.scrollHeight;
+            thinkLastScrollTop = thinkBody.scrollTop;
+          }
+        }
+        if ((content || isDone) && !thinkAutoCollapsed && !thinkUserToggled) {
+          thinkDetails.open = false;
+          thinkAutoCollapsed = true;
+        }
+      }
+      if (content !== lastRenderedContent) {
+        patchBlocks(answerEl, answerBlocks, renderMarkdownBlocks(content));
+        lastRenderedContent = content;
+      } else if (isDone && !reasoning && !content) {
+        answerEl.innerHTML = `<span style="color:var(--dim)">(empty response)</span>`;
+      }
       scrollChat();
+    }
+
+    function schedulePaint() {
+      if (rafId) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = 0;
+        paintAssistant(false);
+      });
     }
 
     try {
       const res = await fetch("/v1/chat/completions", {
         method: "POST",
-        headers: authHeaders({ "Content-Type": "application/json" }),
+        headers: authHeaders({ "Content-Type": "application/json", "X-Gwenedeg-Client": "Playground" }),
         body: JSON.stringify(payload),
         signal: state.abortCtrl.signal,
       });
@@ -1226,11 +1328,12 @@ Key facts about Gwenedeg:
                 $("live-stream-tps").textContent = `${estTps.toFixed(1)} tok/s`;
                 $("kpi-tg").textContent = estTps.toFixed(1);
               }
-              paintAssistant(false);
+              schedulePaint();
             }
           }
         }
       }
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
       paintAssistant(true);
       if (content) state.messages.push({ role: "assistant", content });
 
@@ -1264,6 +1367,7 @@ Key facts about Gwenedeg:
         metaEl.style.display = "flex";
       }
     } catch (e) {
+      if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
       if (e.name === "AbortError") {
         paintAssistant(true);
         if (content) state.messages.push({ role: "assistant", content });
@@ -1328,6 +1432,14 @@ Key facts about Gwenedeg:
   $("ctrl-temp").addEventListener("input", (e) => { $("val-temp").textContent = e.target.value; });
   $("ctrl-topp").addEventListener("input", (e) => { $("val-topp").textContent = e.target.value; });
   $("ctrl-maxtok").addEventListener("input", (e) => { $("val-maxtok").textContent = e.target.value; });
+
+  $("chat-log").addEventListener("scroll", () => {
+    const el = $("chat-log");
+    const st = el.scrollTop;
+    if (st < state.lastScrollTop) state.autoScroll = false;
+    else if (isNearBottom(el, 16)) state.autoScroll = true;
+    state.lastScrollTop = st;
+  }, { passive: true });
 
   $("btn-send").addEventListener("click", () => sendMessage());
   $("btn-stop").addEventListener("click", () => { if (state.abortCtrl) state.abortCtrl.abort(); });

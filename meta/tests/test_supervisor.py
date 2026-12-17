@@ -355,6 +355,36 @@ class SupervisorIntegrationTest(unittest.IsolatedAsyncioTestCase):
         async with self.client.get(self.base_url + "/health") as response:
             self.assertEqual((await response.json())["backend_state"], "idle")
 
+    async def test_status_preserves_recent_across_model_switches_and_forwards_ip(self) -> None:
+        await self.start_service()
+        assert self.client
+        async with self.client.post(
+            self.base_url + "/v1/chat/completions",
+            json={"model": "alpha", "text": "one"},
+            headers={"X-Gwenedeg-Client": "Playground"},
+        ) as resp:
+            self.assertEqual(resp.status, 200)
+        async with self.client.get(self.base_url + "/status") as resp:
+            self.assertEqual(resp.status, 200)
+            st1 = await resp.json()
+        self.assertEqual(len(st1["recent"]), 1)
+        self.assertEqual(st1["recent"][0]["model"], "alpha")
+        self.assertEqual(st1["recent"][0]["client"], "Playground")
+        self.assertEqual(st1["recent"][0]["peer"], "127.0.0.1")
+
+        # Switch to beta and verify alpha's recent entry is preserved alongside beta's
+        async with self.client.post(
+            self.base_url + "/v1/chat/completions",
+            json={"model": "beta", "text": "two"},
+            headers={"User-Agent": "claude-cli/2.1.0"},
+        ) as resp:
+            self.assertEqual(resp.status, 200)
+        async with self.client.get(self.base_url + "/status") as resp:
+            self.assertEqual(resp.status, 200)
+            st2 = await resp.json()
+        self.assertEqual([r["model"] for r in st2["recent"]], ["alpha", "beta"])
+        self.assertEqual([r["client"] for r in st2["recent"]], ["Playground", "claude-cli/2.1.0"])
+
 
 if __name__ == "__main__":
     unittest.main()

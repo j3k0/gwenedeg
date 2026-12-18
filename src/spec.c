@@ -360,7 +360,7 @@ static int mtp_init(Mtp *x, RqCtx *dc, RqSeq *ms, int hrows, int rrows, RqSpecSt
 // the h rule and the view's bookkeeping, public for a caller that batches the view's rows itself (gwenedeg serve: gwenedeg.h)
 int rq_mtp_hin(const RqSeq *view, const float *H, int h0, int hn, int n, float *hin) {
     // rows q = len .. len + n - 1: h_{q-1} from H, else the kept one (hprev at hpos), else zeros (row 0: exact)
-    if (!view || !view->m->mtp_of || n < 0) return RQ_ERR_ARG;
+    if (!view || !view->m->is_mtp_model || n < 0) return RQ_ERR_ARG;
     int dim = view->m->hdim, approx = 0;
     size_t D = (size_t)dim * sizeof(float);
     if (!H) hn = 0;
@@ -378,11 +378,11 @@ int rq_mtp_hin(const RqSeq *view, const float *H, int h0, int hn, int n, float *
 }
 
 void rq_mtp_final(RqSeq *view, int len0) {
-    if (view && view->m->mtp_of && view->hvalid == len0) view->hvalid = view->len;
+    if (view && view->m->is_mtp_model && view->hvalid == len0) view->hvalid = view->len;
 }
 
 int rq_mtp_keep(RqSeq *view, int pos, const float *h) {
-    if (!view || !view->m->mtp_of || (h && pos < 0)) return RQ_ERR_ARG;
+    if (!view || !view->m->is_mtp_model || (h && pos < 0)) return RQ_ERR_ARG;
     if (!h) {
         view->hpos = -1;
         return RQ_OK;
@@ -393,12 +393,12 @@ int rq_mtp_keep(RqSeq *view, int pos, const float *h) {
 }
 
 int rq_mtp_kept(const RqSeq *view, float *h) {
-    if (!view || !view->m->mtp_of || view->hpos < 0) return -1;
+    if (!view || !view->m->is_mtp_model || view->hpos < 0) return -1;
     if (h) memcpy(h, view->hprev, (size_t)view->m->hdim * sizeof(float));
     return view->hpos;
 }
 
-double rq_spec_prior(const RqModel *draft) { return draft && draft->mtp_of ? 0.8 : 0.6; }
+double rq_spec_prior(const RqModel *draft) { return draft && draft->is_mtp_model ? 0.8 : 0.6; }
 
 static int mtp_catchup(Mtp *x, const int *toks, int n, int t, float **lg) {
     // the view's rows from its length to n - 1 (tokens toks[..]), then t at n if t >= 0, up to its capacity, in passes
@@ -447,7 +447,7 @@ static int mtp_prefill(RqCtx *c, RqSeq *s, RqCtx *dc, RqSeq *ms, const int *toke
     float *lg = NULL;
     Mtp x;
     if (logits) *logits = NULL;
-    if (ms->m->mtp_of != s->m || !dc || n < 1 || (mode == RQ_LOGITS_ALL && !out)) return RQ_ERR_ARG;
+    if (!ms->m->is_mtp_model || (ms->m->mtp_of && ms->m->mtp_of != s->m) || ms->m->hdim != s->m->hdim || !dc || n < 1 || (mode == RQ_LOGITS_ALL && !out)) return RQ_ERR_ARG;
     // (what rq_prefill refuses before any pass, refused here before any chunk: its error, the target untouched)
     int bad = mode < RQ_LOGITS_NONE || mode > RQ_LOGITS_ALL || rq_seq_len(s) + n > rq_seq_capacity(s);
     for (int i = 0; i < n && !bad; i++) bad = tokens[i] < 0 || tokens[i] >= V;
@@ -486,7 +486,7 @@ int rq_spec_run(RqGen *g, RqCtx *c, float *logits, RqCtx *dc, RqSeq *ds, const R
     if (k < 0 || k > RQ_SPEC_K_MAX || kl < 0 || kl > RQ_SPEC_K_MAX || (o && o->lookup_min < 0) ||
         (k > 0 && (!dc || !ds || ds == s)) || !logits)
         return RQ_ERR_ARG;
-    if (k > 0 && ds->m->mtp_of && ds->m->mtp_of != s->m) return RQ_ERR_ARG; // (the MTP block of another model)
+    if (k > 0 && ds->m->is_mtp_model && ((ds->m->mtp_of && ds->m->mtp_of != s->m) || ds->m->hdim != s->m->hdim)) return RQ_ERR_ARG;
     if (k > 0 && rq_spec_check(s->m, ds->m, NULL, 0) != RQ_OK) return RQ_ERR_ARG;
     double t0 = rq_now();
     float *out = NULL;
@@ -494,7 +494,7 @@ int rq_spec_run(RqGen *g, RqCtx *c, float *logits, RqCtx *dc, RqSeq *ds, const R
     RqLookup *lk = NULL;
     Mtp mx; // (the MTP drafter)
     memset(&mx, 0, sizeof(mx));
-    int kmax = k > kl ? k : kl, guess[RQ_SPEC_K_MAX + 1], nck0 = s->nck, aut = o && o->cost, mlen = 0, mtp = k > 0 && ds->m->mtp_of;
+    int kmax = k > kl ? k : kl, guess[RQ_SPEC_K_MAX + 1], nck0 = s->nck, aut = o && o->cost, mlen = 0, mtp = k > 0 && ds->m->is_mtp_model;
     double acm[2] = { 0, 0 }, acl[RQ_LOOKUP_LMAX + 1][2]; // (auto: the model's guesses, the lookup's per match length)
     // (auto: the draft's prior acceptance per guess; an MTP view's from Qwen3.8-27B's: ~0.76-0.88 at k 3, TODO S9d)
     double prior = o && o->prior > 0 ? o->prior : rq_spec_prior(k > 0 ? ds->m : NULL);
@@ -677,11 +677,11 @@ int rq_generate_spec(RqCtx *c, RqSeq *s, RqCtx *dc, RqSeq *ds, const int *tokens
     if (k < 0 || k > RQ_SPEC_K_MAX || kl < 0 || kl > RQ_SPEC_K_MAX || o->lookup_min < 0 ||
         (k > 0 && (!dc || !ds || ds == s)))
         return RQ_ERR_ARG;
-    if (k > 0 && ds->m->mtp_of && ds->m->mtp_of != s->m) return RQ_ERR_ARG; // (the MTP block of another model)
+    if (k > 0 && ds->m->is_mtp_model && ((ds->m->mtp_of && ds->m->mtp_of != s->m) || ds->m->hdim != s->m->hdim)) return RQ_ERR_ARG;
     if (k > 0 && rq_spec_check(s->m, ds->m, NULL, 0) != RQ_OK) return RQ_ERR_ARG;
     double t0 = rq_now();
     float *logits = NULL;
-    int mtp = k > 0 && ds->m->mtp_of; // (the MTP view: in lockstep over the prompt)
+    int mtp = k > 0 && ds->m->is_mtp_model; // (the MTP view / standalone MTP GGUF: in lockstep over the prompt)
     int e = mtp ? mtp_prefill(c, s, dc, ds, tokens, n, RQ_LOGITS_LAST, NULL, &logits, st) : rq_prefill(c, s, tokens, n, RQ_LOGITS_LAST, NULL, &logits);
     if (e != RQ_OK) return e;
     st->gen.n_prompt = n;
@@ -710,7 +710,7 @@ int rq_prefill_spec(RqCtx *c, RqSeq *s, RqCtx *dc, RqSeq *ds, const int *tokens,
     if (ds == s) return RQ_ERR_ARG;
     RqSpecStats st;
     memset(&st, 0, sizeof(st));
-    if (ds->m->mtp_of) return mtp_prefill(c, s, dc, ds, tokens, n, mode, out, logits, &st);
+    if (ds->m->is_mtp_model) return mtp_prefill(c, s, dc, ds, tokens, n, mode, out, logits, &st);
     if (rq_spec_check(s->m, ds->m, NULL, 0) != RQ_OK) return RQ_ERR_ARG;
     int e = rq_prefill(c, s, tokens, n, mode, out, logits);
     if (e != RQ_OK) return e;

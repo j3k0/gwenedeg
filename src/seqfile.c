@@ -286,7 +286,7 @@ fail:
 
 int rq_seq_save(const RqSeq *s, const char *path) {
     if (!s || !path || s->len < 1) return RQ_ERR_ARG;
-    if (s->m && s->m->ink) return RQ_ERR_STATE; // (no file format for Inkling's conv histories: see rq_seq_load)
+    if (s->m && (s->m->ink || s->m->m5)) return RQ_ERR_STATE; // (no file format for Inkling's conv histories or Mistral 5's indexer K cache)
     SeqFileHdr h;
     SeqFileExt x;
     SeqFileQ4e q4;
@@ -396,7 +396,7 @@ int rq_seq_file_info(const RqModel *m, const char *path, RqSeqFile *info, int **
 int rq_seq_load(RqSeq *dst, const char *path, int n) {
     if (!dst || !path || n < 0 || n > dst->cap) return RQ_ERR_ARG;
     const RqModel *m = dst->m;
-    if (m && m->ink) return RQ_ERR_STATE;
+    if (m && (m->ink || m->m5)) return RQ_ERR_STATE;
     SeqFileHdr h;
     SeqFileExt x;
     SeqFileQ4e q4;

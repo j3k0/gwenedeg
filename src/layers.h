@@ -707,3 +707,4 @@ static void attn_bd(RqCtx *c, TransformerWeights *w, const AttnSpec *ts, int al,
 // rule this file is written for.
 #include "inkling.h"
 #include "q4e.h"
+#include "m5.h"

@@ -489,8 +489,8 @@ int rq_detok_flush(RqDetok *d, char *out, size_t cap);
 //                     the reply parsed from its blocks (chat_ink.c's InkScan; engine.c drives it per token). No
 //                     generation prompt: the model emits <|message_model|> and its content token itself; the turn ends
 //                     at the eos <|content_model_end_sampling|>. The rq_chat_* ChatML functions below refuse it
-enum { RQ_CHAT_HYBRID = 0, RQ_CHAT_INSTRUCT = 1, RQ_CHAT_THINKING = 2, RQ_CHAT_QWEN35 = 3, RQ_CHAT_QWEN38 = 4, RQ_CHAT_INKLING = 5 };
-const char *rq_chat_name(int variant); // "qwen3", "instruct-2507", "thinking-2507", "qwen3.5", "qwen3.8", "inkling2"
+enum { RQ_CHAT_HYBRID = 0, RQ_CHAT_INSTRUCT = 1, RQ_CHAT_THINKING = 2, RQ_CHAT_QWEN35 = 3, RQ_CHAT_QWEN38 = 4, RQ_CHAT_INKLING = 5, RQ_CHAT_MISTRAL5 = 6 };
+const char *rq_chat_name(int variant); // "qwen3", "instruct-2507", "thinking-2507", "qwen3.5", "qwen3.8", "inkling2", "mistral5"
 // the thinking argument below: 0 off, nonzero on; Qwen3.8 reads the reasoning effort from it: RQ_THINK_ON = its default
 // xhigh ("high" too, as its template), RQ_THINK_MEDIUM, RQ_THINK_LOW (the other variants: all the same, on)
 enum { RQ_THINK_OFF = 0, RQ_THINK_ON = 1, RQ_THINK_MEDIUM = 2, RQ_THINK_LOW = 3 };

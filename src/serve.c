@@ -781,7 +781,7 @@ static int parse_force(App *a, const Js *root, Chat *ch, ReqErr *e) {
         return 0;
     }
     if (fr->t != JS_OBJ) return bad(e, "force_reply", "'force_reply' must be a string or an assistant message object%s", NULL);
-    if (a->info.chat != RQ_CHAT_QWEN35 && a->info.chat != RQ_CHAT_QWEN38 && a->info.chat != RQ_CHAT_INKLING)
+    if (a->info.chat != RQ_CHAT_QWEN35 && a->info.chat != RQ_CHAT_QWEN38 && a->info.chat != RQ_CHAT_INKLING && a->info.chat != RQ_CHAT_MISTRAL5)
         return bad(e, "force_reply", "'force_reply' as a message needs the Qwen3.5 / Qwen3.8 / Inkling templates (a string works with any)%s", NULL);
     const Js *tc = json_get(fr, "tool_calls");
     if (tc && tc->t != JS_NULL && tc->t != JS_ARR) return bad(e, "force_reply", "'tool_calls' must be an array%s", NULL);
@@ -793,7 +793,7 @@ static int parse_force(App *a, const Js *root, Chat *ch, ReqErr *e) {
     ch->force.text[tl] = 0;
     const Js *rc = json_get(fr, "reasoning_content");
     if (rc && rc->t == JS_STR && !(ch->force.reasoning = content_text(rc, "", e))) return -1;
-    if (a->info.chat != RQ_CHAT_INKLING &&
+    if (a->info.chat != RQ_CHAT_INKLING && a->info.chat != RQ_CHAT_MISTRAL5 &&
         ((ch->force.reasoning && strstr(ch->force.reasoning, "</think>")) || (ch->force.reasoning && strstr(ch->force.text, "</think>"))))
         return bad(e, "force_reply", "a reply with reasoning_content must not contain </think>%s", NULL);
     ch->force.role = MSG_ASSISTANT;
@@ -860,7 +860,7 @@ static int parse_chat(App *a, const Js *root, Chat *ch, Job *j, ReqErr *e) {
     // Inkling-2: its template renders the request itself (roles, contents incl. parts, effort validated there);
     // here only the generic request fields are parsed. thinking = 1: reasoning_content is in the reply whenever
     // the model thinks (the effort decides, not the request), so a multi-turn prompt carries it back for the KV
-    if (a->info.chat == RQ_CHAT_INKLING) {
+    if (a->info.chat == RQ_CHAT_INKLING || a->info.chat == RQ_CHAT_MISTRAL5) {
         ch->ink_req = root;
         ch->skip_msgs = 1;
         j->thinking = 1;
@@ -1273,7 +1273,8 @@ static int render_req(App *a, Chat *ch, Job *j, ReqErr *e) {
     int rc;
     JBuf it = { 0 };
     if (ch->skip_msgs) {
-        rc = ink_chat_render(ch->ink_req, &it, ierr, sizeof(ierr)) ? RQ_ERR_ARG : RQ_OK;
+        rc = (a->info.chat == RQ_CHAT_MISTRAL5 ? m5_chat_render(ch->ink_req, &it, ierr, sizeof(ierr))
+                                               : ink_chat_render(ch->ink_req, &it, ierr, sizeof(ierr))) ? RQ_ERR_ARG : RQ_OK;
         if (rc == RQ_OK && it.oom) rc = RQ_ERR_NOMEM;
         if (rc == RQ_OK) rc = rq_tokenize(a->m, it.p, (long)it.n, &j->prompt);
     } else
@@ -1283,7 +1284,7 @@ static int render_req(App *a, Chat *ch, Job *j, ReqErr *e) {
         if (j->con || j->top_logprobs >= 0) { jb_free(&it); return bad(e, "force_reply", "'force_reply' cannot be combined with json_schema or logprobs%s", NULL); }
         JBuf t = { 0 };
         if (ch->force_raw) jb_cstr(&t, ch->force.text);
-        else if (ch->skip_msgs) rc = ink_reply_text(&ch->force, &t);
+        else if (ch->skip_msgs) rc = a->info.chat == RQ_CHAT_MISTRAL5 ? m5_reply_text(&ch->force, &t) : ink_reply_text(&ch->force, &t);
         else rc = tools_reply_text(a->m, a->info.chat, &ch->force, j->thinking, &t);
         if (rc == RQ_OK && t.oom) rc = RQ_ERR_NOMEM;
         if (rc == RQ_OK && t.n > 0) rc = rq_tokenize(a->m, t.p, (long)t.n, &j->force);

@@ -140,6 +140,26 @@ int ink_reply_parse(const RqModel *m, const int *toks, int n, unsigned long long
 // (<|message_model|> per block, no trailing <|content_model_end_sampling|>: that is generated after it); force_reply
 int ink_reply_text(const Msg *x, JBuf *out);
 
+// Mistral 5 / NemoChonk chat template & streaming reply parser (src/chat_m5.c)
+int m5_chat_render(const Js *req, JBuf *out, char *err, size_t errlen);
+int m5_reply_text(const Msg *x, JBuf *out);
+typedef struct {
+    const RqModel *m;
+    int st;
+    int mthink, mthinke, mcall, margs;
+    JBuf name, args;
+    unsigned long long seed;
+    int ncalls, single;
+} M5Scan;
+enum { M5_ST_TEXT = 0, M5_ST_THINK, M5_ST_CALL_NAME, M5_ST_CALL_ARGS };
+enum { M5_EV_NONE = 0, M5_EV_STATE = 1, M5_EV_CALL = 2 };
+void m5scan_init(M5Scan *s, const RqModel *m, unsigned long long seed, int single);
+int m5scan_token(M5Scan *s, int tok);
+void m5scan_free(M5Scan *s);
+void m5_call_push(M5Scan *s, StrList *calls, int *bad);
+int m5_reply_parse(const RqModel *m, const int *toks, int n, unsigned long long seed, JBuf *reasoning, JBuf *content,
+                   StrList *calls);
+
 // the conversation of a chat completion request as gwenedeg serve renders it (`gwenedeg -m render` with "request"); RQ_OK or
 // an error with its message; *thinking: the request's thinking mode
 int serve_render(RqModel *m, const Js *body, RqTokens *out, int *thinking, char *err, size_t errlen);

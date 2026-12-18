@@ -430,10 +430,13 @@ static void ink_chat(RqModel *m, RqCtx *c, RqSeq *s, const RqSampling *cfg, char
         for (;;) {
             jb_reset(&req);
             jb_reset(&text);
-            ink_req_json(&req, sys, turns + j, n_turns - j, ink_effort_name(thinking));
+            ink_req_json(&req, sys, turns + j, n_turns - j,
+                         info.chat == RQ_CHAT_MISTRAL5 ? (thinking == RQ_THINK_LOW ? "low" : "high") : ink_effort_name(thinking));
             JsDoc *doc = req.oom ? NULL : json_parse(req.p, req.n, err, sizeof(err));
             e = RQ_ERR_NOMEM;
-            if (doc && !req.oom && ink_chat_render(json_root(doc), &text, err, sizeof(err)) == 0 && !text.oom)
+            if (doc && !req.oom &&
+                (info.chat == RQ_CHAT_MISTRAL5 ? m5_chat_render(json_root(doc), &text, err, sizeof(err))
+                                               : ink_chat_render(json_root(doc), &text, err, sizeof(err))) == 0 && !text.oom)
                 e = rq_tokenize(m, text.p, (long)text.n, &want);
             if (doc) json_free(doc);
             if (e != RQ_OK) break;
@@ -484,8 +487,11 @@ static void ink_chat(RqModel *m, RqCtx *c, RqSeq *s, const RqSampling *cfg, char
         report_timing(st.n_prompt, st.t_prefill, st.n_gen, st.t_gen);
         // the reply's messages for the history (and so that the model's calls are not lost): ink_reply_parse
         JBuf reason = { 0 }, content = { 0 };
-        if (ink_reply_parse(m, turns[k].reply_tokens.v, turns[k].reply_tokens.n, (unsigned long long)time(NULL),
-                            &reason, &content, &turns[k].calls) != RQ_OK)
+        if ((info.chat == RQ_CHAT_MISTRAL5
+             ? m5_reply_parse(m, turns[k].reply_tokens.v, turns[k].reply_tokens.n, (unsigned long long)time(NULL),
+                              &reason, &content, &turns[k].calls)
+             : ink_reply_parse(m, turns[k].reply_tokens.v, turns[k].reply_tokens.n, (unsigned long long)time(NULL),
+                               &reason, &content, &turns[k].calls)) != RQ_OK)
             die("malloc failed!");
         turns[k].reason = reason.p ? reason.p : NULL;
         reason = (JBuf){ 0 };
@@ -509,7 +515,7 @@ static void chat(RqModel *m, RqCtx *c, RqSeq *s, const RqSampling *cfg, char *cl
     int seq_len = rq_seq_capacity(s);
     RqModelInfo info;
     rq_model_info(m, &info);
-    if (info.chat == RQ_CHAT_INKLING) {
+    if (info.chat == RQ_CHAT_INKLING || info.chat == RQ_CHAT_MISTRAL5) {
         ink_chat(m, c, s, cfg, cli_user_prompt, system_prompt, enable_thinking);
         return;
     }
@@ -646,15 +652,18 @@ static void render_one(const RqModel *m, const Js *a, int thinking) {
     RqModelInfo info;
     rq_model_info(m, &info);
     RqTokens t = { 0 };
-    if (info.chat == RQ_CHAT_INKLING) {
-        // Inkling-2's own template: ink_chat_render over the messages as given (its roles / contents / effort)
+    if (info.chat == RQ_CHAT_INKLING || info.chat == RQ_CHAT_MISTRAL5) {
+        // Inkling-2 / Mistral 5 template: render over the messages as given (its roles / contents / effort)
         JBuf req = { 0 }, b = { 0 };
         char err[300] = "";
+        const char *eff = info.chat == RQ_CHAT_MISTRAL5 ? (thinking == RQ_THINK_LOW ? "low" : "high") : ink_effort_name(thinking);
         jb_cstr(&req, "{\"messages\": ");
         jb_value(&req, a, ":", ", ");
-        jb_printf(&req, ", \"reasoning_effort\": \"%s\"}", ink_effort_name(thinking));
+        jb_printf(&req, ", \"reasoning_effort\": \"%s\"}", eff);
         JsDoc *doc = req.p ? json_parse(req.p, req.n, err, sizeof(err)) : NULL;
-        int e = doc && !req.oom && ink_chat_render(json_root(doc), &b, err, sizeof(err)) == 0 && !b.oom
+        int e = doc && !req.oom &&
+                (info.chat == RQ_CHAT_MISTRAL5 ? m5_chat_render(json_root(doc), &b, err, sizeof(err))
+                                               : ink_chat_render(json_root(doc), &b, err, sizeof(err))) == 0 && !b.oom
               ? rq_tokenize(m, b.p, (long)b.n, &t) : RQ_ERR_ARG;
         jb_free(&req);
         jb_free(&b);
@@ -679,9 +688,10 @@ static void render_one(const RqModel *m, const Js *a, int thinking) {
     for (int i = 0; i < t.n; i++)
         printf(i ? " %d" : "%d", t.v[i]);
     printf("\n");
-    if (info.chat == RQ_CHAT_QWEN38 || info.chat == RQ_CHAT_INKLING) // (the effort: Qwen3.8 / Inkling)
+    if (info.chat == RQ_CHAT_QWEN38 || info.chat == RQ_CHAT_INKLING || info.chat == RQ_CHAT_MISTRAL5) // (the effort: Qwen3.8 / Inkling / Mistral 5)
         fprintf(stderr, "[render] chat template %s, thinking %d (%s): %d tokens\n", rq_chat_name(info.chat), thinking != 0,
-                info.chat == RQ_CHAT_INKLING ? ink_effort_name(thinking) : rq_chat_effort_name(thinking), t.n);
+                info.chat == RQ_CHAT_MISTRAL5 ? (thinking == RQ_THINK_LOW ? "low" : "high")
+                : info.chat == RQ_CHAT_INKLING ? ink_effort_name(thinking) : rq_chat_effort_name(thinking), t.n);
     else
         fprintf(stderr, "[render] chat template %s, thinking %d: %d tokens\n", rq_chat_name(info.chat), thinking != 0, t.n);
     rq_tokens_free(&t);
@@ -738,7 +748,7 @@ static int thinking_for(const RqModel *m, int thinking, int given) {
     // when -r asked for the other); thinking: 0 or the effort (RQ_THINK_*); Inkling-2's effort as given
     RqModelInfo info;
     rq_model_info(m, &info);
-    if (info.chat == RQ_CHAT_INKLING) return thinking;
+    if (info.chat == RQ_CHAT_INKLING || info.chat == RQ_CHAT_MISTRAL5) return thinking;
     if (info.chat == RQ_CHAT_INSTRUCT && thinking) {
         fprintf(stderr, "note: this model (chat template %s) has no thinking mode: -r 1 ignored\n", rq_chat_name(info.chat));
         return 0;
@@ -754,7 +764,7 @@ static int thinking_default(const RqModel *m, int thinking, int given, int effor
     // Qwen3.8 / Inkling-2: thinking on unless -r 0 (its template's default); -e for another template: a note (chat)
     RqModelInfo info;
     rq_model_info(m, &info);
-    if (info.chat == RQ_CHAT_QWEN38 || info.chat == RQ_CHAT_INKLING) return given ? thinking : effort;
+    if (info.chat == RQ_CHAT_QWEN38 || info.chat == RQ_CHAT_INKLING || info.chat == RQ_CHAT_MISTRAL5) return given ? thinking : effort;
     if (effort_given && note)
         fprintf(stderr, "note: this model (chat template %s) has no reasoning effort: -e ignored\n", rq_chat_name(info.chat));
     return thinking != 0;

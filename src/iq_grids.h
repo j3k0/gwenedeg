@@ -1083,6 +1083,11 @@ static const int8_t kvalues_iq4nl[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 };
 
+// OCP MXFP4 E2M1 values (doubled: 0, 0.5, 1, 1.5, 2, 3, 4, 6 and negated), scaled by e8m0_to_fp32_half(e)
+static const int8_t kvalues_mxfp4[16] = {
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+};
+
 // derived: byte 0 of iq2xxs_code
 static const uint8_t iq2xxs_clo[256] __attribute__((aligned(64))) = {
     0x00, 0x02, 0x05, 0x08, 0x0a, 0x11, 0x14, 0x20, 0x22, 0x28, 0x2a, 0x41, 0x44, 0x50, 0x58, 0x61,

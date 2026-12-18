@@ -210,8 +210,16 @@ RQ_NORETURN void load_fail(LoadErr *e, const char *fmt, ...);
 // from the metadata, Q8_0 / Q3_K / Q4_K / Q5_K / Q6_K / F32 tensors from the mapped file (layout: gguf.c)
 #define GGUF_MAGIC 0x46554747u // "GGUF"
 enum { GV_U8, GV_I8, GV_U16, GV_I16, GV_U32, GV_I32, GV_F32, GV_BOOL, GV_STR, GV_ARR, GV_U64, GV_I64, GV_F64, GV_N };
-enum { GGML_F32 = 0, GGML_F16 = 1, GGML_Q4_0 = 2, GGML_Q4_1 = 3, GGML_Q5_0 = 6, GGML_Q5_1 = 7, GGML_Q8_0 = 8, GGML_I32 = 26, GGML_BF16 = 30, GGML_Q4T = 200 }; // tensor types (ggml numbering) used here
+enum { GGML_F32 = 0, GGML_F16 = 1, GGML_Q4_0 = 2, GGML_Q4_1 = 3, GGML_Q5_0 = 6, GGML_Q5_1 = 7, GGML_Q8_0 = 8, GGML_I32 = 26, GGML_BF16 = 30, GGML_MXFP4 = 39, GGML_Q4T = 200 }; // tensor types (ggml numbering) used here
 #define Q8_0_BLOCK 34 // ggml block_q8_0: fp16 scale d, int8 qs[32]; value = qs[i] * d
+#define MXFP4_BLOCK 17 // ggml block_mxfp4: u8 e8m0 exponent, u8 qs[16]; value = kvalues_mxfp4[q] * e8m0_half(e)
+
+static inline float mxfp4_e8m0_to_f32_half(uint8_t x) {
+    uint32_t bits = x < 2 ? (0x00200000u << x) : ((uint32_t)(x - 1) << 23);
+    float r;
+    memcpy(&r, &bits, sizeof(r));
+    return r;
+}
 
 #include "ink_kern.h" // (INK.4: the exact fp32 dot and the dequantizing GEMV of the file's block formats)
 
@@ -219,6 +227,8 @@ struct InkModel; // Inkling-2 (arch inkling2_loop): config, weights, schedule (i
 struct InkScratch; // Inkling-2: the forward pass's scratch (inkling.h), kept in the context
 struct Q4eModel; // Qwen3.8-Flash-Next (arch qwen4exp): config, weights (q4e_model.h)
 struct Q4eScratch; // Qwen3.8-Flash-Next: the forward pass's scratch (q4e.h), kept in the context
+struct M5Model; // Mistral 5 / NemoChonk (arch nemochonk): config, weights (m5_model.h)
+struct M5Scratch; // Mistral 5 / NemoChonk: the forward pass's scratch (m5.h), kept in the context
 
 #define GGUF_MAX_SHARDS 64
 
@@ -300,7 +310,7 @@ typedef struct {
     int pre;                // pre-tokenizer kind, TOK_PRE_*: Qwen2's regex (also the .bin files), Qwen3.5's (tokenizer.ggml.pre qwen35:
                             // \p{M} joins letters) or Inkling-2's (inkling2: no NFC, case-aware words, ignore_merges)
 } Tokenizer;
-enum { TOK_PRE_QWEN2 = 0, TOK_PRE_QWEN35 = 1, TOK_PRE_INKLING2 = 2 };
+enum { TOK_PRE_QWEN2 = 0, TOK_PRE_QWEN35 = 1, TOK_PRE_INKLING2 = 2, TOK_PRE_TEKKEN = 3, TOK_PRE_TEKKEN_NUM3 = 4 };
 
 #define TMPL_MAX 1024 // bytes of a chat template (the .bin's .template* files are read up to this)
 
@@ -333,6 +343,7 @@ struct RqModel {
     Hybrid hy;                  // Qwen3.5's hybrid layers (hy.on), else all 0
     struct InkModel *ink;       // Inkling-2 (arch inkling2_loop): its config and weights (inkling_model.h), else NULL
     struct Q4eModel *q4e;       // Qwen3.8-Flash-Next (arch qwen4exp): its config and weights (q4e_model.h), else NULL
+    struct M5Model *m5;         // Mistral 5 / NemoChonk (arch nemochonk): its config and weights (m5_model.h), else NULL
     MtpBlock mtp;               // an MTP block (mtp.layer >= 0; with weights only), not used by the model's forward passes
                                 // (an MTP view's: rq_mtp_load)
     int n_attn;                 // attention layers: those with weights (Qwen3: n_layers)
@@ -358,6 +369,7 @@ struct RqModel {
     // whose mapping, GGUF directory, tokenizer, token_embd and classifier the view shares (borrowed: never freed by it);
     // its own: the block's converted matrices (weights.wq .. w3 of one layer, eh_proj), its norms, the layer maps
     const RqModel *mtp_of;
+    int is_mtp_model;
     int borrowed;
     int gated;                  // the attention's output gate ([q | gate] per head in attn_q): hy.on for a loaded file, 1 for a view
     // the classifier rows a view computes (RqMtpOpts.vocab): cls_n[1] == 0: all of them (the model's own path); else
@@ -401,6 +413,7 @@ uint64_t gguf_str(const Gguf *g, uint64_t *pos, const char **s, const char *what
 void gguf_parse(Gguf *g);
 void gguf_parse_shards(Gguf *g);
 int gguf_get_int(const Gguf *g, const char *key, int64_t *v);
+int gguf_get_int_at(const Gguf *g, const char *key, uint64_t idx, int64_t *v);
 int gguf_get_bool(const Gguf *g, const char *key, int *v);
 int gguf_get_float(const Gguf *g, const char *key, float *v);
 const char *gguf_get_str(const Gguf *g, const char *key, uint64_t *len);
@@ -520,6 +533,9 @@ struct RqSeq {
     size_t q4e_rb_dn_stride, q4e_rb_conv_stride;
     float *q4e_rb_dn;    // [cap][n_ssm][nk*dk + nv*dv + 2*nv]
     float *q4e_rb_conv;  // [cap][n_ssm * ssm_conv_floats + q4e_extra_floats]
+    // Mistral 5 / NemoChonk (nemochonk): per-token DSA Lightning Indexer key cache [n_attn][cap][idx_head_dim]
+    uint16_t *m5_idx_k;  // stored as F16 (compact, matches llama.cpp FP16/FP8 indexer cache)
+    size_t m5_idx_k_n;
 };
 
 // bytes of a cache offset of e elements (a whole number of tiles: layers, blocks of ATT_P positions, kv_tile) in the

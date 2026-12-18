@@ -41,7 +41,7 @@ static int chat_mode(const RqModel *m, int thinking) {
 static int chat_ml_ok(const RqModel *m) {
     // the ChatML template functions below are Qwen's; an Inkling-2 model renders and parses its own
     // message format (src/chat_ink.c). rq_chat_checkpoint_pos / trim / effort / check are generic and work
-    return m->chat == RQ_CHAT_INKLING ? RQ_ERR_STATE : RQ_OK;
+    return (m->chat == RQ_CHAT_INKLING || m->chat == RQ_CHAT_MISTRAL5) ? RQ_ERR_STATE : RQ_OK;
 }
 
 // Qwen3.8's reasoning-effort instructions (its template's strings; medium: none)

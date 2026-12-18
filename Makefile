@@ -28,12 +28,12 @@ LDLIBS  += -lm -lpthread
 # only $(LIB) fails to link and make test stops before its first check)
 LIB = model gguf forward tokenizer sampler chat threads spec seqfile json
 # gwenedeg serve (an OpenAI-compatible HTTP server; serve.h): linked into the gwenedeg binary, not part of the library
-SRV = constrain http engine serve tools chat_ink
+SRV = constrain http engine serve tools chat_ink chat_m5
 HDR = $(filter-out src/ui_html.h,$(wildcard src/*.h))
 Q8  = models/Qwen3-0.6B-q8.bin
 B   = build
 
-.PHONY: all debug generic portable clean test test-isa test-vnni test-cc-major test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq3s-avx2-test q8-avx2-test q4f16-test q4t-security-test q4e-simd-test iq-gemm-test iq64-test moe-test moe-bench ink-moe-test v4h-bench flat-bench api-test tools-test ink-chat-test ink-load-test ink-parse-test ink-serve-check ink-api-test ink-shape-test bench-batch bench-verify long-ctx bench-long bench-mtp ink-bench spec-sweep teacher-force mem-probe bf16dp-test FORCE
+.PHONY: all debug generic portable clean test test-isa test-vnni test-cc-major test-models bench bench-prefill models kq-neon-test iq-neon-test iq-repack-test iq3s-avx2-test q8-avx2-test q4f16-test q4t-security-test q4e-simd-test mxfp4-test m5-chat-test m5-synth-test iq-gemm-test iq64-test moe-test moe-bench ink-moe-test v4h-bench flat-bench api-test tools-test ink-chat-test ink-load-test ink-parse-test ink-serve-check ink-api-test ink-shape-test bench-batch bench-verify long-ctx bench-long bench-mtp ink-bench spec-sweep teacher-force mem-probe bf16dp-test FORCE
 
 all: gwenedeg
 
@@ -92,10 +92,27 @@ $(B)/ink_chat_test: tests/ink_chat_test.c src/serve.h src/json.h $(B)/native/too
 ink-chat-test: $(B)/ink_chat_test
 	$(B)/ink_chat_test tests/golden/inkling/chat_golden.json
 
+# Mistral 5 / NemoChonk MXFP4 kernel test, chat template + reply parser unit test, and synthetic end-to-end suite
+$(B)/mxfp4_test: tests/kernels/mxfp4_test.c src/q4e.h src/q4e_kern.h src/q4e_repack.h src/iq_grids.h src/internal.h
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< -lm -o $@
+
+mxfp4-test: $(B)/mxfp4_test
+	$(B)/mxfp4_test
+
+$(B)/m5_chat_test: tests/m5_chat_test.c src/serve.h src/json.h $(B)/native/tools.o $(B)/native/chat_m5.o $(LIB:%=$(B)/native/%.o)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB:%=$(B)/native/%.o) $(B)/native/tools.o $(B)/native/chat_m5.o $(LDLIBS) -o $@
+
+m5-chat-test: $(B)/m5_chat_test
+	$(B)/m5_chat_test
+
+m5-synth-test: gwenedeg gwenedeg-generic $(B)/m5_chat_test
+	python3 tests/test_m5_synth.py
+
 # the inkling2_loop loader on report-np.md's tiny GGUFs (skipped if absent), with generated negative cases
 # Inkling-2's reply parser (tests/ink_parse_test.c; a tokenizer-only model with the real vocabulary)
-$(B)/ink_parse_test: tests/ink_parse_test.c src/serve.h src/json.h $(LIB:%=$(B)/native/%.o) $(B)/native/tools.o $(B)/native/chat_ink.o $(B)/native/engine.o
-	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB:%=$(B)/native/%.o) $(B)/native/tools.o $(B)/native/chat_ink.o $(B)/native/engine.o $(B)/native/constrain.o $(LDLIBS) -o $@
+$(B)/ink_parse_test: tests/ink_parse_test.c src/serve.h src/json.h $(LIB:%=$(B)/native/%.o) $(B)/native/tools.o $(B)/native/chat_ink.o $(B)/native/chat_m5.o $(B)/native/engine.o
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB:%=$(B)/native/%.o) $(B)/native/tools.o $(B)/native/chat_ink.o $(B)/native/chat_m5.o $(B)/native/engine.o $(B)/native/constrain.o $(LDLIBS) -o $@
 
 ink-parse-test: $(B)/ink_parse_test
 	$(B)/ink_parse_test /var/tmp/inkedeg-tok/synth/ink-tok.gguf

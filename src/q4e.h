@@ -519,6 +519,7 @@ static inline size_t q4e_row_bytes(int type, int k) {
     if (type == GGML_Q4_0)   return (size_t)(k / 32) * 18;
     if (type == GGML_Q4_1)   return (size_t)(k / 32) * 20;
     if (type == GGML_IQ4_NL) return (size_t)(k / 32) * 18;
+    if (type == GGML_MXFP4)  return (size_t)(k / 32) * MXFP4_BLOCK;
     if (type == GGML_Q5_0)   return (size_t)(k / 32) * 22;
     if (type == GGML_Q5_1)   return (size_t)(k / 32) * 24;
     return ink_row_bytes(type, k);
@@ -566,6 +567,17 @@ static void q4e_dq_row(int type, const uint8_t *blk, int k, float *y) {
             for (int j = 0; j < 16; j++) {
                 y[32 * g + j]      = d * (float)kvalues_iq4nl[b[2 + j] & 0x0f];
                 y[32 * g + 16 + j] = d * (float)kvalues_iq4nl[b[2 + j] >> 4];
+            }
+        }
+        return;
+    }
+    if (type == GGML_MXFP4) {
+        for (int g = 0; g < k / 32; g++) {
+            const uint8_t *b = blk + (size_t)g * MXFP4_BLOCK;
+            float d = mxfp4_e8m0_to_f32_half(b[0]);
+            for (int j = 0; j < 16; j++) {
+                y[32 * g + j]      = d * (float)kvalues_mxfp4[b[1 + j] & 0x0f];
+                y[32 * g + 16 + j] = d * (float)kvalues_mxfp4[b[1 + j] >> 4];
             }
         }
         return;
@@ -884,7 +896,7 @@ static inline void q4e_mat_raw(int type, const uint8_t *wb, size_t rb, int k, co
         }
         return;
     }
-    if (type == GGML_F16 || type == GGML_Q4_0 || type == GGML_Q4_1) {
+    if (type == GGML_F16 || type == GGML_Q4_0 || type == GGML_Q4_1 || type == GGML_MXFP4) {
         for (int i = i0; i < i1; i++) {
             q4e_dq_row(type, wb + (size_t)i * rb, k, tmp);
             for (int t = 0; t < nb; t++)

@@ -48,7 +48,7 @@ static int gguf_type_bytes(uint32_t type, uint64_t n, uint64_t ne0, uint64_t *by
         { 0, 1, 4 }, { 1, 1, 2 }, { 30, 1, 2 }, { 2, 32, 18 }, { 3, 32, 20 }, { 6, 32, 22 }, { 7, 32, 24 },
         { 8, 32, 34 }, { 10, 256, 84 }, { 11, 256, 110 }, { 12, 256, 144 }, { 13, 256, 176 }, { 14, 256, 210 },
         { 16, 256, 66 }, { 17, 256, 74 }, { 18, 256, 98 }, { 19, 256, 50 }, { 21, 256, 110 }, { 22, 256, 82 },
-        { 23, 256, 136 }, { 29, 256, 56 }, { 26, 1, 4 }, { 20, 32, 18 }, { 42, 64, 18 }, // (IQ4_NL, Q2_0: blocks of 32 / 64)
+        { 23, 256, 136 }, { 29, 256, 56 }, { 26, 1, 4 }, { 20, 32, 18 }, { 39, 32, 17 }, { 42, 64, 18 }, // (IQ4_NL, MXFP4, Q2_0)
         // NariQ's TRL1 .. TRL6 (trellis.h; their ids only mean that with trellis.version = 1, model.c): 16 values per 2 bits bytes
         { 44, 16, 2 }, { 45, 16, 4 }, { 46, 16, 6 }, { 47, 16, 8 }, { 48, 16, 10 }, { 49, 16, 12 } }; // (Q2_K and the i-quants: iquants.h; I32)
     for (size_t i = 0; i < sizeof(tt) / sizeof(tt[0]); i++)
@@ -245,6 +245,27 @@ int gguf_get_int(const Gguf *g, const char *key, int64_t *v) {
         case GV_U64: { uint64_t x; memcpy(&x, p, 8); *v = x > INT64_MAX ? INT64_MAX : (int64_t)x; break; }
         case GV_I64: memcpy(v, p, 8); break;
         default: gguf_fail(g, "metadata %s is not an integer", key);
+    }
+    return 1;
+}
+
+int gguf_get_int_at(const Gguf *g, const char *key, uint64_t idx, int64_t *v) {
+    // integer scalar OR element idx of an integer array, 0 if absent or out of bounds
+    const GgufKV *kv = gguf_find(g, key);
+    if (!kv) return 0;
+    if (kv->type != GV_ARR) return gguf_get_int(g, key, v);
+    if (idx >= kv->n) return 0;
+    const uint8_t *p = g->map + kv->off;
+    switch (kv->arr_type) {
+        case GV_U8: *v = p[idx]; break;
+        case GV_I8: *v = (int8_t)p[idx]; break;
+        case GV_U16: { uint16_t x; memcpy(&x, p + 2 * idx, 2); *v = x; break; }
+        case GV_I16: { int16_t x; memcpy(&x, p + 2 * idx, 2); *v = x; break; }
+        case GV_U32: { uint32_t x; memcpy(&x, p + 4 * idx, 4); *v = x; break; }
+        case GV_I32: { int32_t x; memcpy(&x, p + 4 * idx, 4); *v = x; break; }
+        case GV_U64: { uint64_t x; memcpy(&x, p + 8 * idx, 8); *v = x > INT64_MAX ? INT64_MAX : (int64_t)x; break; }
+        case GV_I64: memcpy(v, p + 8 * idx, 8); break;
+        default: gguf_fail(g, "metadata %s is not an integer array", key);
     }
     return 1;
 }
@@ -468,6 +489,107 @@ static void gguf_config_q4e(const Gguf *g, Config *c, float *rope_theta, int *ro
     *rope_dim = (int)rd;
 }
 
+static void gguf_config_m5(const Gguf *g, Config *c, float *rope_theta, int *rope_dim, Hybrid *hy) {
+    // Mistral 5 / NemoChonk (nemochonk: 3-stream wide residual, GDP linear attention, DSA NoPE MQA, Latent Shortcut MoE)
+    char key[96];
+    const char *names[] = { "block_count", "embedding_length", "attention.head_count",
+                            "context_length", "attention.key_length", "attention.value_length" };
+    int64_t v[6];
+    for (int i = 0; i < 6; i++) {
+        snprintf(key, sizeof(key), "nemochonk.%s", names[i]);
+        if (i == 2) {
+            if (!gguf_get_int_at(g, key, 0, &v[i])) gguf_fail(g, "metadata %s missing", key);
+        } else if (!gguf_get_int(g, key, &v[i])) {
+            if (i < 4) gguf_fail(g, "metadata %s missing", key);
+            v[i] = i == 4 ? v[1] / (v[2] ? v[2] : 1) : v[4];
+        }
+        if (v[i] < 1 || v[i] > (1 << 21)) gguf_fail(g, "metadata %s out of range", key);
+    }
+    if (v[4] != v[5]) gguf_fail(g, "nemochonk: attention key_length != value_length is not supported%s", NULL);
+
+    float rms_eps = 0, ln_eps = 0;
+    if (!gguf_get_float(g, "nemochonk.attention.layer_norm_rms_epsilon", &rms_eps) || !(rms_eps > 0.0f && rms_eps < 1e-1f))
+        gguf_fail(g, "nemochonk.attention.layer_norm_rms_epsilon missing or out of range%s", NULL);
+    if (!gguf_get_float(g, "nemochonk.attention.layer_norm_epsilon", &ln_eps) || !(ln_eps > 0.0f && ln_eps < 1e-1f))
+        gguf_fail(g, "nemochonk.attention.layer_norm_epsilon missing or out of range%s", NULL);
+
+    memset(hy, 0, sizeof(*hy));
+    int64_t nx = 0;
+    if (gguf_get_int(g, "nemochonk.nextn_predict_layers", &nx) && (nx < 0 || nx > 1 || nx >= v[0]))
+        gguf_fail(g, "nemochonk.nextn_predict_layers must be 0 or 1%s", NULL);
+    hy->nextn = (int)nx;
+    int n_trunk = (int)(v[0] - nx);
+    int is_mtp_only = (nx == 1 && gguf_tensor(g, "blk.0.attn_norm.weight") == NULL);
+
+    const char *sk[] = { "ssm.conv_kernel", "ssm.state_size", "ssm.group_count", "ssm.time_step_rank", "ssm.inner_size" };
+    int64_t sv[5];
+    for (int i = 0; i < 5; i++) {
+        snprintf(key, sizeof(key), "nemochonk.%s", sk[i]);
+        if (!gguf_get_int(g, key, &sv[i]) || sv[i] < 1 || sv[i] > (1 << 16))
+            gguf_fail(g, "metadata %s missing or out of range", key);
+    }
+    if (sv[0] != 4 || sv[1] != 128 || sv[2] != sv[3] || sv[2] > 256 || sv[4] != 64 * sv[2])
+        gguf_fail(g, "nemochonk: unsupported GDP ssm configuration (need conv=4, state=128, dt_rank=group_count, inner=64*group_count)%s", NULL);
+
+    int n_lin = 0, n_att = 0;
+    int64_t max_ff = 1;
+    if (is_mtp_only) {
+        int64_t nkv = 0, ff = 0, ffe = 0;
+        if (!gguf_get_int_at(g, "nemochonk.attention.head_count_kv", (uint64_t)n_trunk, &nkv) || nkv != 1)
+            gguf_fail(g, "nemochonk MTP layer must have head_count_kv = 1%s", NULL);
+        gguf_get_int_at(g, "nemochonk.feed_forward_length", (uint64_t)n_trunk, &ff);
+        if (!gguf_get_int_at(g, "nemochonk.expert_feed_forward_length", (uint64_t)n_trunk, &ffe) || ffe < 1 || ff != 0)
+            gguf_fail(g, "nemochonk MTP layer must be MoE (expert_feed_forward_length > 0, feed_forward_length == 0)%s", NULL);
+        max_ff = ffe;
+        n_att = 1;
+    } else {
+        for (int l = 0; l < n_trunk; l++) {
+            int64_t nkv = -1, ff = 0, ffe = 0;
+            if (!gguf_get_int_at(g, "nemochonk.attention.head_count_kv", (uint64_t)l, &nkv) || (nkv != 0 && nkv != 1))
+                gguf_fail(g, "nemochonk.attention.head_count_kv must be 0 (GDP) or 1 (MQA) per layer%s", NULL);
+            if (nkv == 0) n_lin++;
+            else n_att++;
+            gguf_get_int_at(g, "nemochonk.feed_forward_length", (uint64_t)l, &ff);
+            gguf_get_int_at(g, "nemochonk.expert_feed_forward_length", (uint64_t)l, &ffe);
+            if (ff > max_ff) max_ff = ff;
+            if (ffe > max_ff) max_ff = ffe;
+        }
+        if (n_att == 0) gguf_fail(g, "nemochonk: no attention layer%s", NULL);
+        if (n_lin > 0) {
+            hy->on = 1;
+            hy->conv = (int)sv[0];
+            hy->dk = (int)sv[1];
+            hy->nk = (int)sv[2];
+            hy->nv = (int)sv[3];
+            hy->dv = (int)(sv[4] / sv[3]); // 64
+            hy->vdim = (int)sv[4];
+            // GDP conv channels: h * (d + 3 * (d + v))
+            hy->conv_dim = hy->nk * (hy->dk + 3 * (hy->dk + hy->dv));
+            hy->n_lin = n_lin;
+        }
+    }
+
+    const GgufTensor *emb = gguf_tensor(g, "token_embd.weight");
+    if (!emb || emb->n_dims != 2 || emb->ne[0] != (uint64_t)v[1] || emb->ne[1] > (1 << 24))
+        gguf_fail(g, "tensor token_embd.weight missing or not [embedding_length, vocab]%s", NULL);
+
+    memset(c, 0, sizeof(*c));
+    c->magic_number = GGUF_MAGIC;
+    c->version = (int)g->version;
+    c->n_layers = is_mtp_only ? 1 : n_trunk;
+    c->dim = (int)v[1];
+    c->hidden_dim = (int)max_ff;
+    c->n_heads = (int)v[2];
+    c->n_kv_heads = 1; // MQA
+    c->seq_len = (int)v[3];
+    c->head_dim = (int)v[4];
+    c->vocab_size = (int)emb->ne[1];
+    c->shared_classifier = gguf_tensor(g, "output.weight") == NULL;
+    c->group_size = 32;
+    *rope_theta = 1e6f;
+    *rope_dim = 0; // NoPE
+}
+
 void gguf_config(const Gguf *g, Config *c, float *rope_theta, int *rope_dim, Hybrid *hy) {
     // the hyperparameters from the metadata (llama.cpp's qwen3 / qwen35 keys), checked against what this
     // engine implements: Qwen3 (any RoPE theta: 1e6, the 2507 models 5e6; no RoPE scaling) with RMSNorm
@@ -490,11 +612,15 @@ void gguf_config(const Gguf *g, Config *c, float *rope_theta, int *rope_dim, Hyb
         gguf_config_q4e(g, c, rope_theta, rope_dim, hy);
         return;
     }
+    if (arch && n == 9 && !memcmp(arch, "nemochonk", 9)) { // (Mistral 5 / NemoChonk: its own config path)
+        gguf_config_m5(g, c, rope_theta, rope_dim, hy);
+        return;
+    }
     int q35 = arch && n == 6 && !memcmp(arch, "qwen35", 6);
     if (!q35 && (!arch || n != 5 || memcmp(arch, "qwen3", 5))) {
         char a[40];
         snprintf(a, sizeof(a), "%.*s", arch ? (int)(n < 32 ? n : 32) : 6, arch ? arch : "(none)");
-        gguf_fail(g, "architecture '%s' is not supported (need qwen3, qwen35 or inkling2_loop)", a);
+        gguf_fail(g, "architecture '%s' is not supported (need qwen3, qwen35, qwen4exp, inkling2_loop or nemochonk)", a);
     }
     const char *A = q35 ? "qwen35" : "qwen3";
     char key[96];
@@ -609,6 +735,8 @@ int gguf_chat_variant(const Gguf *g) {
     const char *t = gguf_get_str(g, "tokenizer.chat_template", &tn);
     if (arch && n == 13 && !memcmp(arch, "inkling2_loop", 13)) // (its own template: src/chat_ink.c, not ChatML)
         return RQ_CHAT_INKLING;
+    if (arch && n == 9 && !memcmp(arch, "nemochonk", 9)) // (Mistral 5 / NemoChonk: src/chat_m5.c)
+        return RQ_CHAT_MISTRAL5;
     if ((arch && n == 6 && !memcmp(arch, "qwen35", 6)) || (arch && n == 8 && !memcmp(arch, "qwen4exp", 8)))
         return t && has_text(t, tn, "<|im_start|>") && has_text(t, tn, "reasoning_effort") ? RQ_CHAT_QWEN38 : RQ_CHAT_QWEN35;
     n = tn;

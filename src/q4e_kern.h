@@ -15,6 +15,17 @@
 
 #include "q4t_kern.h"
 
+#ifndef MXFP4_BLOCK
+enum { GGML_MXFP4 = 39 };
+#define MXFP4_BLOCK 17
+static inline float mxfp4_e8m0_to_f32_half(uint8_t x) {
+    uint32_t bits = x < 2 ? (0x00200000u << x) : ((uint32_t)(x - 1) << 23);
+    float r;
+    memcpy(&r, &bits, sizeof(r));
+    return r;
+}
+#endif
+
 typedef struct {
     const int8_t  *qx;
     const float   *sx;
@@ -692,6 +703,76 @@ static void q4e_k_iq4_nl(const uint8_t *wb, size_t rb, int k, const float *x, in
         }
     }
         }
+    }
+}
+
+// ---- 4b. MXFP4 (32-block: 1B e8m0 + 16B nibbles -> kvalues_mxfp4 + 12 in [0..24], exact VNNI)
+static void q4e_k_mxfp4_qx(const uint8_t *wb, size_t rb, int k, const Q4eQxView *V,
+                           float *out, int ldo, int nb, int i0, int i1) {
+    const __m128i m0f = _mm_set1_epi8(0x0f);
+    const __m512i z512 = _mm512_setzero_si512();
+    const __m128i lut128 = _mm_add_epi8(_mm_loadu_si128((const __m128i *)kvalues_mxfp4), _mm_set1_epi8(12));
+    const __m512i lut = _mm512_broadcast_i32x4(lut128);
+    const int ng = k >> 5, np = ng >> 1;
+    for (int r0 = i0; r0 < i1; r0 += 16) {
+        int r1 = r0 + 16 < i1 ? r0 + 16 : i1;
+        for (int t0 = 0; t0 < nb; t0 += Q4E_VNNI_BN) {
+            int bn = nb - t0 < Q4E_VNNI_BN ? nb - t0 : Q4E_VNNI_BN;
+            for (int i = r0; i < r1; i++) {
+                const uint8_t *row = wb + (size_t)i * rb;
+                __m512 acc[Q4E_VNNI_BN];
+                float bias[Q4E_VNNI_BN];
+                for (int t = 0; t < bn; t++) { acc[t] = _mm512_setzero_ps(); bias[t] = 0.0f; }
+                for (int p = 0; p < np; p++) {
+                    const uint8_t *b0 = row + (size_t)(2 * p) * MXFP4_BLOCK, *b1 = b0 + MXFP4_BLOCK;
+                    float d0 = mxfp4_e8m0_to_f32_half(b0[0]), d1 = mxfp4_e8m0_to_f32_half(b1[0]);
+                    __m128i r0v = _mm_loadu_si128((const __m128i *)(b0 + 1)), r1v = _mm_loadu_si128((const __m128i *)(b1 + 1));
+                    __m256i v0 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_and_si128(r0v, m0f)), _mm_and_si128(_mm_srli_epi16(r0v, 4), m0f), 1);
+                    __m256i v1 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_and_si128(r1v, m0f)), _mm_and_si128(_mm_srli_epi16(r1v, 4), m0f), 1);
+                    __m512i wu = _mm512_shuffle_epi8(lut, _mm512_inserti64x4(_mm512_castsi256_si512(v0), v1, 1));
+                    for (int t = 0; t < bn; t++) {
+                        const float *sx = V->sx + (size_t)(t0 + t) * V->sx_stride;
+                        const int32_t *s32 = V->sumx32 + (size_t)(t0 + t) * V->s32_stride;
+                        const int8_t *qx = V->qx + (size_t)(t0 + t) * V->qx_stride;
+                        float f0 = d0 * sx[2 * p], f1 = d1 * sx[2 * p + 1];
+                        __m512i dp = _mm512_dpbusd_epi32(z512, wu, _mm512_loadu_si512((const void *)(qx + (size_t)p * 64)));
+                        __m512 ds = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_set1_ps(f0)), _mm256_set1_ps(f1), 1);
+                        acc[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(dp), ds, acc[t]);
+                        bias[t] += f0 * (float)s32[2 * p] + f1 * (float)s32[2 * p + 1];
+                    }
+                }
+                if (ng & 1) {
+                    int g = ng - 1;
+                    const uint8_t *b0 = row + (size_t)g * MXFP4_BLOCK;
+                    float d0 = mxfp4_e8m0_to_f32_half(b0[0]);
+                    __m128i r0v = _mm_loadu_si128((const __m128i *)(b0 + 1));
+                    __m256i v0 = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_and_si128(r0v, m0f)), _mm_and_si128(_mm_srli_epi16(r0v, 4), m0f), 1);
+                    __m256i wu = _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(lut128), v0);
+                    for (int t = 0; t < bn; t++) {
+                        const float *sx = V->sx + (size_t)(t0 + t) * V->sx_stride;
+                        const int32_t *s32 = V->sumx32 + (size_t)(t0 + t) * V->s32_stride;
+                        const int8_t *qx = V->qx + (size_t)(t0 + t) * V->qx_stride;
+                        float f0 = d0 * sx[g];
+                        __m256i dp = _mm256_dpbusd_epi32(_mm256_setzero_si256(), wu, _mm256_loadu_si256((const __m256i *)(qx + (size_t)g * 32)));
+                        __m512 dp5 = _mm512_insertf32x8(_mm512_castps256_ps512(_mm256_cvtepi32_ps(dp)), _mm256_setzero_ps(), 1);
+                        acc[t] = _mm512_fmadd_ps(dp5, _mm512_set1_ps(f0), acc[t]);
+                        bias[t] += f0 * (float)s32[g];
+                    }
+                }
+                for (int t = 0; t < bn; t++)
+                    out[(size_t)(t0 + t) * ldo + i] = _mm512_reduce_add_ps(acc[t]) - 12.0f * bias[t];
+            }
+        }
+    }
+}
+
+static void q4e_k_mxfp4(const uint8_t *wb, size_t rb, int k, const float *x, int ldx,
+                        float *out, int ldo, int nb, int i0, int i1) {
+    for (int p0 = 0; p0 < nb; p0 += Q4E_VNNI_CAP) {
+        int pn = nb - p0 < Q4E_VNNI_CAP ? nb - p0 : Q4E_VNNI_CAP;
+        const Q4eQxCache *C = q4e_k_get_qx32(x + (size_t)p0 * ldx, ldx, k, pn);
+        Q4eQxView V = q4e_qx_view_from_cache(C);
+        q4e_k_mxfp4_qx(wb, rb, k, &V, out + (size_t)p0 * ldo, ldo, pn, i0, i1);
     }
 }
 
@@ -2501,6 +2582,57 @@ static void q4e_k_iq4_nl(const uint8_t *wb, size_t rb, int k, const float *x, in
     }
 }
 
+// ---- 4b. MXFP4 (AVX2 INT8: kvalues_mxfp4 + 12 in [0..24], maddubs never saturates since 24*127*2 = 6096 < 32767)
+static void q4e_k_mxfp4_qx(const uint8_t *wb, size_t rb, int k, const Q4eQxView *V,
+                           float *out, int ldo, int nb, int i0, int i1) {
+    const __m128i m0f = _mm_set1_epi8(0x0f);
+    const __m128i lut128 = _mm_add_epi8(_mm_loadu_si128((const __m128i *)kvalues_mxfp4), _mm_set1_epi8(12));
+    const __m256i lut = _mm256_broadcastsi128_si256(lut128);
+    const __m256i ones = _mm256_set1_epi16(1);
+    const int ng = k >> 5;
+    for (int r0 = i0; r0 < i1; r0 += 16) {
+        int r1 = r0 + 16 < i1 ? r0 + 16 : i1;
+        for (int t0 = 0; t0 < nb; t0 += Q4E_VNNI_BN) {
+            int bn = nb - t0 < Q4E_VNNI_BN ? nb - t0 : Q4E_VNNI_BN;
+            for (int i = r0; i < r1; i++) {
+                const uint8_t *row = wb + (size_t)i * rb;
+                __m256 acc[Q4E_VNNI_BN];
+                float bias[Q4E_VNNI_BN];
+                for (int t = 0; t < bn; t++) { acc[t] = _mm256_setzero_ps(); bias[t] = 0.0f; }
+                for (int g = 0; g < ng; g++) {
+                    const uint8_t *bl = row + (size_t)g * MXFP4_BLOCK;
+                    float d = mxfp4_e8m0_to_f32_half(bl[0]);
+                    __m128i r = _mm_loadu_si128((const __m128i *)(bl + 1));
+                    __m256i idx = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_and_si128(r, m0f)), _mm_and_si128(_mm_srli_epi16(r, 4), m0f), 1);
+                    __m256i wu = _mm256_shuffle_epi8(lut, idx);
+                    for (int t = 0; t < bn; t++) {
+                        const float *sx = V->sx + (size_t)(t0 + t) * V->sx_stride;
+                        const int32_t *s32 = V->sumx32 + (size_t)(t0 + t) * V->s32_stride;
+                        const int8_t *qx = V->qx + (size_t)(t0 + t) * V->qx_stride;
+                        float f = d * sx[g];
+                        __m256i p16 = _mm256_maddubs_epi16(wu, _mm256_loadu_si256((const __m256i *)(qx + (size_t)g * 32)));
+                        __m256i dp = _mm256_madd_epi16(p16, ones);
+                        acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dp), _mm256_set1_ps(f), acc[t]);
+                        bias[t] += f * (float)s32[g];
+                    }
+                }
+                for (int t = 0; t < bn; t++)
+                    out[(size_t)(t0 + t) * ldo + i] = q4e_hsum8_f32(acc[t]) - 12.0f * bias[t];
+            }
+        }
+    }
+}
+
+static void q4e_k_mxfp4(const uint8_t *wb, size_t rb, int k, const float *x, int ldx,
+                        float *out, int ldo, int nb, int i0, int i1) {
+    for (int p0 = 0; p0 < nb; p0 += Q4E_VNNI_CAP) {
+        int pn = nb - p0 < Q4E_VNNI_CAP ? nb - p0 : Q4E_VNNI_CAP;
+        const Q4eQxCache *C = q4e_k_get_qx32(x + (size_t)p0 * ldx, ldx, k, pn);
+        Q4eQxView V = q4e_qx_view_from_cache(C);
+        q4e_k_mxfp4_qx(wb, rb, k, &V, out + (size_t)p0 * ldo, ldo, pn, i0, i1);
+    }
+}
+
 // ---- 5. Q6_K (AVX2 INT8, act256, 2x4 register-blocked)
 static inline __attribute__((always_inline)) void q4e_k_q6_k_rows(
     const uint8_t *wb, size_t rb, int k, float *out, int ldo,
@@ -3506,7 +3638,7 @@ static void q4e_k_iq1_m(const uint8_t *wb, size_t rb, int k, const float *x, int
 
 static inline int q4e_k_qx_mode(int type, int k) {
     if (!q4e_vnni_enabled() || k > Q4E_VNNI_MAXK) return 0;
-    if ((type == GGML_Q8_0 && (k & 31) == 0) || (type == GGML_Q4T && (k & 63) == 0)) return 32;
+    if (((type == GGML_Q8_0 || type == GGML_MXFP4) && (k & 31) == 0) || (type == GGML_Q4T && (k & 63) == 0)) return 32;
     if ((k & 255) == 0 && (type == GGML_Q6_K || type == GGML_Q5_K || type == GGML_Q4_K || type == GGML_IQ4_XS)) return 256;
     return 0;
 }
@@ -3555,6 +3687,7 @@ static inline int q4e_k_dispatch_qx(int type, const uint8_t *wb, size_t rb, int 
         return 1;
     }
     if (type == GGML_Q8_0 && (k & 31) == 0) { q4e_k_q8_0_qx(wb, rb, k, V, out, ldo, nb, i0, i1); return 1; }
+    if (type == GGML_MXFP4 && (k & 31) == 0) { q4e_k_mxfp4_qx(wb, rb, k, V, out, ldo, nb, i0, i1); return 1; }
     if ((k & 255) == 0) {
         switch (type) {
         case GGML_Q6_K:   q4e_k_q6_k_qx(wb, rb, k, V, out, ldo, nb, i0, i1); return 1;
@@ -3816,6 +3949,7 @@ static inline int q4e_k_dispatch(int type, const uint8_t *wb, size_t rb, int k, 
         if (type == GGML_Q5_0)   { q4e_k_q5(0, wb, rb, k, x, ldx, out, ldo, nb, i0, i1); return 1; }
         if (type == GGML_Q5_1)   { q4e_k_q5(1, wb, rb, k, x, ldx, out, ldo, nb, i0, i1); return 1; }
         if (type == GGML_IQ4_NL) { q4e_k_iq4_nl(wb, rb, k, x, ldx, out, ldo, nb, i0, i1); return 1; }
+        if (type == GGML_MXFP4)  { q4e_k_mxfp4(wb, rb, k, x, ldx, out, ldo, nb, i0, i1); return 1; }
     }
     if ((k & 255) == 0) {
         switch (type) {

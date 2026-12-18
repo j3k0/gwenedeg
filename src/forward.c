@@ -40,6 +40,10 @@ static int q4e_phases(const RqModel *m, int has_logits);
 static size_t q4e_extra_floats(const RqModel *m);
 static size_t q4e_ple_conv_floats(const RqModel *m);
 static void q4e_rb_replay(RqSeq *s, int n_steps);
+static void m5_scratch_free(struct M5Scratch *S);
+static int m5_phases(const RqModel *m, int has_logits);
+static int m5_seq_ensure(RqSeq *s);
+static int m5_seq_copy_idx(RqSeq *dst, const RqSeq *src, int n);
 static inline size_t ssm_conv_floats(const Hybrid *hy);
 
 static void ssm_populate(void *p, size_t bytes) {
@@ -178,6 +182,9 @@ struct RqCtx {
     // Qwen3.8-Flash-Next (qwen4exp): the pass's scratch (q4e.h) and error
     struct Q4eScratch *q4e;
     int q4e_err;
+    // Mistral 5 / NemoChonk (nemochonk): the pass's scratch (m5.h) and error
+    struct M5Scratch *m5;
+    int m5_err;
     char err[256];      // the last error's details
 #ifdef GWENEDEG_PROFILE
     double pf_time[PF_N], pf_t;
@@ -215,6 +222,11 @@ int forward_model_init(RqModel *m) {
     m->att_rows = m->kv_mul < 1 ? 0 : ATT_NV_MAX / m->kv_mul < ATT_ROWS ? ATT_NV_MAX / m->kv_mul : ATT_ROWS;
     m->ff_rows = m->act256 ? 256 : GS > 64 ? GS : 64; // (--act256: each FFN item quantizes whole super-blocks of 256)
     m->ssm_layer = hy->on ? ssm_conv_floats(hy) + (size_t)hy->nv * hy->dk * hy->dv : 0;
+    if (m->m5) {
+        if (m->att_rows < 1) m->att_rows = 1;
+        return !(m->kv_mul < 1 || p->head_dim % 16 || p->head_dim > 512 || p->dim % 16 || m->n_attn < 1 ||
+                 (hy->on && (hy->dv != 64 || hy->dk != 128)));
+    }
     return !(m->kv_mul < 1 || m->att_rows < 1 || p->head_dim % 16 || (m->kv_mul * p->head_dim) % GS ||
              p->hidden_dim % m->ff_rows || m->ff_rows % GS || p->dim % 16 || m->rope_dim % 2 || m->rope_dim > p->head_dim ||
              m->n_attn < 1 || (hy->on && (hy->dv % GS || hy->dk % 16)));
@@ -251,7 +263,7 @@ RqSeq *rq_seq_new(const RqModel *m, int capacity, int kv_type, int *err) {
     for (int i = 0; i < RQ_SEQ_CK_MAX; i++)
         s->ck[i].pos = -1;
     s->hpos = -1;
-    if (m->mtp_of && !(s->hprev = malloc((size_t)m->hdim * sizeof(float)))) { e = RQ_ERR_NOMEM; goto fail; }
+    if (m->is_mtp_model && !(s->hprev = malloc((size_t)m->hdim * sizeof(float)))) { e = RQ_ERR_NOMEM; goto fail; }
     if (m->hy.on) {
         size_t q4e_ex = q4e_extra_floats(m);
         s->ssm_bytes = ((size_t)m->n_ssm * m->ssm_layer + q4e_ex) * sizeof(float);
@@ -289,6 +301,7 @@ void rq_seq_free(RqSeq *s) {
     free(s->q4e_idx_pool);
     free(s->q4e_rb_dn);
     free(s->q4e_rb_conv);
+    free(s->m5_idx_k);
     free(s);
 }
 
@@ -391,6 +404,8 @@ void rq_seq_reset(RqSeq *s) {
         memset(s->ink_conv, 0, s->ink_conv_n * sizeof(float));
     if (s->q4e_idx_pool)
         memset(s->q4e_idx_pool, 0, s->q4e_idx_pool_n * sizeof(float));
+    if (s->m5_idx_k)
+        memset(s->m5_idx_k, 0, s->m5_idx_k_n * sizeof(uint16_t));
     s->len = 0;
     s->hvalid = 0;
     s->hpos = -1;
@@ -651,7 +666,7 @@ int rq_seq_release(RqSeq *s, int keep) {
 
 int rq_seq_common_prefix(const RqSeq *s, const int *tokens, int n) {
     // (an MTP view: its final rows only, hvalid)
-    int L = 0, e = s->m->mtp_of && s->hvalid < s->len ? s->hvalid : s->len;
+    int L = 0, e = s->m->is_mtp_model && s->hvalid < s->len ? s->hvalid : s->len;
     while (L < e && L < n && s->tokens[L] == tokens[L]) L++;
     return L;
 }
@@ -718,6 +733,10 @@ int rq_seq_copy(RqSeq *dst, const RqSeq *src, int n) {
             if (!dst->ink_conv) return RQ_ERR_NOMEM;
         }
         memcpy(dst->ink_conv, src->ink_conv, src->ink_conv_n * sizeof(float));
+    }
+    if (src->m->m5 && src->m5_idx_k && n > 0) {
+        int e = m5_seq_copy_idx(dst, src, n);
+        if (e != RQ_OK) return e;
     }
     seq_grow(dst, n);
     // (an MTP view's rows, as a truncation of src: internal.h)
@@ -918,6 +937,7 @@ RqCtx *rq_ctx_new(const RqModel *mc, int nb_max, int max_ctx, int *err) {
     // (Inkling-2: ~47 phases per application plus the classifier's blocks: ink_phases; the counters are not used)
     int nph = m->ink ? ink_phase_capacity(c)
             : m->q4e ? q4e_phases(m, 1)
+            : m->m5 ? m5_phases(m, 1)
             : 10 * m->n_apps + 8 + (m->trl ? 12 * m->n_apps + 8 + trl_cls_phases(m, c->nb_max > 1 ? c->nb_max : 1) : 0);
     if (rq_sync_init(&c->sync, nph, dcnt > m->n_apps * ncnt + 64 ? dcnt : m->n_apps * ncnt + 64) != 0) goto fail;
     if (err) *err = RQ_OK;
@@ -941,6 +961,7 @@ void rq_ctx_free(RqCtx *c) {
     if (c->ink) ink_scratch_free(c->ink); // (inkling.h)
     free(c->ink_rows);
     if (c->q4e) q4e_scratch_free(c->q4e); // (q4e.h)
+    if (c->m5) m5_scratch_free(c->m5); // (m5.h)
     rq_sync_free(&c->sync);
     free(c);
 }
@@ -3317,6 +3338,34 @@ static int q4e_step(RqCtx *c, RqSeq *s, const int *tokens, int n, float *logits,
     return c->q4e_err ? c->q4e_err : RQ_OK;
 }
 
+typedef struct { RqCtx *c; RqSeq *s; const int *tokens; int n, last; float *logits, *hidden; const float *h_in; } M5Job;
+
+static void m5_worker(void *arg, int tid, int nt) {
+    M5Job *job = arg;
+    int e = m5_pass(job->c, job->s, job->tokens, job->n, job->logits, job->hidden, job->h_in, job->last, tid, nt);
+    if (e != RQ_OK) job->c->m5_err = e;
+}
+
+static int m5_step(RqCtx *c, RqSeq *s, const int *tokens, int n, float *logits, float *hidden, const float *h_in, int last) {
+    c->m5_err = 0;
+    q4e_set_fast_act(c->m->fast_act);
+    q4t_set_fast_act(c->m->fast_act);
+    if (!m5_scratch_ensure(c, n))
+        return ctx_fail(c, RQ_ERR_NOMEM, "nemochonk: no memory for scratch");
+    int e = m5_seq_ensure(s);
+    if (e != RQ_OK)
+        return ctx_fail(c, e, "nemochonk: no memory for sequence state");
+    if (c->m->hy.on) ck_plan(s, s->len, n);
+    if (rq_begin(&c->sync, m5_phases(c->m, logits != NULL), 0, rq_nthreads(),
+                 n == 1 ? rq_spin_dec : rq_spin_pf) != 0) {
+        if (c->m->hy.on) ck_unplan(s);
+        return ctx_fail(c, RQ_ERR_NOMEM, "malloc failed!");
+    }
+    M5Job job = { c, s, tokens, n, last, logits, hidden, h_in };
+    rq_parallel(m5_worker, &job);
+    return c->m5_err ? c->m5_err : RQ_OK;
+}
+
 static void decode_worker(void *arg, int tid, int nt) {
     (void)nt;
     DecodeJob *job = arg;
@@ -3448,6 +3497,17 @@ static int decode_step(RqCtx *c, RqSeq *s, int token, float *logits, float *hidd
     //   (same results)
     const Config *p = &c->m->config;
     int pos = s->len;
+    if (c->m->m5) {
+        int e = m5_step(c, s, &token, 1, logits ? c->logits : NULL, hidden, h_in, 0);
+        if (e == RQ_OK) {
+            s->tokens[pos] = token;
+            seq_grow(s, pos + 1);
+            if (c->m->hy.on) ck_done(s);
+        } else if (c->m->hy.on) {
+            ck_unplan(s);
+        }
+        return e;
+    }
     if (c->m->q4e) {
         int e = q4e_step(c, s, &token, 1, logits ? c->logits : NULL, hidden, h_in, 0);
         if (e == RQ_OK) {
@@ -3508,7 +3568,7 @@ int rq_decode_hidden(RqCtx *c, RqSeq *s, int token, float **logits, float *hidde
     if (logits) *logits = NULL;
     int e = ctx_check_seq(c, s);
     if (e != RQ_OK) return e;
-    if (h_in && !c->m->mtp_of) return ctx_fail(c, RQ_ERR_ARG, "h_in on a model that is not an MTP view");
+    if (h_in && !c->m->is_mtp_model) return ctx_fail(c, RQ_ERR_ARG, "h_in on a model that is not an MTP view");
     if (token < 0 || token >= c->m->config.vocab_size) return ctx_fail(c, RQ_ERR_ARG, "token %d out of range", token);
     if (s->len >= s->cap) return ctx_fail(c, RQ_ERR_CONTEXT, "sequence full (%d positions)", s->cap);
     e = decode_step(c, s, token, logits ? c->logits : NULL, hidden, h_in);
@@ -4156,7 +4216,7 @@ int rq_forward_batch(RqCtx *c, const RqSegment *sg, int nseg, float *out, float 
         for (int j = 0; j < sg[i].n; j++)
             if (sg[i].tokens[j] < 0 || sg[i].tokens[j] >= p->vocab_size)
                 return ctx_fail(c, RQ_ERR_ARG, "token %d out of range", sg[i].tokens[j]);
-        if (sg[i].h_in && !m->mtp_of)
+        if (sg[i].h_in && !m->is_mtp_model)
             return ctx_fail(c, RQ_ERR_ARG, "rq_forward_batch: segment %d: h_in on a model that is not an MTP view", i);
         n += sg[i].n;
         segmax = sg[i].n > segmax ? sg[i].n : segmax;
@@ -4169,6 +4229,28 @@ int rq_forward_batch(RqCtx *c, const RqSegment *sg, int nseg, float *out, float 
     if (nsel > 0 && !out && !gemv) return ctx_fail(c, RQ_ERR_ARG, "logits of %d rows need an output buffer", nsel);
     if (gemv) out = c->logits;
 
+    if (m->m5) {
+        const size_t V = (size_t)m->config.vocab_size;
+        int sel = 0, e = RQ_OK;
+        for (int si = 0; si < nseg; si++) {
+            RqSeq *s = sg[si].seq;
+            int want = sg[si].logits == RQ_LOGITS_ALL ? sg[si].n : sg[si].logits == RQ_LOGITS_LAST;
+            float *lg = !want ? NULL : (gemv ? c->logits : out + (size_t)sel * V);
+            e = m5_step(c, s, sg[si].tokens, sg[si].n, lg, sg[si].hidden, sg[si].h_in, sg[si].logits == RQ_LOGITS_LAST);
+            if (e != RQ_OK) {
+                if (m->hy.on) {
+                    for (int sj = si; sj < nseg; sj++) ck_unplan(sg[sj].seq);
+                }
+                return e;
+            }
+            memcpy(s->tokens + s->len, sg[si].tokens, (size_t)sg[si].n * sizeof(int));
+            seq_grow(s, s->len + sg[si].n);
+            if (m->hy.on) ck_done(s);
+            sel += want;
+        }
+        if (logits) *logits = nsel ? (gemv ? c->logits : out) : NULL;
+        return RQ_OK;
+    }
     if (m->q4e) {
         const size_t V = (size_t)m->config.vocab_size;
         int sel = 0, e = RQ_OK;
@@ -4295,7 +4377,7 @@ int fw_rows(RqCtx *c, RqSeq *s, const int *tokens, int n, int mode, float *out, 
     if (e != RQ_OK) return e;
     if (n < 1 || mode < RQ_LOGITS_NONE || mode > RQ_LOGITS_ALL || (mode == RQ_LOGITS_ALL && !out))
         return ctx_fail(c, RQ_ERR_ARG, "bad prefill arguments (n %d, mode %d)", n, mode);
-    if (h_in && !c->m->mtp_of) return ctx_fail(c, RQ_ERR_ARG, "h_in on a model that is not an MTP view");
+    if (h_in && !c->m->is_mtp_model) return ctx_fail(c, RQ_ERR_ARG, "h_in on a model that is not an MTP view");
     if (s->len + n > s->cap) return ctx_fail(c, RQ_ERR_CONTEXT, "%d tokens at position %d: past the capacity %d", n, s->len, s->cap);
     for (int i = 0; i < n; i++)
         if (tokens[i] < 0 || tokens[i] >= V) return ctx_fail(c, RQ_ERR_ARG, "token %d out of range", tokens[i]);

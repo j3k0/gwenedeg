@@ -304,6 +304,7 @@ typedef struct {
     int stopped;        // a stop string matched
     int tstop;          // tool calls: the reply is complete (tscan_push)
     InkScan ink;        // Inkling-2 (chat INKLING): the reply's blocks and tool calls (chat_ink.c)
+    M5Scan m5;          // Mistral 5 (chat MISTRAL5): [THINK]...[/THINK] and [TOOL_CALLS]<name>[ARGS]<json> (chat_m5.c)
     ToolScan ts;        // tool calls (j->tools): the content scanned for <tool_call> blocks before it goes on to `text`
 } Out;
 
@@ -429,11 +430,65 @@ static void ink_out_token(Out *o, int tok) {
     free(big);
 }
 
+static void m5_emit(Out *o, const char *b, size_t n) {
+    o->lead = 0;
+    if (o->m5.st == M5_ST_THINK) {
+        o->mode = 1;
+        pub_reasoning(o, b, n);
+    } else {
+        o->mode = 2;
+        out_bytes(o, b, (int)n);
+    }
+}
+
+static void m5_flush(Out *o) {
+    char buf[16];
+    int n = rq_detok_flush(&o->dt, buf, sizeof(buf));
+    if (n > 0) m5_emit(o, buf, (size_t)n);
+}
+
+static void m5_out_token(Out *o, int tok) {
+    Engine *e = o->e;
+    int st0 = o->m5.st;
+    int ev = m5scan_token(&o->m5, tok);
+    if (ev & M5_EV_STATE) {
+        if (st0 == M5_ST_THINK || st0 == M5_ST_TEXT) {
+            int st_new = o->m5.st;
+            o->m5.st = st0;
+            m5_flush(o);
+            o->m5.st = st_new;
+        }
+        if (st0 == M5_ST_THINK && o->m5.st == M5_ST_TEXT) o->held_nl = 0;
+        if (ev & M5_EV_CALL) {
+            int bad = 0;
+            m5_call_push(&o->m5, &o->j->calls, &bad);
+            if (o->j->single_call) o->tstop = 1;
+            pub_content(o, 1);
+        }
+        return;
+    }
+    int len;
+    const char *tb = rq_token_bytes(e->m, tok, &len);
+    if (o->m5.st == M5_ST_CALL_NAME || o->m5.st == M5_ST_CALL_ARGS) {
+        if (len > 0) jb_raw(o->m5.st == M5_ST_CALL_NAME ? &o->m5.name : &o->m5.args, tb, (size_t)len);
+        return;
+    }
+    char buf[256 + 16];
+    char *big = len + 8 > (int)sizeof(buf) ? malloc((size_t)len + 8) : NULL;
+    int n = rq_detok_push(e->m, &o->dt, tok, big ? big : buf, big ? (size_t)len + 8 : sizeof(buf));
+    m5_emit(o, big ? big : buf, (size_t)n);
+    free(big);
+}
+
 static void out_token(Out *o, int tok) {
     // a generated token's text, under the job's lock (the connection thread reads content / reasoning)
     Engine *e = o->e;
     if (e->chat == RQ_CHAT_INKLING) {
         ink_out_token(o, tok);
+        return;
+    }
+    if (e->chat == RQ_CHAT_MISTRAL5) {
+        m5_out_token(o, tok);
         return;
     }
     char buf[256 + 16];
@@ -461,6 +516,15 @@ static void out_token(Out *o, int tok) {
 }
 
 static void out_end(Out *o) {
+    if (o->e->chat == RQ_CHAT_MISTRAL5) {
+        if (o->m5.st == M5_ST_THINK || o->m5.st == M5_ST_TEXT) m5_flush(o);
+        if (o->m5.st == M5_ST_CALL_ARGS && o->m5.name.n > 0) {
+            int bad = 0;
+            m5_call_push(&o->m5, &o->j->calls, &bad);
+        }
+        pub_content(o, 1);
+        return;
+    }
     if (o->e->chat == RQ_CHAT_INKLING) {
         ink_flush(o);
         if (o->ink.st == INK_ST_ARGS) { // (cut mid-payload: the call if its JSON made it)
@@ -2564,6 +2628,7 @@ static void start_run(Engine *e, Job *j, int si, int src, int L) {
     r->o.j = j;
     if (j->tools) tscan_init(&r->o.ts, j->tools, j->single_call, j->call_seed);
     if (e->chat == RQ_CHAT_INKLING) inkscan_init(&r->o.ink, e->m, j->call_seed, j->single_call);
+    if (e->chat == RQ_CHAT_MISTRAL5) m5scan_init(&r->o.m5, e->m, j->call_seed, j->single_call);
     if (j->thinking && (e->chat == RQ_CHAT_THINKING || e->chat == RQ_CHAT_QWEN35 || e->chat == RQ_CHAT_QWEN38))
         r->o.mode = 1; // (Thinking-2507, Qwen3.5 / 3.8: the prompt opened the <think> block, the reply starts in the reasoning)
     for (int i = 0; i < j->nstop; i++)
@@ -3562,6 +3627,7 @@ static void reap(Engine *e) {
         jb_free(&r->o.text);
         tscan_free(&r->o.ts);
         inkscan_free(&r->o.ink);
+        m5scan_free(&r->o.m5);
         job_release(r->j);
         free(r);
     }

@@ -222,9 +222,11 @@ void build_tokenizer_gguf(Tokenizer *t, const Gguf *g, int vocab_size) {
     const char *pre = gguf_get_str(g, "tokenizer.ggml.pre", &n);
     int kind = pre && ((n == 6 && !memcmp(pre, "qwen35", 6)) || (n == 5 && !memcmp(pre, "qwen4", 5))) ? TOK_PRE_QWEN35
              : pre && n == 8 && !memcmp(pre, "inkling2", 8) ? TOK_PRE_INKLING2
+             : pre && n == 6 && !memcmp(pre, "tekken", 6) ? TOK_PRE_TEKKEN
+             : pre && n == 11 && !memcmp(pre, "tekken-num3", 11) ? TOK_PRE_TEKKEN_NUM3
              : pre && n == 5 && !memcmp(pre, "qwen2", 5) ? TOK_PRE_QWEN2 : -1;
     if (kind < 0)
-        gguf_fail(g, "tokenizer.ggml.pre must be qwen2, qwen35, qwen4 or inkling2 (the pre-tokenizers gwenedeg implements)%s", NULL);
+        gguf_fail(g, "tokenizer.ggml.pre must be qwen2, qwen35, qwen4, inkling2, tekken or tekken-num3 (the pre-tokenizers gwenedeg implements)%s", NULL);
     t->pre = kind;
     const GgufKV *tk = gguf_get_array(g, "tokenizer.ggml.tokens", GV_STR);
     const GgufKV *ty = gguf_get_array(g, "tokenizer.ggml.token_type", GV_I32);
@@ -587,6 +589,64 @@ static const unsigned char *pretok_next_ink(const unsigned char *p, const unsign
     return last_start;
 }
 
+static const unsigned char *pretok_next_tekken(const unsigned char *p, const unsigned char *end, int num3) {
+    // Tekken / Tekken-num3 pre-tokenizer regex (llama-vocab.cpp):
+    //   [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+
+    // | [^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*
+    // | \p{N}   (or \p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N})) for tekken-num3)
+    // |  ?[^\s\p{L}\p{N}]+[\r\n/]*
+    // | \s*[\r\n]+ | \s+(?!\S) | \s+
+    IkChar c = ink_at(p, end);
+    const unsigned char *q = p + c.len, *e;
+    int pref = c.cls == IK_O || c.cls == IK_M || (c.cls == IK_S && c.cp != '\r' && c.cp != '\n');
+    int lett = c.cls == IK_L || c.cls == IK_U || c.cls == IK_B || c.cls == IK_M;
+    for (int alt = 1; alt <= 2; alt++) {
+        if (pref && q < end && (e = alt == 1 ? ink_alt1(q, end) : ink_alt2(q, end))) return e;
+        if (lett && (e = alt == 1 ? ink_alt1(p, end) : ink_alt2(p, end))) return e;
+    }
+    if (c.cls == IK_N) {
+        if (!num3) return q;
+        // right-aligned groups of 3 digits: count consecutive \p{N}, emit count % 3 (or 3 if 0)
+        int nd = 1;
+        const unsigned char *r = q;
+        while (r < end) {
+            IkChar d = ink_at(r, end);
+            if (d.cls != IK_N) break;
+            r += d.len;
+            nd++;
+        }
+        int take = nd % 3;
+        if (take == 0) take = 3;
+        e = q;
+        for (int k = 1; k < take && e < end; k++) {
+            IkChar d = ink_at(e, end);
+            e += d.len;
+        }
+        return e;
+    }
+    e = c.cp == ' ' ? q : p;
+    if (e < end && ink_is_punct(ink_at(e, end).cls)) {
+        while (e < end) {
+            IkChar d = ink_at(e, end);
+            if (!ink_is_punct(d.cls)) break;
+            e += d.len;
+        }
+        while (e < end && (*e == '\r' || *e == '\n' || *e == '/')) e++;
+        return e;
+    }
+    const unsigned char *last_nl = NULL, *last_start = p, *r = p;
+    while (r < end) {
+        IkChar w = ink_at(r, end);
+        if (w.cls != IK_S) break;
+        if (w.cp == '\r' || w.cp == '\n') last_nl = r + w.len;
+        last_start = r;
+        r += w.len;
+    }
+    if (last_nl) return last_nl;
+    if (r == end || last_start == p) return r;
+    return last_start;
+}
+
 // --- normalizer: NFC (tokenizer.json). All added tokens are "normalized": false, so HF matches them
 // on the raw text and normalizes each piece between them on its own: so does encode_segment().
 // Invalid UTF-8 (no HF equivalent: a Python str cannot hold it) passes through unchanged, each
@@ -858,7 +918,8 @@ static int encode_segment(const Tokenizer *t, const unsigned char *p, const unsi
                           int *n_tokens) {
     // text between added tokens: NFC, pre-tokenize, then BPE each chunk; 0 if out of memory
     unsigned char *norm = NULL;
-    const unsigned char *q = t->pre == TOK_PRE_INKLING2 ? end : nfc_check(p, end); // (Inkling-2: no normalizer)
+    const unsigned char *q = (t->pre == TOK_PRE_INKLING2 || t->pre == TOK_PRE_TEKKEN || t->pre == TOK_PRE_TEKKEN_NUM3)
+                           ? end : nfc_check(p, end); // (Inkling-2 & Tekken: no normalizer)
     if (q < end) {
         int n;
         norm = nfc_normalize(p, q, end, &n);
@@ -876,6 +937,9 @@ static int encode_segment(const Tokenizer *t, const unsigned char *p, const unsi
             int id = vocab_lookup(t, p, (int)(q - p));
             if (id >= 0) tokens[(*n_tokens)++] = id;
             else bpe_chunk(t, p, (int)(q - p), s, tokens, n_tokens);
+        } else if (t->pre == TOK_PRE_TEKKEN || t->pre == TOK_PRE_TEKKEN_NUM3) {
+            q = pretok_next_tekken(p, end, t->pre == TOK_PRE_TEKKEN_NUM3);
+            bpe_chunk(t, p, (int)(q - p), s, tokens, n_tokens);
         } else {
             q = pretok_next(p, end, t->pre == TOK_PRE_QWEN35);
             bpe_chunk(t, p, (int)(q - p), s, tokens, n_tokens);

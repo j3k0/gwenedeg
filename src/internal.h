@@ -384,6 +384,9 @@ static inline size_t att_scores_floats(size_t vr, size_t att_nb) {
 #elif defined(GWENEDEG_ATT512)
     (void)vr; (void)att_nb;
     return (size_t)ATT512_NV * ATT512_BC * ATT_P;
+#elif defined(GWENEDEG_ATT256)
+    (void)vr; (void)att_nb;
+    return (size_t)ATT256_NV * ATT256_BC * ATT_P;
 #else
     (void)vr; (void)att_nb;
     return ATT_P;

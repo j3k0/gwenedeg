@@ -1096,7 +1096,43 @@ static void q4e_qsa_topk_batch4(const float *q_base, int q_stride, int n_idx_h, 
         const float *qb[4] = {
             q_base, q_base + q_stride, q_base + (size_t)2 * q_stride, q_base + (size_t)3 * q_stride
         };
-        for (int p = 0; p < max_p; p++) {
+        const int common_p = n_full[0];
+        /* Share each pool_k[p] load across all 4 tokens per head (0-ULP bit-exact with rq_dot16 / q4e_qsa_score_range!). */
+        for (int p = 0; p < common_p; p++) {
+            const float *pk = pool_k + (size_t)p * idx_dim;
+            float tot0 = 0.0f, tot1 = 0.0f, tot2 = 0.0f, tot3 = 0.0f;
+            for (int h = 0; h < 4; h++) {
+                const float *qh0 = qb[0] + (size_t)h * idx_dim;
+                const float *qh1 = qb[1] + (size_t)h * idx_dim;
+                const float *qh2 = qb[2] + (size_t)h * idx_dim;
+                const float *qh3 = qb[3] + (size_t)h * idx_dim;
+                __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps();
+                __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps();
+                __m256 a20 = _mm256_setzero_ps(), a21 = _mm256_setzero_ps();
+                __m256 a30 = _mm256_setzero_ps(), a31 = _mm256_setzero_ps();
+                for (int c = 0; c < idx_dim; c += 16) {
+                    __m256 k0 = _mm256_loadu_ps(pk + c);
+                    __m256 k1 = _mm256_loadu_ps(pk + c + 8);
+                    a00 = _mm256_fmadd_ps(_mm256_loadu_ps(qh0 + c), k0, a00);
+                    a01 = _mm256_fmadd_ps(_mm256_loadu_ps(qh0 + c + 8), k1, a01);
+                    a10 = _mm256_fmadd_ps(_mm256_loadu_ps(qh1 + c), k0, a10);
+                    a11 = _mm256_fmadd_ps(_mm256_loadu_ps(qh1 + c + 8), k1, a11);
+                    a20 = _mm256_fmadd_ps(_mm256_loadu_ps(qh2 + c), k0, a20);
+                    a21 = _mm256_fmadd_ps(_mm256_loadu_ps(qh2 + c + 8), k1, a21);
+                    a30 = _mm256_fmadd_ps(_mm256_loadu_ps(qh3 + c), k0, a30);
+                    a31 = _mm256_fmadd_ps(_mm256_loadu_ps(qh3 + c + 8), k1, a31);
+                }
+                float d0 = inkk_red2(a00, a01); if (d0 > 0.0f) tot0 += d0;
+                float d1 = inkk_red2(a10, a11); if (d1 > 0.0f) tot1 += d1;
+                float d2 = inkk_red2(a20, a21); if (d2 > 0.0f) tot2 += d2;
+                float d3 = inkk_red2(a30, a31); if (d3 > 0.0f) tot3 += d3;
+            }
+            s0[p] = tot0 * inv_sq;
+            s1[p] = tot1 * inv_sq;
+            s2[p] = tot2 * inv_sq;
+            s3[p] = tot3 * inv_sq;
+        }
+        for (int p = common_p; p < max_p; p++) {
             const float *pk = pool_k + (size_t)p * idx_dim;
             float *sb[4] = { s0, s1, s2, s3 };
             for (int ti = 0; ti < 4; ti++) {
@@ -1915,6 +1951,56 @@ static inline __attribute__((always_inline)) void q4e_qsa_f32_avx2_pair4(
     const float *v2 = v0_base + (size_t)2 * hd, *v3 = v0_base + (size_t)3 * hd;
     const float *v4 = v1_base + (size_t)0 * hd, *v5 = v1_base + (size_t)1 * hd;
     const float *v6 = v1_base + (size_t)2 * hd, *v7 = v1_base + (size_t)3 * hd;
+    if (np == 8 && nq == 8) {
+        /* Fused 8-head P*V pass: loads v0..v7 ONCE across all 8 GQA query heads (8x less V L1 traffic, 0-ULP exact!) */
+        float ew8[8][8], eo8[8];
+        for (int hi_ = 0; hi_ < 8; hi_++) {
+            const float *sc = sc_all[hi_];
+            float m_val = m_buf[hi_], l_val = l_buf[hi_];
+            float m_blk = sc[0];
+            for (int p = 1; p < 8; p++) if (sc[p] > m_blk) m_blk = sc[p];
+            float nm = m_blk > m_val ? m_blk : m_val;
+            float e_old = (nm > m_val) ? (m_val <= -1e29f ? 0.0f : expf(m_val - nm)) : 1.0f;
+            __m256 vew = q4e_expf_v8(_mm256_sub_ps(_mm256_loadu_ps(sc), _mm256_set1_ps(nm)));
+            _mm256_storeu_ps(ew8[hi_], vew);
+            float l_sum = 0.0f;
+            for (int p = 0; p < 8; p++) l_sum += ew8[hi_][p];
+            m_buf[hi_] = nm;
+            l_buf[hi_] = l_val * e_old + l_sum;
+            eo8[hi_] = e_old;
+        }
+        float *ac0 = acc_buf + (size_t)0 * hd, *ac1 = acc_buf + (size_t)1 * hd;
+        float *ac2 = acc_buf + (size_t)2 * hd, *ac3 = acc_buf + (size_t)3 * hd;
+        float *ac4 = acc_buf + (size_t)4 * hd, *ac5 = acc_buf + (size_t)5 * hd;
+        float *ac6 = acc_buf + (size_t)6 * hd, *ac7 = acc_buf + (size_t)7 * hd;
+        for (int d = 0; d < hd; d += 8) {
+            __m256 a0 = _mm256_mul_ps(_mm256_loadu_ps(ac0 + d), _mm256_set1_ps(eo8[0]));
+            __m256 a1 = _mm256_mul_ps(_mm256_loadu_ps(ac1 + d), _mm256_set1_ps(eo8[1]));
+            __m256 a2 = _mm256_mul_ps(_mm256_loadu_ps(ac2 + d), _mm256_set1_ps(eo8[2]));
+            __m256 a3 = _mm256_mul_ps(_mm256_loadu_ps(ac3 + d), _mm256_set1_ps(eo8[3]));
+            __m256 a4 = _mm256_mul_ps(_mm256_loadu_ps(ac4 + d), _mm256_set1_ps(eo8[4]));
+            __m256 a5 = _mm256_mul_ps(_mm256_loadu_ps(ac5 + d), _mm256_set1_ps(eo8[5]));
+            __m256 a6 = _mm256_mul_ps(_mm256_loadu_ps(ac6 + d), _mm256_set1_ps(eo8[6]));
+            __m256 a7 = _mm256_mul_ps(_mm256_loadu_ps(ac7 + d), _mm256_set1_ps(eo8[7]));
+            const float *vp[8] = { v0, v1, v2, v3, v4, v5, v6, v7 };
+            for (int p = 0; p < 8; p++) {
+                __m256 vv = _mm256_loadu_ps(vp[p] + d);
+                a0 = _mm256_fmadd_ps(_mm256_set1_ps(ew8[0][p]), vv, a0);
+                a1 = _mm256_fmadd_ps(_mm256_set1_ps(ew8[1][p]), vv, a1);
+                a2 = _mm256_fmadd_ps(_mm256_set1_ps(ew8[2][p]), vv, a2);
+                a3 = _mm256_fmadd_ps(_mm256_set1_ps(ew8[3][p]), vv, a3);
+                a4 = _mm256_fmadd_ps(_mm256_set1_ps(ew8[4][p]), vv, a4);
+                a5 = _mm256_fmadd_ps(_mm256_set1_ps(ew8[5][p]), vv, a5);
+                a6 = _mm256_fmadd_ps(_mm256_set1_ps(ew8[6][p]), vv, a6);
+                a7 = _mm256_fmadd_ps(_mm256_set1_ps(ew8[7][p]), vv, a7);
+            }
+            _mm256_storeu_ps(ac0 + d, a0); _mm256_storeu_ps(ac1 + d, a1);
+            _mm256_storeu_ps(ac2 + d, a2); _mm256_storeu_ps(ac3 + d, a3);
+            _mm256_storeu_ps(ac4 + d, a4); _mm256_storeu_ps(ac5 + d, a5);
+            _mm256_storeu_ps(ac6 + d, a6); _mm256_storeu_ps(ac7 + d, a7);
+        }
+        return;
+    }
     for (int hi_ = 0; hi_ < nq; hi_++) {
         const float *sc = sc_all[hi_];
         float m_val = m_buf[hi_], l_val = l_buf[hi_];

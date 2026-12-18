@@ -269,10 +269,10 @@ q4f16-test: $(B)/q4f16_test $(B)/q4f16_test_avx2 $(B)/q4f16_test_generic
 	$(B)/q4f16_test_generic
 
 # Qwen4 (qwen4exp) SIMD INT8 kernels (src/q4e_kern.h) for all 17 quant types: AVX-512 VNNI + AVX2 INT8 vs FP32 ref
-$(B)/q4e_simd_test_avx512: tests/kernels/q4e_simd_test.c src/q4e_kern.h src/kquants.h src/iquants.h src/iq_grids.h
+$(B)/q4e_simd_test_avx512: tests/kernels/q4e_simd_test.c src/q4e_kern.h src/q4e_repack.h src/kquants.h src/iquants.h src/iq_grids.h
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LDLIBS) -o $@
-$(B)/q4e_simd_test_avx2: tests/kernels/q4e_simd_test.c src/q4e_kern.h src/kquants.h src/iquants.h src/iq_grids.h
+$(B)/q4e_simd_test_avx2: tests/kernels/q4e_simd_test.c src/q4e_kern.h src/q4e_repack.h src/kquants.h src/iquants.h src/iq_grids.h
 	@mkdir -p $(@D)
 	$(CC) -O3 -mavx2 -mfma -mf16c -mno-avx512f $(CPPFLAGS) $< $(LDLIBS) -o $@
 q4e-simd-test: $(B)/q4e_simd_test_avx512 $(B)/q4e_simd_test_avx2

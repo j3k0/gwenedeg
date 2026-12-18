@@ -2227,6 +2227,9 @@ static void attention_part(int att, int nv, const float *const *q, float *const 
 #ifdef GWENEDEG_ATT512
     if (att512_ok(hd)) { att512_kv(kvt, nv, q, out, part, np, b0, b1, kt, vt, bs, hd, scale, S); return; }
 #endif
+#ifdef GWENEDEG_ATT256
+    if (att256_ok(hd)) { att256_kv(kvt, nv, q, out, part, np, b0, b1, kt, vt, bs, hd, scale, S); return; }
+#endif
 #ifdef GWENEDEG_ATTNEON
     if (attn_ok(hd)) { attn_kv(kvt, nv, q, out, part, np, b0, b1, kt, vt, bs, hd, scale, S); return; }
 #endif

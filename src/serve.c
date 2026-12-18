@@ -2266,6 +2266,8 @@ static void usage(void) {
             "  --act256            one activation scale per 256 values (not 32): faster i-quant / K-quant prefill,\n"
             "                      slightly different results (the draft model too); default for files mostly of\n"
             "                      those types (--no-act256: per 32)\n"
+            "  --fast-act          opt-in 6-bit AVX2 activation quantization: faster IQ4_XS / Q8_0 / Q4T prefill on\n"
+            "                      AVX2/Zen 2 CPUs (slightly lossy; default off; ignored on AVX-512 VNNI)\n"
             "  -b <int>            prompt tokens per pass when no request is decoding, default 512\n"
             "  --chunk <int>       prompt tokens per pass while others decode, default 64\n"
             "  --prefix-copy <int> copy a cached prompt prefix into another slot if that saves this many tokens, default 32\n"
@@ -2328,6 +2330,7 @@ int serve_main(int argc, char **argv) {
     double timeout = 600, temp = 1.0, topp = 1.0, kv_mem = 0, mem = 0;
     int page_cache = 0, repack = 0; // (--repack[=LIST] / --no-repack: RqModelOpts.repack)
     int act256 = 0; // (--act256 / --no-act256: RqModelOpts.act256; 0: the file's choice)
+    int fast_act = 0; // (--fast-act: opt-in 6-bit AVX2 prefill activation quant)
     const char *loop_adapter = NULL;
     int loop_passes = 0;
     int topk = 0, samp_given = 0; // (RQ_SAMPLING_* given: else the model's values, if any)
@@ -2338,6 +2341,7 @@ int serve_main(int argc, char **argv) {
         if (!strcmp(f, "--no-repack")) { repack = -1; continue; }
         if (!strcmp(f, "--act256")) { act256 = 1; continue; }
         if (!strcmp(f, "--no-act256")) { act256 = -1; continue; }
+        if (!strcmp(f, "--fast-act")) { fast_act = 1; continue; }
         if (!strncmp(f, "--repack=", 9)) { if ((repack = rq_repack_parse(f + 9)) < 0) usage(); continue; }
         if (!v) usage();
         i++;
@@ -2425,6 +2429,7 @@ int serve_main(int argc, char **argv) {
     // positions, the pool is bounded by --kv-mem)
     RqModelOpts mo = { ctx, 0, 0, mem, rq_kv_bits(kv), page_cache, ckpts, repack };
     mo.act256 = act256;
+    mo.fast_act = fast_act;
     mo.loop_adapter = loop_adapter;
     mo.loop_passes = loop_passes;
     RqModel *m = rq_model_load(path, &mo, err, sizeof(err));

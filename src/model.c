@@ -2004,8 +2004,10 @@ static void act256_flags(RqModel *m) {
     PrepMat mt[PREP_MAX];
     int nm = prep_mats(m, mt);
     for (int i = 0; i < nm; i++)
-        for (int l = 0; l < mt[i].n; l++)
+        for (int l = 0; l < mt[i].n; l++) {
             mt[i].t[l].act256 = m->act256;
+            mt[i].t[l].fast_act = m->fast_act;
+        }
 }
 
 static int prep_pack(const PrepMat *mt, int nm, char *warning, size_t wlen) {
@@ -2734,6 +2736,18 @@ static void load_model(RqModel *m, const char *path, const RqModelOpts *o, Loade
     if (m->trl)
         trl_tab_init();
     m->repack = o->repack > 0 ? o->repack : 0;
+    {
+        int want_fa = o->fast_act;
+        if (want_fa == 0) {
+            const char *ev = rq_getenv("GWENEDEG_FAST_ACT");
+            want_fa = (ev && ev[0] == '1') ? 1 : 0;
+        }
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__) && !defined(__AVX512VNNI__) && !defined(GWENEDEG_GENERIC)
+        m->fast_act = want_fa > 0 ? 1 : 0;
+#else
+        m->fast_act = 0;
+#endif
+    }
     repack_types(m); // (before the check: it counts the repacked sizes)
     act256_flags(m);
     mem_check(m, o, path, e); // (nothing of the tensor data read yet)
@@ -3122,6 +3136,7 @@ void rq_model_info(const RqModel *m, RqModelInfo *info) {
     info->linear_layers = m->hy.n_lin;
     info->fingerprint = m->fp;
     info->act256 = m->act256;
+    info->fast_act = m->fast_act;
     info->inkling = m->ink != NULL;
     info->hdim = m->hdim ? m->hdim : c->dim;
 }

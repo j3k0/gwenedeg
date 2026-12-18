@@ -875,6 +875,8 @@ static void error_usage(void) {
     fprintf(stderr, "  --no-repack weights as in the file (default)\n");
     fprintf(stderr, "  --act256    one activation scale per 256 values (not 32): faster i-quant / K-quant prefill, slightly\n");
     fprintf(stderr, "              different results; default for files mostly of those types (--no-act256: per 32)\n");
+    fprintf(stderr, "  --fast-act  opt-in 6-bit AVX2 activation quantization: faster IQ4_XS / Q8_0 / Q4T prefill on AVX2/Zen 2\n");
+    fprintf(stderr, "              CPUs (slightly lossy; default off; ignored on AVX-512 VNNI)\n");
     fprintf(stderr, "  --repack-info  what --repack costs (RAM) and gains here (a decode step, a 4-row pass; the current threads)\n");
     fprintf(stderr, "              per type: loads and times the model with each choice in turn (~4 loads), then exits\n");
     fprintf(stderr, "  -i <string> input prompt (chat: one turn, then exit; without -i, one turn per stdin line,\n");
@@ -1144,6 +1146,7 @@ int main(int argc, char *argv[]) {
     int mtp_vocab = -1;         // --mtp-vocab (-D mtp: RqMtpOpts.vocab; 0 all; -1: RQ_MTP_VOCAB_DEFAULT)
     int repack = 0, repack_info = 0; // --repack[=LIST] / --no-repack (-1): RqModelOpts.repack; --repack-info
     int act256 = 0;             // --act256 / --no-act256: RqModelOpts.act256 (0: the file's choice)
+    int fast_act = 0;           // --fast-act: RqModelOpts.fast_act (opt-in 6-bit AVX2 prefill activation quant)
     int load_only = 0;          // --load-only: validate the model and tensor headers, then exit
     const char *ids_arg = NULL; // --ids: -m logits' prompt as comma-separated token ids (test fixtures with a fake tokenizer)
     const char *loop_adapter = NULL; // --loop-adapter: optional Looped-Qwen3.8-Flash-Next safetensors overlay
@@ -1155,6 +1158,7 @@ int main(int argc, char *argv[]) {
         // the flags without a value (i - 1: the loop's step is 2)
         if (!strcmp(argv[i], "--act256")) { act256 = 1; i--; continue; }
         if (!strcmp(argv[i], "--no-act256")) { act256 = -1; i--; continue; }
+        if (!strcmp(argv[i], "--fast-act")) { fast_act = 1; i--; continue; }
         if (!strcmp(argv[i], "--load-only")) { load_only = 1; i--; continue; }
         if (!strcmp(argv[i], "--ids")) {
             if (i + 1 >= argc) error_usage();
@@ -1311,6 +1315,7 @@ int main(int argc, char *argv[]) {
     int dequant = strcmp(mode, "dequant") == 0;
     RqModelOpts o = { ctx_length, 0, dequant, mem, rq_kv_bits(kv_type), page_cache, 0, repack };
     o.act256 = act256;
+    o.fast_act = fast_act;
     o.load_only = load_only;
     o.loop_adapter = loop_adapter;
     o.loop_passes = loop_passes;

@@ -481,6 +481,8 @@ static inline void q4e_att_gate_row(const float *acc, const float *gh, float *ou
 
 #if defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512VL__) && !defined(GWENEDEG_GENERIC)
 #define Q4E_Q8_NEEDS_SUM32 1
+#elif defined(__AVX2__) && defined(__FMA__) && defined(__F16C__) && !defined(GWENEDEG_GENERIC)
+#define Q4E_Q8_NEEDS_SUM32 q4e_fast_act_enabled()
 #else
 #define Q4E_Q8_NEEDS_SUM32 0
 #endif
@@ -921,6 +923,7 @@ static inline Q4eQxView q4e_sh_qx_view(const Q4eScratch *Sc, int k) {
     V.sx_stride = k >> 5;
     V.s16_stride = k >> 4;
     V.s32_stride = k >> 5;
+    V.fast_act = q4e_fast_act_enabled();
     return V;
 }
 
@@ -935,6 +938,7 @@ static inline Q4eQxView q4e_moe_qx_view(const Q4eScratch *Sc, int k, int goff) {
     V.sx_stride = sxs;
     V.s16_stride = s16s;
     V.s32_stride = s32s;
+    V.fast_act = q4e_fast_act_enabled();
     return V;
 }
 
@@ -5333,7 +5337,7 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                             Q4eQxView sh_qx_b = {
                                 sh_qx.qx + (size_t)b0 * sh_qx.qx_stride, sh_qx.sx + (size_t)b0 * sh_qx.sx_stride,
                                 sh_qx.sumx16 + (size_t)b0 * sh_qx.s16_stride, sh_qx.sumx32 + (size_t)b0 * sh_qx.s32_stride,
-                                sh_qx.qx_stride, sh_qx.sx_stride, sh_qx.s16_stride, sh_qx.s32_stride
+                                sh_qx.qx_stride, sh_qx.sx_stride, sh_qx.s16_stride, sh_qx.s32_stride, sh_qx.fast_act
                             };
                             q4e_mat_qx(&L->sh_gate, D, Sc->cur + (size_t)b0 * D, D, &sh_qx_b, gu_qmode, gbuf - i0, 16, bn, i0, i1, tmp);
                             q4e_mat_qx(&L->sh_up,   D, Sc->cur + (size_t)b0 * D, D, &sh_qx_b, gu_qmode, ubuf - i0, 16, bn, i0, i1, tmp);

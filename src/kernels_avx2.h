@@ -84,6 +84,31 @@ static inline int q8a_has_m128(const int8_t *x, int n) {
     return 0;
 }
 
+static inline int q8a_all_le31(const int8_t *x, int n) {
+    const __m256i p31 = _mm256_set1_epi8(31);
+    const __m256i m31 = _mm256_set1_epi8(-31);
+    int i = 0;
+    for (; i + 32 <= n; i += 32) {
+        __m256i v = _mm256_loadu_si256((const __m256i *)(x + i));
+        __m256i c = _mm256_max_epi8(_mm256_min_epi8(v, p31), m31);
+        if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, c)) != -1) return 0;
+    }
+    for (; i < n; i++) if (x[i] > 31 || x[i] < -31) return 0;
+    return 1;
+}
+
+static inline int32_t q8a_sumx_group(const int8_t *x, int gsz) {
+    const __m256i ones8 = _mm256_set1_epi8(1);
+    const __m256i ones16 = _mm256_set1_epi16(1);
+    __m256i s = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, _mm256_loadu_si256((const __m256i *)x)), ones16);
+    if (gsz == 64)
+        s = _mm256_add_epi32(s, _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, _mm256_loadu_si256((const __m256i *)(x + 32))), ones16));
+    __m128i lo = _mm_add_epi32(_mm256_castsi256_si128(s), _mm256_extracti128_si256(s, 1));
+    lo = _mm_add_epi32(lo, _mm_srli_si128(lo, 8));
+    lo = _mm_add_epi32(lo, _mm_srli_si128(lo, 4));
+    return _mm_cvtsi128_si32(lo);
+}
+
 static inline __m256i q8a_dp_fast(__m256i acc, __m256i aw, __m256i w, __m256i xv, __m256i ones) {
     return _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(xv, w)), ones));
 }
@@ -103,6 +128,59 @@ static inline __attribute__((always_inline)) __m256 q8a_fold(__m256 acc, __m256 
     __m256 sc = _mm256_mul_ps(ws, _mm256_set1_ps(xs));
     __m256 p = _mm256_mul_ps(sc, _mm256_cvtepi32_ps(isum));
     return _mm256_add_ps(acc, p);
+}
+
+// Ultra-fast zero-spill 8x8 M=2 deferred-vpmaddwd K-chunk microkernel for |x| <= 31 (--fast-act):
+// w_u = w ^ 0x80 in [0, 255], 2*2*255*31 = 31620 <= 32767 (ZERO vpabsb, ZERO vpsignb, 2x fewer vpmaddwd!).
+// 0-ULP bit-exact with dot_q8 for all |x| <= 31.
+static void __attribute__((noinline)) q8a_kchunk_u8_m2_8(
+    const uint8_t *wp, int g0, int g1, int gsz,
+    const int8_t *x, size_t ldx, const float *xs, size_t ldxs,
+    const int32_t sumx[32][48], float acc[32][8], int a_off) {
+    const __m256i x80 = _mm256_set1_epi8((char)0x80);
+    const __m256i ones = _mm256_set1_epi16(1);
+    const int nst = gsz >> 2;
+    const size_t gbytes = (size_t)Q8A_GROUP(gsz);
+    const int8_t *xp[8];
+    const float *sp[8];
+    for (int c = 0; c < 8; c++) {
+        xp[c] = x + (size_t)c * ldx;
+        sp[c] = xs + (size_t)c * ldxs;
+    }
+    for (int g = g0; g < g1; g++) {
+        const uint8_t *wg = wp + (size_t)g * gbytes;
+        size_t xbase = (size_t)g * (size_t)gsz;
+        int gl = g - g0;
+        __m256i a0 = _mm256_set1_epi32(sumx[a_off + 0][gl]), a1 = _mm256_set1_epi32(sumx[a_off + 1][gl]);
+        __m256i a2 = _mm256_set1_epi32(sumx[a_off + 2][gl]), a3 = _mm256_set1_epi32(sumx[a_off + 3][gl]);
+        __m256i a4 = _mm256_set1_epi32(sumx[a_off + 4][gl]), a5 = _mm256_set1_epi32(sumx[a_off + 5][gl]);
+        __m256i a6 = _mm256_set1_epi32(sumx[a_off + 6][gl]), a7 = _mm256_set1_epi32(sumx[a_off + 7][gl]);
+#if defined(__GNUC__) && !defined(__clang__)
+        #pragma GCC unroll 1
+#endif
+        for (int st = 0; st < nst; st += 2) {
+            __m256i w0 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(wg + (size_t)st * 32)), x80);
+            __m256i w1 = _mm256_xor_si256(_mm256_loadu_si256((const __m256i *)(wg + (size_t)(st + 1) * 32)), x80);
+            size_t xo = xbase + (size_t)st * 4;
+            a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_add_epi16(_mm256_maddubs_epi16(w0, q8a_bc4(xp[0] + xo)), _mm256_maddubs_epi16(w1, q8a_bc4(xp[0] + xo + 4))), ones));
+            a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_add_epi16(_mm256_maddubs_epi16(w0, q8a_bc4(xp[1] + xo)), _mm256_maddubs_epi16(w1, q8a_bc4(xp[1] + xo + 4))), ones));
+            a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(_mm256_add_epi16(_mm256_maddubs_epi16(w0, q8a_bc4(xp[2] + xo)), _mm256_maddubs_epi16(w1, q8a_bc4(xp[2] + xo + 4))), ones));
+            a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(_mm256_add_epi16(_mm256_maddubs_epi16(w0, q8a_bc4(xp[3] + xo)), _mm256_maddubs_epi16(w1, q8a_bc4(xp[3] + xo + 4))), ones));
+            a4 = _mm256_add_epi32(a4, _mm256_madd_epi16(_mm256_add_epi16(_mm256_maddubs_epi16(w0, q8a_bc4(xp[4] + xo)), _mm256_maddubs_epi16(w1, q8a_bc4(xp[4] + xo + 4))), ones));
+            a5 = _mm256_add_epi32(a5, _mm256_madd_epi16(_mm256_add_epi16(_mm256_maddubs_epi16(w0, q8a_bc4(xp[5] + xo)), _mm256_maddubs_epi16(w1, q8a_bc4(xp[5] + xo + 4))), ones));
+            a6 = _mm256_add_epi32(a6, _mm256_madd_epi16(_mm256_add_epi16(_mm256_maddubs_epi16(w0, q8a_bc4(xp[6] + xo)), _mm256_maddubs_epi16(w1, q8a_bc4(xp[6] + xo + 4))), ones));
+            a7 = _mm256_add_epi32(a7, _mm256_madd_epi16(_mm256_add_epi16(_mm256_maddubs_epi16(w0, q8a_bc4(xp[7] + xo)), _mm256_maddubs_epi16(w1, q8a_bc4(xp[7] + xo + 4))), ones));
+        }
+        __m256 ws = _mm256_loadu_ps((const float *)(wg + (size_t)Q8A_ROWS * (size_t)gsz));
+        _mm256_storeu_ps(acc[a_off + 0], q8a_fold(_mm256_loadu_ps(acc[a_off + 0]), ws, sp[0][g], a0));
+        _mm256_storeu_ps(acc[a_off + 1], q8a_fold(_mm256_loadu_ps(acc[a_off + 1]), ws, sp[1][g], a1));
+        _mm256_storeu_ps(acc[a_off + 2], q8a_fold(_mm256_loadu_ps(acc[a_off + 2]), ws, sp[2][g], a2));
+        _mm256_storeu_ps(acc[a_off + 3], q8a_fold(_mm256_loadu_ps(acc[a_off + 3]), ws, sp[3][g], a3));
+        _mm256_storeu_ps(acc[a_off + 4], q8a_fold(_mm256_loadu_ps(acc[a_off + 4]), ws, sp[4][g], a4));
+        _mm256_storeu_ps(acc[a_off + 5], q8a_fold(_mm256_loadu_ps(acc[a_off + 5]), ws, sp[5][g], a5));
+        _mm256_storeu_ps(acc[a_off + 6], q8a_fold(_mm256_loadu_ps(acc[a_off + 6]), ws, sp[6][g], a6));
+        _mm256_storeu_ps(acc[a_off + 7], q8a_fold(_mm256_loadu_ps(acc[a_off + 7]), ws, sp[7][g], a7));
+    }
 }
 
 // Fast zero-spill 8x6 K-chunk microkernel (for x in [-127, 127]): 6 acc + w + aw + ones + x + tmp = 11 YMM!
@@ -211,13 +289,50 @@ static void q8a_gemm_item(float *out, int ldo, const uint8_t *wp, int d, int t, 
     int rb0 = t * 4, rb = nblk - rb0 < 4 ? nblk - rb0 : 4;
     int b0 = ch * nbi;
     int b1 = b0 + nbi < nb ? b0 + nbi : nb;
-    int m128 = 0;
-    for (int b = b0; b < b1 && !m128; b++)
-        if (q8a_has_m128(xq + (size_t)b * ldx, k)) m128 = 1;
-    // L1d K-blocking: G_BLK * Q8A_GROUP(gs) ~ 14 KB (100% L1-resident across T_BLK=24 tokens!)
+    int m128 = 0, le31 = 1;
+    for (int b = b0; b < b1; b++) {
+        const int8_t *xb = xq + (size_t)b * ldx;
+        if (le31 && !q8a_all_le31(xb, k)) le31 = 0;
+        if (!le31 && !m128 && q8a_has_m128(xb, k)) { m128 = 1; break; }
+    }
+    // L1d K-blocking: G_BLK * Q8A_GROUP(gs) ~ 14 KB (100% L1-resident across T_BLK tokens!)
     const int G_BLK = (gs == 32) ? 48 : 24;
-    const int T_BLK = 24;
+    const int T_BLK = le31 ? 32 : 24;
     float acc[32][8] __attribute__((aligned(32)));
+    int32_t sumx[32][48];
+    if (le31) {
+        // Compute -128 * sum(x) once per (tb, g0) block across all rb=4 row-groups!
+        for (int tb = b0; tb < b1; tb += T_BLK) {
+            int tbn = b1 - tb < T_BLK ? b1 - tb : T_BLK;
+            float acc4[4][32][8] __attribute__((aligned(32)));
+            for (int r0 = 0; r0 < rb; r0++) memset(acc4[r0], 0, (size_t)tbn * 8 * sizeof(float));
+            for (int g0 = 0; g0 < ng; g0 += G_BLK) {
+                int g1 = g0 + G_BLK < ng ? g0 + G_BLK : ng;
+                int n8 = tbn & ~7;
+                for (int c = 0; c < n8; c++) {
+                    const int8_t *xc = xq + (size_t)(tb + c) * ldx;
+                    for (int g = g0; g < g1; g++)
+                        sumx[c][g - g0] = -128 * q8a_sumx_group(xc + (size_t)g * (size_t)gs, gs);
+                }
+                for (int r0 = 0; r0 < rb; r0++) {
+                    const uint8_t *wt = wp + (size_t)(rb0 + r0) * bstride;
+                    int to = 0;
+                    for (; to + 8 <= tbn; to += 8)
+                        q8a_kchunk_u8_m2_8(wt, g0, g1, gs, xq + (size_t)(tb + to) * ldx, ldx,
+                                           xs + (size_t)(tb + to) * ldxs, ldxs, sumx, acc4[r0], to);
+                    if (to < tbn)
+                        q8a_kchunk_fast_rem(wt, g0, g1, gs, tbn - to, xq + (size_t)(tb + to) * ldx, ldx,
+                                            xs + (size_t)(tb + to) * ldxs, ldxs, acc4[r0], to);
+                }
+            }
+            for (int r0 = 0; r0 < rb; r0++) {
+                float *ob_row = out + (size_t)(rb0 + r0) * Q8A_ROWS;
+                for (int c = 0; c < tbn; c++)
+                    _mm256_storeu_ps(ob_row + (size_t)(tb + c) * ldo, _mm256_load_ps(acc4[r0][c]));
+            }
+        }
+        return;
+    }
     for (int r0 = 0; r0 < rb; r0++) {
         const uint8_t *wt = wp + (size_t)(rb0 + r0) * bstride;
         float *ob_row = out + (size_t)(rb0 + r0) * Q8A_ROWS;

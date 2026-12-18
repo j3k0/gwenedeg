@@ -95,6 +95,9 @@ typedef struct {
     const char *loop_adapter; // optional Looped-Qwen3.8-Flash-Next .safetensors adapter overlay (qwen4exp only)
     int loop_passes;    // number of core passes T when loop_adapter is set (0 = default 2; 1 = stock identity)
     float loop_cd_omega;// optional LoopCD-Hidden strength (0.0 = off)
+    int fast_act;       // opt-in 6-bit AVX2 activation quantization (gwenedeg --fast-act; 0 = off/env, > 0 = on, < 0 = off):
+                        // unlocks deferred vpmaddwd & removes vpsignb on AVX2/Zen 2 IQ4_XS/Q8_0/Q4T prefill (+50-120%,
+                        // slightly lossy; ignored on AVX-512 VNNI / NEON / generic builds)
 } RqModelOpts;
 enum { RQ_REPACK_ALL = 1, RQ_REPACK_IQ3_S = 2, RQ_REPACK_IQ3_XXS = 4 };
 
@@ -161,6 +164,7 @@ typedef struct {
                            // rq_seq_checkpoint_at); 0 for Qwen3
     unsigned long long fingerprint; // of the model file (its size, first MiB, last 64 KiB): the owner of saved sequences
     int act256;            // one activation scale per 256 (RqModelOpts.act256 as taken: the file's choice or forced)
+    int fast_act;          // opt-in 6-bit AVX2 activation quantization (RqModelOpts.fast_act as taken)
     int inkling;           // an inkling2_loop model (the looped MoE; loader only until its forward pass lands)
     int hdim;              // MTP hidden state width (dim for Qwen3/3.5, hc * dim for qwen4exp)
 } RqModelInfo;

@@ -24,7 +24,23 @@ typedef struct {
     int sx_stride;
     int s16_stride;
     int s32_stride;
+    int fast_act;
 } Q4eQxView;
+
+#if defined(__AVX2__) && defined(__FMA__) && defined(__F16C__) && !defined(__AVX512VNNI__) && !defined(GWENEDEG_GENERIC)
+static int q4e_fast_act_flag = -1;
+static inline void q4e_set_fast_act(int v) { q4e_fast_act_flag = v ? 1 : 0; }
+static inline int q4e_fast_act_enabled(void) {
+    if (q4e_fast_act_flag < 0) {
+        const char *e = getenv("GWENEDEG_FAST_ACT");
+        q4e_fast_act_flag = (e && e[0] == '1') ? 1 : 0;
+    }
+    return q4e_fast_act_flag;
+}
+#else
+static inline void q4e_set_fast_act(int v) { (void)v; }
+static inline int q4e_fast_act_enabled(void) { return 0; }
+#endif
 
 #if (defined(__AVX512VNNI__) && defined(__AVX512BW__) && defined(__AVX512VL__) && !defined(GWENEDEG_GENERIC)) || \
     (defined(__AVX2__) && defined(__FMA__) && defined(__F16C__) && !defined(GWENEDEG_GENERIC))
@@ -37,7 +53,7 @@ typedef struct {
 typedef struct {
     uint64_t gen;
     const float *x;
-    int ldx, k, bn, qx_stride;
+    int ldx, k, bn, qx_stride, fast_act;
     int8_t  qx[Q4E_VNNI_CAP * (Q4E_VNNI_MAXK + Q4E_QX_PAD)];
     float   sx[Q4E_VNNI_CAP][Q4E_VNNI_MAXK / 32];
     int32_t sumx8[Q4E_VNNI_CAP][Q4E_VNNI_MAXK / 8];
@@ -59,6 +75,7 @@ static inline Q4eQxView q4e_qx_view_from_cache(const Q4eQxCache *C) {
     V.sx_stride = Q4E_VNNI_MAXK / 32;
     V.s16_stride = Q4E_VNNI_MAXK / 16;
     V.s32_stride = Q4E_VNNI_MAXK / 32;
+    V.fast_act = C->fast_act;
     return V;
 }
 
@@ -2152,6 +2169,11 @@ static inline __m128i q4e_pack16_i32_to_i8(__m256i i0, __m256i i1) {
 
 static inline void q4e_k_quant_x32(const float *x, int k, int8_t *qx, float *sx, int32_t *sumx32) {
     const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    const int fa = q4e_fast_act_enabled();
+    const float qmf = fa ? 31.0f : 127.0f;
+    const float inv_qmf = fa ? (1.0f / 31.0f) : (1.0f / 127.0f);
+    const __m256i cmin = _mm256_set1_epi32(fa ? -31 : -127);
+    const __m256i cmax = _mm256_set1_epi32(fa ? 31 : 127);
     const int ng = k >> 5;
     for (int g = 0; g < ng; g++) {
         const float *xg = x + (size_t)g * 32;
@@ -2165,12 +2187,18 @@ static inline void q4e_k_quant_x32(const float *x, int k, int8_t *qx, float *sx,
             _mm256_storeu_si256((__m256i *)(qx + (size_t)g * 32), _mm256_setzero_si256());
             continue;
         }
-        sx[g] = amax * (1.0f / 127.0f);
-        __m256 inv = _mm256_set1_ps(127.0f / amax);
+        sx[g] = amax * inv_qmf;
+        __m256 inv = _mm256_set1_ps(qmf / amax);
         __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(v0, inv));
         __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(v1, inv));
         __m256i i2 = _mm256_cvtps_epi32(_mm256_mul_ps(v2, inv));
         __m256i i3 = _mm256_cvtps_epi32(_mm256_mul_ps(v3, inv));
+        if (fa) {
+            i0 = _mm256_min_epi32(_mm256_max_epi32(i0, cmin), cmax);
+            i1 = _mm256_min_epi32(_mm256_max_epi32(i1, cmin), cmax);
+            i2 = _mm256_min_epi32(_mm256_max_epi32(i2, cmin), cmax);
+            i3 = _mm256_min_epi32(_mm256_max_epi32(i3, cmin), cmax);
+        }
         if (sumx32) sumx32[g] = q4e_hsum8_i32(_mm256_add_epi32(_mm256_add_epi32(i0, i1), _mm256_add_epi32(i2, i3)));
         _mm_storeu_si128((__m128i *)(qx + (size_t)g * 32), q4e_pack16_i32_to_i8(i0, i1));
         _mm_storeu_si128((__m128i *)(qx + (size_t)g * 32 + 16), q4e_pack16_i32_to_i8(i2, i3));
@@ -2180,6 +2208,11 @@ static inline void q4e_k_quant_x32(const float *x, int k, int8_t *qx, float *sx,
 static inline void q4e_k_quant_x256(const float *x, int k, int8_t *qx, float *sx,
                                     int32_t *sumx8, int32_t *sumx16, int32_t *sumx32) {
     const __m256 abs_mask = _mm256_castsi256_ps(_mm256_set1_epi32(0x7fffffff));
+    const int fa = q4e_fast_act_enabled();
+    const float qmf = fa ? 34.0f : 127.0f;
+    const float inv_qmf = fa ? (1.0f / 34.0f) : (1.0f / 127.0f);
+    const __m256i cmin = _mm256_set1_epi32(fa ? -34 : -127);
+    const __m256i cmax = _mm256_set1_epi32(fa ? 34 : 127);
     const int nsb = k >> 8;
     for (int s = 0; s < nsb; s++) {
         const float *xs = x + (size_t)s * 256;
@@ -2197,14 +2230,20 @@ static inline void q4e_k_quant_x256(const float *x, int k, int8_t *qx, float *sx
             memset(sumx32 + (size_t)s * 8, 0, 8 * sizeof(int32_t));
             continue;
         }
-        sx[s] = amax * (1.0f / 127.0f);
-        __m256 inv = _mm256_set1_ps(127.0f / amax);
+        sx[s] = amax * inv_qmf;
+        __m256 inv = _mm256_set1_ps(qmf / amax);
         for (int g = 0; g < 8; g++) {
             const float *xg = xs + g * 32;
             __m256i i0 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xg), inv));
             __m256i i1 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xg + 8), inv));
             __m256i i2 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xg + 16), inv));
             __m256i i3 = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_loadu_ps(xg + 24), inv));
+            if (fa) {
+                i0 = _mm256_min_epi32(_mm256_max_epi32(i0, cmin), cmax);
+                i1 = _mm256_min_epi32(_mm256_max_epi32(i1, cmin), cmax);
+                i2 = _mm256_min_epi32(_mm256_max_epi32(i2, cmin), cmax);
+                i3 = _mm256_min_epi32(_mm256_max_epi32(i3, cmin), cmax);
+            }
             int32_t a0 = q4e_hsum8_i32(i0), a1 = q4e_hsum8_i32(i1), a2 = q4e_hsum8_i32(i2), a3 = q4e_hsum8_i32(i3);
             if (sumx8) {
                 sumx8[s * 32 + 4 * g + 0] = a0; sumx8[s * 32 + 4 * g + 1] = a1;
@@ -2221,8 +2260,9 @@ static inline void q4e_k_quant_x256(const float *x, int k, int8_t *qx, float *sx
 static inline const Q4eQxCache *q4e_k_get_qx32(const float *xb, int ldx, int k, int bn) {
     Q4eQxCache *C = q4e_thr_qcache32; if (!C) C = q4e_thr_qcache32 = calloc(1, sizeof(*C));
     int eff_ldx = bn > 1 ? ldx : 0;
-    if (C->gen == q4e_thr_qgen && C->x == xb && C->ldx == eff_ldx && C->k == k && C->bn == bn) return C;
-    C->gen = q4e_thr_qgen; C->x = xb; C->ldx = eff_ldx; C->k = k; C->bn = bn; C->qx_stride = k + Q4E_QX_PAD;
+    int fa = q4e_fast_act_enabled();
+    if (C->gen == q4e_thr_qgen && C->x == xb && C->ldx == eff_ldx && C->k == k && C->bn == bn && C->fast_act == fa) return C;
+    C->gen = q4e_thr_qgen; C->x = xb; C->ldx = eff_ldx; C->k = k; C->bn = bn; C->qx_stride = k + Q4E_QX_PAD; C->fast_act = fa;
     for (int t = 0; t < bn; t++)
         q4e_k_quant_x32(xb + (size_t)t * ldx, k, (C->qx + (size_t)t * C->qx_stride), C->sx[t], C->sumx32[t]);
     return C;
@@ -2231,8 +2271,9 @@ static inline const Q4eQxCache *q4e_k_get_qx32(const float *xb, int ldx, int k, 
 static inline const Q4eQxCache *q4e_k_get_qx256(const float *xb, int ldx, int k, int bn) {
     Q4eQxCache *C = q4e_thr_qcache256; if (!C) C = q4e_thr_qcache256 = calloc(1, sizeof(*C));
     int eff_ldx = bn > 1 ? ldx : 0;
-    if (C->gen == q4e_thr_qgen && C->x == xb && C->ldx == eff_ldx && C->k == k && C->bn == bn) return C;
-    C->gen = q4e_thr_qgen; C->x = xb; C->ldx = eff_ldx; C->k = k; C->bn = bn; C->qx_stride = k + Q4E_QX_PAD;
+    int fa = q4e_fast_act_enabled();
+    if (C->gen == q4e_thr_qgen && C->x == xb && C->ldx == eff_ldx && C->k == k && C->bn == bn && C->fast_act == fa) return C;
+    C->gen = q4e_thr_qgen; C->x = xb; C->ldx = eff_ldx; C->k = k; C->bn = bn; C->qx_stride = k + Q4E_QX_PAD; C->fast_act = fa;
     for (int t = 0; t < bn; t++)
         q4e_k_quant_x256(xb + (size_t)t * ldx, k, (C->qx + (size_t)t * C->qx_stride), C->sx[t], C->sumx8[t], C->sumx16[t], C->sumx32[t]);
     return C;

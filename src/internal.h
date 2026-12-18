@@ -134,6 +134,7 @@ typedef struct {
                   // by matvec_rows / the GEMMs
     int act256;   // matmul weights of a model loaded with RqModelOpts.act256: the Q2_K / i-quant kernels take the
                   // activations' one scale per 256 (iquants.h iqf_*), the others read it per group as any scale
+    int fast_act; // opt-in 6-bit AVX2 activation quantization (RqModelOpts.fast_act; 0 = off)
 } QuantizedTensor;
 
 // The MTP (multi-token prediction) block of a qwen35 file with nextn_predict_layers 1 (Qwen3.8-27B's blk.64, after the
@@ -318,6 +319,7 @@ struct RqModel {
     int repack;                 // RqModelOpts.repack (RQ_REPACK_*; 0 none): IQ3_XXS / IQ3_S matmul weights as 4-bit codes
                                 // (iq_repack_type; an MTP view: its target's)
     int act256;                 // RqModelOpts.act256 as taken (forward.c quantize_act; an MTP view: its target's)
+    int fast_act;               // RqModelOpts.fast_act as taken (6-bit AVX2 prefill activation quant; default 0)
     // derived shape parameters of the forward passes (checked at load)
     int kv_dim, all_heads_dim, kv_mul;
     int hdim;                   // hidden state width for MTP (config.dim for Qwen3/3.5, hc * dim for qwen4exp)

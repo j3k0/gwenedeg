@@ -1082,9 +1082,37 @@ static void quantize256(QuantizedTensor *qx, const float *x, int n) {
     }
 }
 
+static void quantize_fast31(QuantizedTensor *qx, const float *x, int n) {
+    // --fast-act (AVX2 opt-in): symmetric 6-bit [-31, 31] quantization per GS values.
+    // Unlocks M=2 deferred vpmaddwd + zero vpabsb/vpsignb in q8a_kchunk_u8_m2_8.
+    const int gs = GS;
+    for (int group = 0; group < n / gs; group++) {
+        const float *restrict xg = x + (size_t)group * gs;
+        int8_t *restrict qg = qx->q + (size_t)group * gs;
+        float wmax = 0;
+        for (int i = 0; i < gs; i++) {
+            float val = fabsf(xg[i]);
+            if (val > wmax) wmax = val;
+        }
+        qx->s[group] = wmax * (1.0f / 31.0f);
+        if (!(wmax > 0)) {
+            memset(qg, 0, gs);
+            continue;
+        }
+        float inv = 31.0f / wmax;
+        for (int i = 0; i < gs; i++) {
+            float v = xg[i] * inv;
+            int32_t q = (int32_t)(v + copysignf(0.49999997f, v));
+            if (q > 31) q = 31; else if (q < -31) q = -31;
+            qg[i] = (int8_t)q;
+        }
+    }
+}
+
 static inline void quantize_act(const RqModel *m, QuantizedTensor *qx, float *x, int n) {
-    // a matmul's activations: per 256 under RqModelOpts.act256, else per GS (quantize)
+    // a matmul's activations: per 256 under RqModelOpts.act256, else per GS (quantize; --fast-act: 6-bit [-31,31])
     if (m->act256) quantize256(qx, x, n);
+    else if (m->fast_act) quantize_fast31(qx, x, n);
     else quantize(qx, x, n);
 }
 
@@ -3271,6 +3299,8 @@ static void q4e_worker(void *arg, int tid, int nt) {
 
 static int q4e_step(RqCtx *c, RqSeq *s, const int *tokens, int n, float *logits, float *hidden, const float *h_in, int last) {
     c->q4e_err = 0;
+    q4e_set_fast_act(c->m->fast_act);
+    q4t_set_fast_act(c->m->fast_act);
     if (!q4e_scratch_ensure(c, n))
         return ctx_fail(c, RQ_ERR_NOMEM, "qwen4exp: no memory for scratch");
     int e = q4e_seq_ensure(s);

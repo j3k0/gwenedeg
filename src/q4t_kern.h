@@ -413,6 +413,7 @@ static inline void q4t_act_alloc(Q4tAct *A, int nb, int k) {
     A->k = k;
     A->qx_stride = (k + 63) & ~63;
     A->ng_stride = ((k / Q4T_GROUP_K) + 15) & ~15;
+    A->fast_act  = 0;
     size_t qx_sz = ((size_t)nb * A->qx_stride + 63) & ~(size_t)63;
     size_t sx_sz = ((size_t)nb * A->ng_stride * sizeof(float) + 63) & ~(size_t)63;
     size_t s3_sz = ((size_t)nb * A->ng_stride * sizeof(int32_t) + 63) & ~(size_t)63;
@@ -1061,6 +1062,7 @@ static inline void q4t_matmul_rows_i0i1(const uint8_t *wbuf, int k,
     A.k = k;
     A.qx_stride = qx_stride;
     A.ng_stride = sx_stride;
+    A.fast_act  = q4t_fast_act_enabled();
 
     if ((i0 & 15) == 0) {
         int mt0 = i0 >> 4;

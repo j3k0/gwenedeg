@@ -411,7 +411,9 @@ static inline void q4t_quant_row(const float *x, int k, int8_t *qx, float *sx, i
 static inline void q4t_act_alloc(Q4tAct *A, int nb, int k) {
     A->nb = nb;
     A->k = k;
-    A->qx_stride = (k + 63) & ~63;
+    int qxs = (k + 63) & ~63;
+    if ((qxs & 511) == 0) qxs += 64; /* avoid L1d 8-way set thrashing on power-of-2 K (e.g. 2048) */
+    A->qx_stride = qxs;
     A->ng_stride = ((k / Q4T_GROUP_K) + 15) & ~15;
     A->fast_act  = 0;
     size_t qx_sz = ((size_t)nb * A->qx_stride + 63) & ~(size_t)63;

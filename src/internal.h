@@ -442,6 +442,10 @@ void *ctx_sampler_scratch_threads(RqCtx *c, int nt); // nt x vocab_size * 8 byte
 int ctx_vocab(const RqCtx *c);
 // sampler.c
 float random_f32(unsigned long long *state);
+int rq_dist_from_logits(const float *logits, int V, const RqSampling *cfg, float *p_out, void *scratch, float *max_p_out);
+int rq_sample_from_dist(const float *p, int V, float coin);
+int rq_sample_residual(const float *p, const float *q, int V, float coin);
+int rq_gen_accept(RqGen *g, int pos, int next);
 int forward_model_init(RqModel *m); // the derived shape parameters; 0 if the shape is not supported
 
 // forward.c: the bytes of a context's NariQ scratch for batches of nb rows on nt threads (rq_ctx_new's, trl_pass)
@@ -458,6 +462,16 @@ void seq_kv_populate(const RqSeq *s, int n, int it);
 // view's h input rows h_in (n x dim; NULL: zeros; RQ_ERR_ARG on another model): the same logits, cache and state as
 // without them (the speculative loop's MTP drafter, spec.c; tests/api_test.c --mtp)
 int fw_rows(RqCtx *c, RqSeq *s, const int *tokens, int n, int mode, float *out, float **logits, float *hidden, const float *h_in);
+// Speculative tree verification (DFS preorder: parent[0] = -1, 0 <= parent[b] < b, depth[b] = depth[parent[b]] + 1)
+#define RQ_TREE_MAX 16
+typedef struct {
+    int n;
+    int tok[RQ_TREE_MAX];
+    int parent[RQ_TREE_MAX];
+    int depth[RQ_TREE_MAX];
+} RqSpecTree;
+int fw_rows_tree(RqCtx *c, RqSeq *s, const RqSpecTree *tree, float *out, float **logits, float *hidden);
+int rq_tree_commit(RqCtx *c, RqSeq *s, const RqSpecTree *tree, const int *path, int path_len);
 // spec.c: an MTP view sequence's hvalid, hpos and hprev (RqSeq above; tests/api_test.c --spec's mtp_lockstep)
 void mtp_seq_state(const RqSeq *s, int *hvalid, int *hpos, const float **hprev);
 

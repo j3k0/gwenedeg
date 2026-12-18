@@ -369,13 +369,9 @@ void rq_gen_start(RqGen *g, RqSeq *s, const RqSampling *cfg, int max_new, const 
             random_f32(rq_seq_rng(s));
 }
 
-int rq_gen_step(RqGen *g, RqCtx *c, int pos, float *logits) {
-    // one token of the loop: report the logits, sample, then the stop checks in rq_generate's order
+int rq_gen_accept(RqGen *g, int pos, int next) {
     RqSeq *s = g->s;
     const RqCallbacks *cb = g->cb;
-    if (cb && cb->on_logits)
-        cb->on_logits(cb->user, pos, logits);
-    int next = rq_sample(c, s, logits, g->cfg);
     if (next < 0) return next;
     g->token = next;
     if (rq_is_end_token(s->m, next)) {
@@ -396,6 +392,16 @@ int rq_gen_step(RqGen *g, RqCtx *c, int pos, float *logits) {
         return RQ_GEN_LAST;
     }
     return RQ_GEN_NEXT;
+}
+
+int rq_gen_step(RqGen *g, RqCtx *c, int pos, float *logits) {
+    // one token of the loop: report the logits, sample, then the stop checks in rq_generate's order
+    RqSeq *s = g->s;
+    const RqCallbacks *cb = g->cb;
+    if (cb && cb->on_logits)
+        cb->on_logits(cb->user, pos, logits);
+    int next = rq_sample(c, s, logits, g->cfg);
+    return rq_gen_accept(g, pos, next);
 }
 
 unsigned long long rq_logits_hash(const float *logits, int n) {

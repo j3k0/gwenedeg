@@ -335,6 +335,311 @@ int rq_sample(RqCtx *c, RqSeq *s, float *logits, const RqSampling *cfg) {
     return sample_row(ctx_vocab(c), ctx_sampler_scratch(c), s, logits, cfg);
 }
 
+int rq_dist_from_logits(const float *logits, int V, const RqSampling *cfg, float *p_out, void *scratch, float *max_p_out) {
+    if (!logits || !p_out || V < 1 || !cfg || !(cfg->temperature > 0) || cfg->temperature != cfg->temperature)
+        return RQ_ERR_ARG;
+    const unsigned char *allow = cfg->allow;
+    const float inv_t = 1.0f / cfg->temperature;
+    ProbIndex *pi = (ProbIndex *)scratch;
+
+    if (cfg->top_k > 0 && cfg->top_k < V && pi) {
+        int k = cfg->top_k;
+        int n0 = 0, i = 0;
+        if (!allow) {
+            for (; i < V && n0 < k; i++) {
+                pi[n0].index = i;
+                pi[n0++].prob = logits[i];
+            }
+            for (int j = k / 2 - 1; j >= 0; j--) topk_sift_down(pi, k, j);
+            for (; i < V && (i & 63); i++)
+                if (logits[i] > pi[0].prob) { pi[0].index = i; pi[0].prob = logits[i]; topk_sift_down(pi, k, 0); }
+            for (; i + 64 <= V; i += 64) {
+                float m = logits[i];
+                for (int j = 1; j < 64; j++)
+                    m = logits[i + j] > m ? logits[i + j] : m;
+                if (!(m > pi[0].prob)) continue;
+                for (int j = i; j < i + 64; j++)
+                    if (logits[j] > pi[0].prob) { pi[0].index = j; pi[0].prob = logits[j]; topk_sift_down(pi, k, 0); }
+            }
+            for (; i < V; i++)
+                if (logits[i] > pi[0].prob) { pi[0].index = i; pi[0].prob = logits[i]; topk_sift_down(pi, k, 0); }
+        } else {
+            for (; i < V; i++) {
+                if (!allow[i]) continue;
+                float lv = logits[i];
+                if (n0 < k) {
+                    pi[n0].index = i;
+                    pi[n0].prob = lv;
+                    n0++;
+                    if (n0 == k) {
+                        for (int j = k / 2 - 1; j >= 0; j--) topk_sift_down(pi, k, j);
+                    }
+                } else if (lv > pi[0].prob) {
+                    pi[0].index = i;
+                    pi[0].prob = lv;
+                    topk_sift_down(pi, k, 0);
+                }
+            }
+            if (n0 == 0) return RQ_ERR_ARG;
+            if (n0 < k) {
+                for (int j = n0 / 2 - 1; j >= 0; j--) topk_sift_down(pi, n0, j);
+            }
+        }
+        for (int h = n0; h > 1; h--) {
+            ProbIndex t = pi[0];
+            pi[0] = pi[h - 1];
+            pi[h - 1] = t;
+            topk_sift_down(pi, h - 1, 0);
+        }
+        float mx = pi[0].prob;
+        double sum = 0.0;
+        for (int j = 0; j < n0; j++) {
+            float w = expf((pi[j].prob - mx) * inv_t);
+            pi[j].prob = w;
+            sum += w;
+        }
+        int m = n0;
+        double wsum = sum;
+        if (cfg->topp > 0 && cfg->topp < 1) {
+            double thr = (double)cfg->topp * sum, cum = 0.0;
+            for (int j = 0; j < n0; j++) {
+                cum += pi[j].prob;
+                if (cum > thr) { m = j + 1; wsum = cum; break; }
+            }
+        }
+        memset(p_out, 0, (size_t)V * sizeof(float));
+        float inv_w = wsum > 0.0 ? (float)(1.0 / wsum) : 0.0f;
+        for (int j = 0; j < m; j++)
+            p_out[pi[j].index] = pi[j].prob * inv_w;
+        if (max_p_out) *max_p_out = m > 0 ? pi[0].prob * inv_w : 0.0f;
+        return RQ_OK;
+    }
+
+    float mx = -1e30f;
+    int any = 0;
+    if (!allow) {
+        any = 1;
+        int i = 0;
+        mx = logits[0];
+#if defined(__AVX512F__) && !defined(GWENEDEG_GENERIC)
+        if (V >= 16) {
+            __m512 vm = _mm512_loadu_ps(logits);
+            for (i = 16; i + 16 <= V; i += 16)
+                vm = _mm512_max_ps(vm, _mm512_loadu_ps(logits + i));
+            mx = _mm512_reduce_max_ps(vm);
+        }
+#elif defined(__AVX2__) && !defined(GWENEDEG_GENERIC)
+        if (V >= 8) {
+            __m256 vm = _mm256_loadu_ps(logits);
+            for (i = 8; i + 8 <= V; i += 8)
+                vm = _mm256_max_ps(vm, _mm256_loadu_ps(logits + i));
+            __m128 hi = _mm256_extractf128_ps(vm, 1);
+            __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(vm), hi);
+            m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+            m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+            mx = _mm_cvtss_f32(m4);
+        }
+#endif
+        for (; i < V; i++)
+            if (logits[i] > mx) mx = logits[i];
+    } else {
+        for (int i = 0; i < V; i++)
+            if (allow[i]) {
+                if (!any || logits[i] > mx) mx = logits[i];
+                any = 1;
+            }
+    }
+    if (!any) return RQ_ERR_ARG;
+
+    const float cut = mx - 24.0f * cfg->temperature;
+    double sum = 0.0;
+    if (!allow) {
+        int i = 0;
+#if defined(__AVX512F__) && !defined(GWENEDEG_GENERIC)
+        __m512 vcut = _mm512_set1_ps(cut);
+        __m512 vz = _mm512_setzero_ps();
+        for (; i + 16 <= V; i += 16) {
+            __m512 vl = _mm512_loadu_ps(logits + i);
+            __mmask16 m = _mm512_cmp_ps_mask(vl, vcut, _CMP_GE_OQ);
+            if (!m) {
+                _mm512_storeu_ps(p_out + i, vz);
+            } else {
+                for (int j = 0; j < 16; j++) {
+                    if (m & (1u << j)) {
+                        float w = expf((logits[i + j] - mx) * inv_t);
+                        p_out[i + j] = w;
+                        sum += w;
+                    } else {
+                        p_out[i + j] = 0.0f;
+                    }
+                }
+            }
+        }
+#elif defined(__AVX2__) && !defined(GWENEDEG_GENERIC)
+        __m256 vcut = _mm256_set1_ps(cut);
+        __m256 vz = _mm256_setzero_ps();
+        for (; i + 8 <= V; i += 8) {
+            __m256 vl = _mm256_loadu_ps(logits + i);
+            int m = _mm256_movemask_ps(_mm256_cmp_ps(vl, vcut, _CMP_GE_OQ));
+            if (!m) {
+                _mm256_storeu_ps(p_out + i, vz);
+            } else {
+                for (int j = 0; j < 8; j++) {
+                    if (m & (1 << j)) {
+                        float w = expf((logits[i + j] - mx) * inv_t);
+                        p_out[i + j] = w;
+                        sum += w;
+                    } else {
+                        p_out[i + j] = 0.0f;
+                    }
+                }
+            }
+        }
+#endif
+        for (; i < V; i++) {
+            float lv = logits[i];
+            if (lv >= cut) {
+                float w = expf((lv - mx) * inv_t);
+                p_out[i] = w;
+                sum += w;
+            } else {
+                p_out[i] = 0.0f;
+            }
+        }
+    } else {
+        for (int i = 0; i < V; i++) {
+            float lv = logits[i];
+            if (allow[i] && lv >= cut) {
+                float w = expf((lv - mx) * inv_t);
+                p_out[i] = w;
+                sum += w;
+            } else {
+                p_out[i] = 0.0f;
+            }
+        }
+    }
+    float inv_s = sum > 0.0 ? (float)(1.0 / sum) : 0.0f;
+    float pmax = inv_s; // expf((mx - mx)*inv_t) == 1.0f, so max prob is exact inv_s!
+    {
+        int i = 0;
+#if defined(__AVX512F__) && !defined(GWENEDEG_GENERIC)
+        __m512 vinv = _mm512_set1_ps(inv_s);
+        for (; i + 16 <= V; i += 16)
+            _mm512_storeu_ps(p_out + i, _mm512_mul_ps(_mm512_loadu_ps(p_out + i), vinv));
+#elif defined(__AVX2__) && !defined(GWENEDEG_GENERIC)
+        __m256 vinv = _mm256_set1_ps(inv_s);
+        for (; i + 8 <= V; i += 8)
+            _mm256_storeu_ps(p_out + i, _mm256_mul_ps(_mm256_loadu_ps(p_out + i), vinv));
+#endif
+        for (; i < V; i++) p_out[i] *= inv_s;
+    }
+
+    if (cfg->topp > 0 && cfg->topp < 1 && pi) {
+        float cutoff = (1.0f - cfg->topp) / (float)(V - 1);
+        int n0 = topp_candidates(p_out, V, cutoff, pi);
+        if (n0 == 0) {
+            int bi = sample_argmax(p_out, V);
+            memset(p_out, 0, (size_t)V * sizeof(float));
+            p_out[bi] = 1.0f;
+            if (max_p_out) *max_p_out = 1.0f;
+            return RQ_OK;
+        }
+        for (int j = n0 / 2 - 1; j >= 0; j--) topp_sift_down(pi, n0, j);
+        int h = n0, m = 0;
+        double cum = 0.0;
+        while (h > 0) {
+            ProbIndex top = pi[0];
+            pi[0] = pi[--h];
+            if (h > 0) topp_sift_down(pi, h, 0);
+            pi[h] = top; // store extracted at end [h..n0-1]
+            m++;
+            cum += top.prob;
+            if (cum > (double)cfg->topp) break;
+        }
+        memset(p_out, 0, (size_t)V * sizeof(float));
+        float inv_c = cum > 0.0 ? (float)(1.0 / cum) : 0.0f;
+        for (int j = n0 - m; j < n0; j++)
+            p_out[pi[j].index] = pi[j].prob * inv_c;
+        pmax = pi[n0 - 1].prob * inv_c;
+    }
+    if (max_p_out) *max_p_out = pmax;
+    return RQ_OK;
+}
+
+int rq_sample_from_dist(const float *p, int V, float coin) {
+    double cdf = 0.0;
+    int last = 0, i = 0;
+#if defined(__AVX512F__) && !defined(GWENEDEG_GENERIC)
+    __m512 vz = _mm512_setzero_ps();
+    for (; i + 16 <= V; i += 16) {
+        __m512 vp = _mm512_loadu_ps(p + i);
+        __mmask16 m = _mm512_cmp_ps_mask(vp, vz, _CMP_GT_OQ);
+        if (!m) continue;
+        while (m) {
+            int j = __builtin_ctz(m);
+            m &= m - 1;
+            cdf += p[i + j];
+            last = i + j;
+            if ((double)coin < cdf) return last;
+        }
+    }
+#endif
+    for (; i < V; i++) {
+        float v = p[i];
+        if (v > 0.0f) {
+            cdf += v;
+            last = i;
+            if ((double)coin < cdf) return i;
+        }
+    }
+    return last;
+}
+
+int rq_sample_residual(const float *p, const float *q, int V, float coin) {
+    double rsum = 0.0;
+    int i = 0;
+#if defined(__AVX512F__) && !defined(GWENEDEG_GENERIC)
+    __m512 vz = _mm512_setzero_ps();
+    __m512 vsum = vz;
+    for (; i + 16 <= V; i += 16) {
+        __m512 diff = _mm512_sub_ps(_mm512_loadu_ps(p + i), _mm512_loadu_ps(q + i));
+        vsum = _mm512_add_ps(vsum, _mm512_max_ps(diff, vz));
+    }
+    rsum = (double)_mm512_reduce_add_ps(vsum);
+#endif
+    for (; i < V; i++) {
+        float d = p[i] - q[i];
+        if (d > 0.0f) rsum += d;
+    }
+    if (!(rsum > 0.0)) return rq_sample_from_dist(p, V, coin);
+    double target = (double)coin * rsum, cdf = 0.0;
+    int last = 0;
+    i = 0;
+#if defined(__AVX512F__) && !defined(GWENEDEG_GENERIC)
+    for (; i + 16 <= V; i += 16) {
+        __m512 diff = _mm512_sub_ps(_mm512_loadu_ps(p + i), _mm512_loadu_ps(q + i));
+        __mmask16 m = _mm512_cmp_ps_mask(diff, vz, _CMP_GT_OQ);
+        if (!m) continue;
+        while (m) {
+            int j = __builtin_ctz(m);
+            m &= m - 1;
+            cdf += (double)(p[i + j] - q[i + j]);
+            last = i + j;
+            if (target < cdf) return last;
+        }
+    }
+#endif
+    for (; i < V; i++) {
+        float d = p[i] - q[i];
+        if (d > 0.0f) {
+            cdf += d;
+            last = i;
+            if (target < cdf) return i;
+        }
+    }
+    return last;
+}
+
 typedef struct {
     int V, n, ncfg, next;
     char *scratch;

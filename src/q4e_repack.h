@@ -1081,19 +1081,15 @@ static void q4e_rp512_q8_0_qx(const uint8_t *kp, int k, const Q4eQxView *V, floa
                               int nb, int i0, int i1) {
     const int ng = k >> 5;
     const size_t tb = (size_t)ng * Q4E_RP_TILE_Q8_0;
-    if (nb <= 12 || ng <= 40) {
+    if (nb <= 8 || ng <= 40) {
         for (int r = i0; r < i1; r += 16) {
             int nrows = i1 - r < 16 ? i1 - r : 16;
             const uint8_t *tile = kp + (size_t)(r >> 4) * tb;
             float *ob = out + r;
             int t0 = 0;
-            for (; t0 + 11 < nb; t0 += 12)
-                q4e_rp512_q8_0_tile(tile, ng, nrows, V, t0, 12, ob, ldo, 12);
-            int rem = nb - t0;
-            if (rem >= 8) {
+            for (; t0 + 7 < nb; t0 += 8)
                 q4e_rp512_q8_0_tile(tile, ng, nrows, V, t0, 8, ob, ldo, 8);
-                t0 += 8; rem -= 8;
-            }
+            int rem = nb - t0;
             if (rem >= 4) {
                 q4e_rp512_q8_0_tile(tile, ng, nrows, V, t0, 4, ob, ldo, 4);
                 t0 += 4; rem -= 4;
@@ -1104,10 +1100,10 @@ static void q4e_rp512_q8_0_qx(const uint8_t *kp, int k, const Q4eQxView *V, floa
         }
         return;
     }
-    // L1-tiled Q8_0 GEMM: G_BLK=40 (23 KiB) stays 100% inside 32 KiB L1d across T_BLK=48 tokens (4x12 no-spill!).
+    // L1-tiled zero-spill Q8_0 GEMM: G_BLK=40 (23 KiB) stays 100% in L1d across T_BLK=64 (8x8 zero-spill: +40% vs NC=12!)
     const int G_BLK = 40;
-    const int T_BLK = 48;
-    float acc[48][16] __attribute__((aligned(64)));
+    const int T_BLK = 64;
+    float acc[64][16] __attribute__((aligned(64)));
     for (int r = i0; r < i1; r += 16) {
         int nrows = i1 - r < 16 ? i1 - r : 16;
         const uint8_t *tile = kp + (size_t)(r >> 4) * tb;
@@ -1118,13 +1114,9 @@ static void q4e_rp512_q8_0_qx(const uint8_t *kp, int k, const Q4eQxView *V, floa
             for (int g0 = 0; g0 < ng; g0 += G_BLK) {
                 int g1 = g0 + G_BLK < ng ? g0 + G_BLK : ng;
                 int to = 0;
-                for (; to + 12 <= tbn; to += 12)
-                    q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, 12, acc, to, 12);
-                int rem = tbn - to;
-                if (rem >= 8) {
+                for (; to + 8 <= tbn; to += 8)
                     q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, 8, acc, to, 8);
-                    to += 8; rem -= 8;
-                }
+                int rem = tbn - to;
                 if (rem >= 4) {
                     q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, 4, acc, to, 4);
                     to += 4; rem -= 4;

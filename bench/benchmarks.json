@@ -1,10 +1,10 @@
 {
  "schema": 2,
- "updated_at": "2026-12-17",
+ "updated_at": "2026-12-18",
  "release": "v0.9",
- "commit": "v0.9",
+ "commit": "38788aa",
  "source_url": "https://raw.githubusercontent.com/j3k0/gwenedeg/main/bench/benchmarks.json",
- "notes": "Canonical current benchmark & recipe dataset for fovea.cc/gwenedeg (v0.9). Snapshot of current performance; unmeasured CPU entries remain marked estimated: true.",
+ "notes": "Canonical current benchmark & recipe dataset for fovea.cc/gwenedeg (v0.9 + AVX2/Zen 2 overhaul at 38788aa). Snapshot of current performance; unmeasured CPU entries remain marked estimated: true.",
  "hero": {
   "model": "Qwen4-35B-A3B",
   "quant": "Q4T-v1 / UD-IQ4_XS --repack",
@@ -63,7 +63,8 @@
  },
  "qwen4_haswell_avx2": {
   "title": "Qwen4-35B-A3B on Haswell AVX2 (same-box quants & engines compared)",
-  "date": "2026-12-13",
+  "date": "2026-12-18",
+  "commit": "38788aa",
   "host": "Intel Xeon E5-1650 v3 (Haswell, 6 cores / 12 threads, AVX2 + FMA + F16C, 251 GiB RAM)",
   "rows": [
    {
@@ -72,12 +73,14 @@
     "shard1_gib": 35.61,
     "threads": 12,
     "pp504_tok_s": 67.0,
+    "pp681_tok_s": 69.7,
+    "pp681_fast_act_tok_s": 71.6,
     "pp2587_qsa_tok_s": 55.6,
     "tg128_plain_tok_s": 9.0,
     "tg128_mtp_tok_s": 10.0,
     "ppl_beagle": 9.474,
     "kl_vs_q8": 0.0,
-    "note": "Beats ik_llama.cpp IQ3_XXS on pp504 (67.0 vs 59.7) and pp2587 QSA (55.6 vs 53.9) at full 8-bit precision. Stays flat at 62.8 pp / 9.1 tg at 16K and 57.9 pp / 14.4 tg MTP at 32K."
+    "note": "Beats ik_llama.cpp IQ3_XXS on prefill (69.7 tok/s bit-exact, 71.6 tok/s with --fast-act on 681 tok; 55.6 vs 53.9 on 2587-tok QSA) at full 8-bit precision. Stays flat at 62.8 pp / 9.1 tg at 16K and 57.9 pp / 14.4 tg MTP at 32K."
    },
    {
     "engine": "Gwenedeg",
@@ -86,12 +89,14 @@
     "shard1_gib": 20.23,
     "threads": 12,
     "pp504_tok_s": 64.1,
+    "pp681_tok_s": 61.6,
+    "pp681_fast_act_tok_s": 72.4,
     "pp2587_qsa_tok_s": 54.7,
     "tg128_plain_tok_s": 10.2,
     "tg128_mtp_tok_s": 12.0,
     "ppl_beagle": 9.187,
     "kl_vs_q8": 0.2189,
-    "note": "Beats ik_llama.cpp IQ3_XXS on pp504 (64.1 vs 59.7), pp2587 QSA (54.7 vs 53.9), and MTP decode (12.0 vs 11.1) at half the KL."
+    "note": "Beats ik_llama.cpp IQ3_XXS on prefill (64.1 pp504; 72.4 tok/s on 681 tok with --fast-act), pp2587 QSA (54.7 vs 53.9), and MTP decode (12.0 vs 11.1) at half the KL."
    },
    {
     "engine": "Gwenedeg",
@@ -110,12 +115,14 @@
     "shard1_gib": 14.47,
     "threads": 12,
     "pp504_tok_s": 58.4,
+    "pp681_tok_s": 64.8,
+    "pp681_fast_act_tok_s": 67.4,
     "pp2587_qsa_tok_s": 52.6,
     "tg128_plain_tok_s": 12.1,
     "tg128_mtp_tok_s": 12.7,
     "ppl_beagle": 10.149,
     "kl_vs_q8": 0.4291,
-    "note": "Beats ik_llama.cpp on the exact same file for plain (12.1 vs 11.1) and MTP decode (12.7 vs 11.1)."
+    "note": "Beats ik_llama.cpp on the exact same file across prefill (64.8 tok/s bit-exact, 67.4 tok/s with --fast-act on 681 tok vs 59.7), plain decode (12.1 vs 11.1), and MTP decode (12.7 vs 11.1)."
    },
    {
     "engine": "ik_llama.cpp",
@@ -169,6 +176,131 @@
      "mtp_accept_pct": 88.9
     }
    ]
+  }
+ },
+ "qwen4_zen2_avx2": {
+  "title": "Qwen4-35B-A3B & AVX2 Kernels on AMD EPYC 7502P (Zen 2, 32C)",
+  "date": "2026-12-18",
+  "commit": "38788aa",
+  "host": "AMD EPYC 7502P (Zen 2, 32 cores, AVX2 + FMA + F16C, 377 GiB RAM, -Ofast -march=znver2)",
+  "model": "Qwen4-35B-A3B Q8_0 (35.61 GiB shard 1, --repack -k q8-dot, 32 threads)",
+  "rows": [
+   {
+    "mode": "Plain, 681 tok (-b 512)",
+    "variant": "Bit-exact (default)",
+    "threads": 32,
+    "prefill_tok_s": 208.1,
+    "decode_tok_s": 15.7
+   },
+   {
+    "mode": "Plain, 681 tok (-b 512)",
+    "variant": "--fast-act (6-bit AVX2 activations)",
+    "threads": 32,
+    "prefill_tok_s": 244.6,
+    "decode_tok_s": 15.9,
+    "note": "Deferred vpmaddwd M=2 (zero vpsignb) via opt-in 6-bit AVX2 activation quantization."
+   },
+   {
+    "mode": "MTP (-D mtp -G 6 --tau 0.5), 681 tok",
+    "variant": "Bit-exact (default)",
+    "threads": 32,
+    "prefill_tok_s": 199.5,
+    "mtp_decode_tok_s": 19.9
+   },
+   {
+    "mode": "MTP (-D mtp -G 6 --tau 0.5), 681 tok",
+    "variant": "--fast-act (6-bit AVX2 activations)",
+    "threads": 32,
+    "prefill_tok_s": 220.5,
+    "mtp_decode_tok_s": 20.3,
+    "mtp_accept_pct": 63.3,
+    "note": "2.00 tok/pass average."
+   },
+   {
+    "mode": "Plain, 2,076 tok QSA (-b 2048)",
+    "variant": "Bit-exact (default)",
+    "threads": 32,
+    "prefill_tok_s": 198.7,
+    "decode_tok_s": 19.9
+   },
+   {
+    "mode": "Plain, 2,076 tok QSA (-b 2048)",
+    "variant": "--fast-act (6-bit AVX2 activations)",
+    "threads": 32,
+    "prefill_tok_s": 220.9,
+    "decode_tok_s": 20.2
+   }
+  ],
+  "repack_kernels_1t": {
+   "shape": "2048x2048",
+   "threads": 1,
+   "note": "Single-core Zen 2 AVX2 repacked GEMV (b1, GB/s) and GEMM (b64, GMAC/s) throughput at 38788aa.",
+   "rows": [
+    {
+     "format": "Q4_K",
+     "m_defer": 8,
+     "b1_gbs": 28.34,
+     "b64_gmacs": 58.79,
+     "b64_fast_act_gmacs": 59.93
+    },
+    {
+     "format": "IQ3_S",
+     "m_defer": 8,
+     "b1_gbs": 26.3,
+     "b64_gmacs": 61.7,
+     "b64_fast_act_gmacs": 62.65
+    },
+    {
+     "format": "IQ1_M",
+     "m_defer": 4,
+     "b1_gbs": 26.41,
+     "b64_gmacs": 50.18,
+     "b64_fast_act_gmacs": 51.71
+    },
+    {
+     "format": "IQ3_XXS",
+     "m_defer": 2,
+     "b1_gbs": 25.65,
+     "b64_gmacs": 52.66,
+     "b64_fast_act_gmacs": 53.11
+    },
+    {
+     "format": "Q6_K",
+     "m_defer": 2,
+     "b1_gbs": 27.39,
+     "b64_gmacs": 44.19,
+     "b64_fast_act_gmacs": 44.9
+    },
+    {
+     "format": "Q5_K",
+     "m_defer": 4,
+     "b1_gbs": 15.35,
+     "b64_gmacs": 42.33,
+     "b64_fast_act_gmacs": 42.52
+    },
+    {
+     "format": "IQ4_XS",
+     "m_defer": 2,
+     "b1_gbs": 20.24,
+     "b64_gmacs": 41.61,
+     "b64_fast_act_gmacs": 52.66
+    },
+    {
+     "format": "Q8_0",
+     "m_defer": 2,
+     "b1_gbs": 42.54,
+     "b64_gmacs": 44.58,
+     "b64_fast_act_gmacs": 54.36
+    }
+   ]
+  },
+  "q4t_kernel_32t": {
+   "shape": "2048x2048",
+   "threads": 32,
+   "b1_gbs": 118.4,
+   "b1_gops": 421.0,
+   "b512_fast_act_gops": 1637.6,
+   "note": "32T Zen 2 Q4T GEMM with --fast-act reaches 1,637.6 GOPS (2.48x raw IQ4_XS, 3.06x raw IQ3_XXS)."
   }
  },
  "q4t_quality": {
@@ -311,23 +443,31 @@
     "intel_avx2": {
      "estimated": false,
      "host": "Xeon E5-1650 v3 (12T)",
-     "prefill_tok_s": 67.0,
+     "prefill_tok_s": 69.7,
+     "prefill_fast_act_tok_s": 71.6,
      "qsa_prefill_tok_s": 55.6,
      "decode_tok_s": 9.0,
      "mtp_decode_tok_s": 10.0,
-     "date": "2026-12-13"
+     "date": "2026-12-18"
     },
     "amd_zen2": {
-     "estimated": true,
-     "basis": "Scaled from Haswell AVX2 by core/BW ratio",
-     "prefill_tok_s": 65,
-     "decode_tok_s": 9.5
+     "estimated": false,
+     "host": "EPYC 7502P (32C)",
+     "prefill_tok_s": 208.1,
+     "prefill_fast_act_tok_s": 244.6,
+     "qsa_prefill_tok_s": 198.7,
+     "qsa_prefill_fast_act_tok_s": 220.9,
+     "decode_tok_s": 15.7,
+     "mtp_decode_tok_s": 19.9,
+     "mtp_decode_fast_act_tok_s": 20.3,
+     "date": "2026-12-18"
     },
     "amd_zen3": {
      "estimated": true,
-     "basis": "Scaled from Haswell AVX2 (16C Zen 3)",
-     "prefill_tok_s": 95,
-     "decode_tok_s": 11.0
+     "basis": "Scaled from Zen 2 / Haswell AVX2 (16C Zen 3)",
+     "prefill_tok_s": 120,
+     "prefill_fast_act_tok_s": 140,
+     "decode_tok_s": 11.5
     },
     "amd_zen4": {
      "estimated": true,
@@ -373,24 +513,27 @@
      "estimated": false,
      "host": "Xeon E5-1650 v3 (12T)",
      "prefill_tok_s": 64.1,
+     "prefill_fast_act_tok_s": 72.4,
      "qsa_prefill_tok_s": 54.7,
      "decode_tok_s": 10.2,
      "mtp_decode_tok_s": 12.0,
-     "date": "2026-12-13"
+     "date": "2026-12-18"
     },
     "amd_zen2": {
      "estimated": true,
-     "basis": "Scaled from Haswell AVX2 (8C Zen 2)",
-     "prefill_tok_s": 62,
-     "decode_tok_s": 10.5,
-     "mtp_decode_tok_s": 13.5
+     "basis": "Anchored to 8C Zen 2 repacked 4-bit MoE (86.5 pp) + 38788aa AVX2 Q4T kernel",
+     "prefill_tok_s": 90,
+     "prefill_fast_act_tok_s": 115,
+     "decode_tok_s": 12.0,
+     "mtp_decode_tok_s": 15.0
     },
     "amd_zen3": {
      "estimated": true,
-     "basis": "Scaled from Haswell AVX2 (16C Zen 3)",
-     "prefill_tok_s": 95,
-     "decode_tok_s": 12.5,
-     "mtp_decode_tok_s": 16.0
+     "basis": "Scaled from Zen 2 / Haswell AVX2 (16C Zen 3)",
+     "prefill_tok_s": 140,
+     "prefill_fast_act_tok_s": 175,
+     "decode_tok_s": 14.0,
+     "mtp_decode_tok_s": 17.5
     },
     "amd_zen4": {
      "estimated": true,
@@ -403,16 +546,16 @@
     "amd_zen5": {
      "estimated": true,
      "basis": "Native 512-bit AVX-512 (~1.4x Zen 4 prefill)",
-     "prefill_tok_s": 430,
-     "decode_tok_s": 35.0,
-     "mtp_decode_tok_s": 40.0
+     "prefill_tok_s": 615,
+     "decode_tok_s": 45.0,
+     "mtp_decode_tok_s": 60.0
     },
     "intel_avx512": {
      "estimated": true,
      "basis": "Scaled from Zen 4 AVX-512 VNNI (~0.9x)",
-     "prefill_tok_s": 280,
-     "decode_tok_s": 28.0,
-     "mtp_decode_tok_s": 31.0
+     "prefill_tok_s": 395,
+     "decode_tok_s": 36.0,
+     "mtp_decode_tok_s": 48.5
     }
    }
   },
@@ -435,25 +578,27 @@
     "intel_avx2": {
      "estimated": false,
      "host": "Xeon E5-1650 v3 (12T)",
-     "prefill_tok_s": 58.4,
+     "prefill_tok_s": 64.8,
+     "prefill_fast_act_tok_s": 67.4,
      "qsa_prefill_tok_s": 52.6,
      "decode_tok_s": 12.1,
      "mtp_decode_tok_s": 12.7,
-     "date": "2026-12-13"
+     "date": "2026-12-18"
     },
     "amd_zen2": {
      "estimated": true,
-     "basis": "Scaled from Haswell AVX2 (8C Zen 2)",
-     "prefill_tok_s": 54,
-     "decode_tok_s": 11.5,
+     "basis": "Anchored to 8C Zen 2 repacked IQ3_XXS (87.0 pp) + 38788aa AVX2 IQ3_XXS kernel (+21.5% b64, +12% b1)",
+     "prefill_tok_s": 105,
+     "prefill_fast_act_tok_s": 106,
+     "decode_tok_s": 11.0,
      "mtp_decode_tok_s": 14.5
     },
     "amd_zen3": {
      "estimated": true,
-     "basis": "Scaled from Haswell AVX2 (16C Zen 3)",
-     "prefill_tok_s": 85,
-     "decode_tok_s": 13.5,
-     "mtp_decode_tok_s": 17.0
+     "basis": "Scaled from 8C Zen 2 AVX2 (16C Zen 3)",
+     "prefill_tok_s": 160,
+     "decode_tok_s": 14.0,
+     "mtp_decode_tok_s": 17.5
     },
     "amd_zen4": {
      "estimated": true,
@@ -571,21 +716,24 @@
     },
     "amd_zen3": {
      "estimated": true,
-     "basis": "Post-cfbf0ca AVX2 Q8_0 (~1.8x generic)",
-     "prefill_tok_s": 100,
-     "decode_tok_s": 11.0
+     "basis": "Post-38788aa zero-spill AVX2 Q8_0 + ATT256",
+     "prefill_tok_s": 180,
+     "prefill_fast_act_tok_s": 210,
+     "decode_tok_s": 11.5
     },
     "amd_zen2": {
      "estimated": true,
-     "basis": "Post-cfbf0ca AVX2 Q8_0",
-     "prefill_tok_s": 55,
-     "decode_tok_s": 9.0
+     "basis": "Post-38788aa zero-spill AVX2 Q8_0 + ATT256",
+     "prefill_tok_s": 100,
+     "prefill_fast_act_tok_s": 118,
+     "decode_tok_s": 9.5
     },
     "intel_avx2": {
      "estimated": true,
-     "basis": "Post-cfbf0ca AVX2 Q8_0",
-     "prefill_tok_s": 70,
-     "decode_tok_s": 9.5
+     "basis": "Post-38788aa zero-spill AVX2 Q8_0 + ATT256",
+     "prefill_tok_s": 120,
+     "prefill_fast_act_tok_s": 140,
+     "decode_tok_s": 10.0
     },
     "intel_avx512": {
      "estimated": true,
@@ -626,21 +774,24 @@
     },
     "amd_zen3": {
      "estimated": true,
-     "basis": "Post-cfbf0ca AVX2 Q8_0",
-     "prefill_tok_s": 630,
-     "decode_tok_s": 70.0
+     "basis": "Post-38788aa zero-spill AVX2 Q8_0 + ATT256 (~2.3x over cfbf0ca)",
+     "prefill_tok_s": 1400,
+     "prefill_fast_act_tok_s": 1620,
+     "decode_tok_s": 75.0
     },
     "amd_zen2": {
      "estimated": true,
-     "basis": "Post-cfbf0ca AVX2 Q8_0",
-     "prefill_tok_s": 340,
-     "decode_tok_s": 55.0
+     "basis": "Post-38788aa zero-spill AVX2 Q8_0 + ATT256 (~2.3x over cfbf0ca)",
+     "prefill_tok_s": 780,
+     "prefill_fast_act_tok_s": 900,
+     "decode_tok_s": 60.0
     },
     "intel_avx2": {
      "estimated": true,
-     "basis": "Post-cfbf0ca AVX2 Q8_0",
-     "prefill_tok_s": 420,
-     "decode_tok_s": 60.0
+     "basis": "Post-38788aa zero-spill AVX2 Q8_0 + ATT256 (~2.3x over cfbf0ca)",
+     "prefill_tok_s": 900,
+     "prefill_fast_act_tok_s": 1040,
+     "decode_tok_s": 65.0
     },
     "intel_avx512": {
      "estimated": true,

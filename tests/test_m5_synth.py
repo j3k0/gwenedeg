@@ -139,7 +139,7 @@ def build_tekken_vocab(vocab_size=320):
     return tokens, ttypes, merges
 
 
-def make_synth_nemochonk(path, mtp_path=None, seed=42, bias_space="logit", pre="tekken-num3"):
+def make_synth_nemochonk(path, mtp_path=None, embed_mtp_path=None, seed=42, bias_space="logit", pre="tekken-num3"):
     rng = np.random.default_rng(seed)
     D = 64
     H = 4
@@ -321,21 +321,23 @@ def make_synth_nemochonk(path, mtp_path=None, seed=42, bias_space="logit", pre="
     ffe_arr = [N_EF if fk == "E" else 0 for _, fk in trunk_spec]
     gm.write_gguf(path, base_kvs(n_trunk, kv_arr, ff_arr, ffe_arr, nextn=0), tensors)
 
-    if mtp_path:
+    if mtp_path or embed_mtp_path:
         # Standalone --mtp GGUF: token_embd + output + blk.<n_trunk>.*
+        # Embedded-MTP GGUF (ggml-org layout): all trunk tensors + blk.<n_trunk>.*
         saved_tensors = tensors
-        tensors = [t for t in saved_tensors if t[0] in ("token_embd.weight", "output.weight")]
+        tensors = []
         mbid = n_trunk
         build_layer(mbid, "*", "E", is_mtp=True)
         add_mat(f"blk.{mbid}.nextn.eh_proj.weight", rmat(D, 2 * D, 0.15), "bf16")
         add_vec(f"blk.{mbid}.nextn.enorm.weight", rvec(D, 0.1, 1.0))
         add_vec(f"blk.{mbid}.nextn.hnorm.weight", rvec(D, 0.1, 1.0))
         add_vec(f"blk.{mbid}.nextn.shared_head_norm.weight", rvec(D, 0.1, 1.0))
-        gm.write_gguf(
-            mtp_path,
-            base_kvs(n_trunk + 1, kv_arr + [1], ff_arr + [0], ffe_arr + [N_EF], nextn=1),
-            tensors,
-        )
+        mtp_only_tensors = [t for t in saved_tensors if t[0] in ("token_embd.weight", "output.weight")] + tensors
+        mtp_kvs = base_kvs(n_trunk + 1, kv_arr + [1], ff_arr + [0], ffe_arr + [N_EF], nextn=1)
+        if mtp_path:
+            gm.write_gguf(mtp_path, mtp_kvs, mtp_only_tensors)
+        if embed_mtp_path:
+            gm.write_gguf(embed_mtp_path, mtp_kvs, saved_tensors + tensors)
 
     cfg = dict(
         D=D, H=H, HD=HD, NS=NS, H_SSM=H_SSM, D_SSM=D_SSM, V_SSM=V_SSM, R_SSM=R_SSM,
@@ -523,8 +525,8 @@ def read_logits(path):
     return ids, lg
 
 
-def run_logits(binary, model, ids, out_path, extra_args=None, env_extra=None):
-    cmd = [binary, model, "-m", "logits", "--ids", ",".join(map(str, ids)), "-o", out_path, "-c", "64", "-k", "f32"]
+def run_logits(binary, model, ids, out_path, extra_args=None, env_extra=None, kv="f32"):
+    cmd = [binary, model, "-m", "logits", "--ids", ",".join(map(str, ids)), "-o", out_path, "-c", "64", "-k", kv]
     if extra_args:
         cmd += extra_args
     env = os.environ.copy()
@@ -551,7 +553,9 @@ def main():
         for bias_space, pre in [("logit", "tekken-num3"), ("score", "tekken")]:
             gguf = os.path.join(td, f"m5_{bias_space}.gguf")
             mtp = os.path.join(td, f"m5_{bias_space}_mtp.gguf") if bias_space == "logit" else None
-            cfg, w = make_synth_nemochonk(gguf, mtp_path=mtp, seed=42 if bias_space == "logit" else 99,
+            emb_mtp = os.path.join(td, f"m5_{bias_space}_embed_mtp.gguf") if bias_space == "logit" else None
+            cfg, w = make_synth_nemochonk(gguf, mtp_path=mtp, embed_mtp_path=emb_mtp,
+                                          seed=42 if bias_space == "logit" else 99,
                                           bias_space=bias_space, pre=pre)
             ids = [1, 3, 276, 277, 85, 92, 100, 120, 4, 13]  # 10 tokens (> TOPK=4, tests dense & sparse!)
             ref = ref_forward(cfg, w, ids)
@@ -573,8 +577,10 @@ def main():
             _, lg_nat_rp = run_logits(bin_nat, gguf, ids, os.path.join(td, "nat_rp.bin"), ["-b", "10", "--repack"], {"OMP_NUM_THREADS": "4"})
             c_nat = cos_sim(lg_nat_b1, ref)
             c_rp = cos_sim(lg_nat_rp, ref)
-            print(f"[{bias_space}/{pre}] native raw cos={c_nat:.6f}, --repack MXFP4 cos={c_rp:.6f}")
-            assert c_nat > 0.999 and c_rp > 0.999, f"native mismatch: raw={c_nat}, rp={c_rp}"
+            _, lg_nat_q8 = run_logits(bin_nat, gguf, ids, os.path.join(td, "nat_q8.bin"), ["-b", "3"], {"OMP_NUM_THREADS": "4"}, kv="q8")
+            c_q8 = cos_sim(lg_nat_q8, ref)
+            print(f"[{bias_space}/{pre}] native raw cos={c_nat:.6f}, --repack MXFP4 cos={c_rp:.6f}, -k q8 cos={c_q8:.6f}")
+            assert c_nat > 0.999 and c_rp > 0.999 and c_q8 > 0.999, f"native mismatch: raw={c_nat}, rp={c_rp}, q8={c_q8}"
             assert np.array_equal(lg_nat_b1, lg_nat_b3), "native -b 1 != -b 3"
 
             # 3. Pre-tokenizer test: tekken-num3 vs tekken on "1234567"
@@ -619,6 +625,19 @@ def main():
                 )
                 assert r_plain.stdout == r_spec.stdout, f"MTP spec mismatch:\nplain={r_plain.stdout!r}\nspec ={r_spec.stdout!r}"
                 print("[spec] standalone MTP draft GGUF (-D mtp -G 3) bit-identical to plain decode OK")
+
+                # Embedded MTP block (-D mtp -G 3, both raw and --repack, matching ggml-org single-file layout)
+                r_emb = subprocess.run(
+                    [bin_nat, emb_mtp, "-m", "generate", "-i", "hello", "-n", "12", "-t", "0", "-c", "64", "-D", "mtp", "-G", "3"],
+                    capture_output=True, check=True,
+                )
+                assert r_plain.stdout == r_emb.stdout, f"Embedded MTP spec mismatch:\nplain={r_plain.stdout!r}\nemb  ={r_emb.stdout!r}"
+                r_emb_rp = subprocess.run(
+                    [bin_nat, emb_mtp, "-m", "generate", "-i", "hello", "-n", "12", "-t", "0", "-c", "64", "--repack", "-D", "mtp", "-G", "3"],
+                    capture_output=True, check=True,
+                )
+                assert r_plain.stdout == r_emb_rp.stdout, f"Embedded MTP --repack spec mismatch"
+                print("[spec] embedded MTP block (-D mtp -G 3, raw & --repack) bit-identical to plain decode OK")
 
                 chat_bin = os.path.join(root, "build", "m5_chat_test")
                 if os.path.exists(chat_bin):

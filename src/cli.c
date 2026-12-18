@@ -475,16 +475,26 @@ static void ink_chat(RqModel *m, RqCtx *c, RqSeq *s, const RqSampling *cfg, char
         check(rq_seq_truncate(s, L), c);
         L = rq_seq_len(s);
         cdump_truncate(L);
+        if (draft.m) {
+            check(rq_seq_truncate(draft.s, rq_seq_common_prefix(draft.s, want.v, want.n)), draft.c);
+        }
         InkReplyOut ro = { m, &turns[k].reply_tokens };
         RqCallbacks cb = { ink_on_reply_token, on_reply_logits, &ro };
+        RqSpecStats sst;
         RqGenStats st;
-        check(rq_generate(c, s, want.v + L, want.n - L, cfg, max_new_tokens, &cb, &st), c);
+        if (SPECULATIVE) {
+            check(rq_generate_spec(c, s, draft.c, draft.s, want.v + L, want.n - L, cfg, max_new_tokens, &draft.o, &cb, &sst), c);
+            st = sst.gen;
+        } else {
+            check(rq_generate(c, s, want.v + L, want.n - L, cfg, max_new_tokens, &cb, &st), c);
+        }
         check(rq_tokens_push(&turns[k].reply_tokens, &eos_id, 1), c); // (the sampled <|content_model_end_sampling|>:
         // the cache has it at the next position, so the next turn's prompt (which contains it) keeps the prefix)
         if (st.stop == RQ_STOP_CONTEXT)
             fprintf(stderr, "\n(context window full (-c %d): reply cut)", seq_len);
         printf("\n");
         report_timing(st.n_prompt, st.t_prefill, st.n_gen, st.t_gen);
+        if (SPECULATIVE) report_spec(&sst);
         // the reply's messages for the history (and so that the model's calls are not lost): ink_reply_parse
         JBuf reason = { 0 }, content = { 0 };
         if ((info.chat == RQ_CHAT_MISTRAL5

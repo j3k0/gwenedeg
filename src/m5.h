@@ -63,6 +63,13 @@ typedef struct M5Scratch {
     float *moe_xin;    // [nb * n_used, latent_size]
     float *moe_h;      // [nb * n_used, max_ef]
     float *moe_yout;   // [nb * n_used, latent_size]
+    // Shared INT8 pre-quantization scratch for MoE experts (MXFP4 / Q8_0 32-block)
+    int8_t  *moe_qx;     // [nb * n_used, latent_size + 64]
+    float   *moe_sx;     // [nb * n_used, (latent_size + 31) / 32]
+    int32_t *moe_s32;    // [nb * n_used, (latent_size + 31) / 32]
+    int8_t  *moe_h_qx;   // [nb * n_used, max_ef + 64]
+    float   *moe_h_sx;   // [nb * n_used, (max_ef + 31) / 32]
+    int32_t *moe_h_s32;  // [nb * n_used, (max_ef + 31) / 32]
 
     // Per-thread scratch (dequant tmp row + KV slice)
     float *thr_tmp;    // [nthr, tmp_stride]
@@ -82,6 +89,8 @@ static void m5_scratch_free(M5Scratch *S) {
     free(S->exp_cnt); free(S->exp_off); free(S->act_exp);
     free(S->grp_tok); free(S->bs_to_grp);
     free(S->moe_xin); free(S->moe_h); free(S->moe_yout);
+    free(S->moe_qx); free(S->moe_sx); free(S->moe_s32);
+    free(S->moe_h_qx); free(S->moe_h_sx); free(S->moe_h_s32);
     free(S->thr_tmp);
     free(S);
 }
@@ -167,6 +176,15 @@ static M5Scratch *m5_scratch_ensure(RqCtx *c, int nb) {
     S->moe_xin   = malloc((size_t)nb * S->n_used * S->latent_size * sizeof(float));
     S->moe_h     = malloc((size_t)nb * S->n_used * S->max_ef * sizeof(float));
     S->moe_yout  = malloc((size_t)nb * S->n_used * S->latent_size * sizeof(float));
+    size_t m_rows = (size_t)nb * (size_t)S->n_used;
+    size_t l_ng = (size_t)((S->latent_size + 31) / 32);
+    size_t e_ng = (size_t)((S->max_ef + 31) / 32);
+    S->moe_qx    = malloc(m_rows * (size_t)(S->latent_size + 64));
+    S->moe_sx    = malloc(m_rows * (l_ng ? l_ng : 1) * sizeof(float));
+    S->moe_s32   = malloc(m_rows * (l_ng ? l_ng : 1) * sizeof(int32_t));
+    S->moe_h_qx  = malloc(m_rows * (size_t)(S->max_ef + 64));
+    S->moe_h_sx  = malloc(m_rows * (e_ng ? e_ng : 1) * sizeof(float));
+    S->moe_h_s32 = malloc(m_rows * (e_ng ? e_ng : 1) * sizeof(int32_t));
 
     S->thr_tmp   = malloc((size_t)nthr * S->tmp_stride * sizeof(float));
 
@@ -178,7 +196,9 @@ static M5Scratch *m5_scratch_ensure(RqCtx *c, int nb) {
         !S->ff_h || !S->sh_out || !S->router_lg || !S->topk_id || !S->topk_w ||
         !S->lat_in || !S->lat_out ||
         !S->exp_cnt || !S->exp_off || !S->act_exp || !S->grp_tok || !S->bs_to_grp ||
-        !S->moe_xin || !S->moe_h || !S->moe_yout || !S->thr_tmp) {
+        !S->moe_xin || !S->moe_h || !S->moe_yout ||
+        !S->moe_qx || !S->moe_sx || !S->moe_s32 ||
+        !S->moe_h_qx || !S->moe_h_sx || !S->moe_h_s32 || !S->thr_tmp) {
         m5_scratch_free(S);
         return NULL;
     }
@@ -606,13 +626,11 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
             }
             PH_END_NOEPI
 
-            // Store KV cache + LayerNorm & store indexer keys + prep idx_q_in
+            // LayerNorm & store indexer keys + prep idx_q_in (parallel), then tile-safe KV store in epilogue
             const float w_scale = 1.0f / sqrtf((float)(id * ih));
             PH_BEGIN(nb, 1)
             for (int b = lo; b < hi; b++) {
                 int pos = pos0 + b;
-                kv_store(s->att, kl, vl, pos, 0, 1, hd,
-                         Sc->k_att + (size_t)b * hd, Sc->v_att + (size_t)b * hd);
                 float kn[1024];
                 m5_layernorm(kn, Sc->idx_k_tmp + (size_t)b * id, L->idx_k_norm, L->idx_k_norm_b, id, q->ln_eps);
                 uint16_t *kd = idx_k_base + (size_t)pos * id;
@@ -626,6 +644,10 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
                 }
             }
             PH_EPILOGUE
+            for (int b = 0; b < nb; b++) {
+                kv_store(s->att, kl, vl, pos0 + b, 0, 1, hd,
+                         Sc->k_att + (size_t)b * hd, Sc->v_att + (size_t)b * hd);
+            }
             if (need_sparse) {
                 int cap_need = pos0 + nb;
                 if (Sc->idx_sc_cap < cap_need) {
@@ -672,11 +694,17 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
             // NoPE MQA attention (n_kv_heads = 1), parallel over (token, head)
             const float att_scale = 1.0f / sqrtf((float)hd);
             PH_BEGIN(nb * H, 1)
-            float k_one[512], v_one[512]; // hd <= 512 (Nano/Flash: 256)
+            float k_one[512], v_one[512], q_rot[512]; // hd <= 512 (Nano/Flash: 256)
             for (int it = lo; it < hi; it++) {
                 int b = it / H, h_i = it % H;
                 int n_kv = pos0 + b + 1;
                 const float *qh = Sc->q_att + (size_t)b * qd + (size_t)h_i * hd;
+                if (kv_quant(s->kvt)) {
+                    memcpy(q_rot, qh, (size_t)hd * sizeof(float));
+                    kvq_rot(q_rot, hd, 0);
+                    kvq_scale_by(q_rot, hd);
+                    qh = q_rot;
+                }
                 float *oh = Sc->att_out + (size_t)b * qd + (size_t)h_i * hd;
                 memset(oh, 0, (size_t)hd * sizeof(float));
                 float max_s = -INFINITY, sum_e = 0.0f;
@@ -695,6 +723,10 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
                 }
                 float inv_l = sum_e > 0.0f ? 1.0f / sum_e : 0.0f;
                 for (int j = 0; j < hd; j++) oh[j] *= inv_l;
+                if (kv_quant(s->kvt)) {
+                    kvq_rot(oh, hd, 1);
+                    kvq_scale_by(oh, hd);
+                }
             }
             PH_END_NOEPI
 
@@ -841,31 +873,111 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
             }
             PH_END
 
-            // Routed experts in latent space: up_exps -> Clamped ReLU^2 -> down_exps
-            const int nae = Sc->n_act_exp;
+            // Routed experts in latent space: tiled up_exps (+ Clamped ReLU^2 + in-L1 prequant) -> tiled down_exps.
+            // IMPORTANT: PH_BEGIN item count MUST be a layer-invariant constant (max_e * n_t), NEVER the mutable
+            // Sc->n_act_exp: threads.h's async phases let fast threads advance to the next layer and overwrite
+            // Sc->n_act_exp before a preempted thread enters this phase; a varying it->n would make old-epoch
+            // own[] slots look non-empty and re-publish an earlier phase!
+            const int max_e = nb * K < E ? nb * K : E;
             const size_t up_rb = q4e_row_bytes(L->up_exps.type, ld);
             const size_t dn_rb = q4e_row_bytes(L->down_exps.type, ef);
-            PH_BEGIN(nae, 1)
-            for (int ai_e = lo; ai_e < hi; ai_e++) {
+            const int up_q32 = (q4e_k_qx_mode(L->up_exps.type, ld) == 32);
+            const int dn_q32 = (q4e_k_qx_mode(L->down_exps.type, ef) == 32 && (ef & 31) == 0);
+            const int up_qxs = ld + 64, up_sxs = ld >> 5;
+            const int dn_qxs = ef + 64, dn_sxs = ef >> 5;
+            if (up_q32) {
+                PH_BEGIN(nb * K, 1)
+                q4e_k_prequant32(Sc->moe_xin, ld, ld, lo, hi,
+                                 Sc->moe_qx, up_qxs, Sc->moe_sx, up_sxs, Sc->moe_s32, up_sxs);
+                PH_END_NOEPI
+            }
+
+            const int T_UP = 64;
+            const int n_up_t = (ef + T_UP - 1) / T_UP;
+            PH_BEGIN(max_e * n_up_t, 1)
+            const int nae_u = Sc->n_act_exp;
+            for (int it = lo; it < hi; it++) {
+                int ai_e = it / n_up_t, ti = it % n_up_t;
+                if (ai_e >= nae_u) continue;
                 int e = Sc->act_exp[ai_e];
                 int g0 = Sc->exp_off[e], cnt = Sc->exp_cnt[e];
-                float *xin = Sc->moe_xin + (size_t)g0 * ld;
-                float *mh  = Sc->moe_h   + (size_t)g0 * ef;
-                float *yo  = Sc->moe_yout + (size_t)g0 * ld;
-                if (L->up_exps.kp) {
-                    const uint8_t *kp = q4e_rp_expert_ptr(L->up_exps.kp, L->up_exps.type, ef, ld, e);
-                    if (!q4e_rp_dispatch(L->up_exps.type, kp, ld, xin, ld, mh, ef, cnt, 0, ef))
-                        q4e_mat_raw(L->up_exps.type, q4e_expert_rows(&L->up_exps, ef, ld, e), up_rb, ld, xin, ld, mh, ef, cnt, 0, ef, tmp);
-                } else {
-                    q4e_mat_raw(L->up_exps.type, q4e_expert_rows(&L->up_exps, ef, ld, e), up_rb, ld, xin, ld, mh, ef, cnt, 0, ef, tmp);
+                int i0 = ti * T_UP, i1 = i0 + T_UP < ef ? i0 + T_UP : ef;
+                float *mh = Sc->moe_h + (size_t)g0 * ef;
+                int done = 0;
+                if (up_q32) {
+                    Q4eQxView Vup = {
+                        Sc->moe_qx + (size_t)g0 * up_qxs,
+                        Sc->moe_sx + (size_t)g0 * up_sxs,
+                        NULL,
+                        Sc->moe_s32 + (size_t)g0 * up_sxs,
+                        up_qxs, up_sxs, 0, up_sxs, q4e_fast_act_enabled()
+                    };
+                    if (L->up_exps.kp) {
+                        const uint8_t *kp = q4e_rp_expert_ptr(L->up_exps.kp, L->up_exps.type, ef, ld, e);
+                        done = q4e_rp_dispatch_qx(L->up_exps.type, kp, ld, &Vup, mh, ef, cnt, i0, i1);
+                    }
+                    if (!done)
+                        done = q4e_k_dispatch_qx(L->up_exps.type, q4e_expert_rows(&L->up_exps, ef, ld, e),
+                                                 up_rb, ld, &Vup, mh, ef, cnt, i0, i1);
                 }
-                for (int t = 0; t < cnt * ef; t++) mh[t] = m5_clamped_relu2(mh[t], q->relu_clamp);
-                if (L->down_exps.kp) {
-                    const uint8_t *kp = q4e_rp_expert_ptr(L->down_exps.kp, L->down_exps.type, ld, ef, e);
-                    if (!q4e_rp_dispatch(L->down_exps.type, kp, ef, mh, ef, yo, ld, cnt, 0, ld))
-                        q4e_mat_raw(L->down_exps.type, q4e_expert_rows(&L->down_exps, ld, ef, e), dn_rb, ef, mh, ef, yo, ld, cnt, 0, ld, tmp);
-                } else {
-                    q4e_mat_raw(L->down_exps.type, q4e_expert_rows(&L->down_exps, ld, ef, e), dn_rb, ef, mh, ef, yo, ld, cnt, 0, ld, tmp);
+                if (!done) {
+                    float *xin = Sc->moe_xin + (size_t)g0 * ld;
+                    if (!L->up_exps.kp ||
+                        !q4e_rp_dispatch(L->up_exps.type,
+                                         q4e_rp_expert_ptr(L->up_exps.kp, L->up_exps.type, ef, ld, e),
+                                         ld, xin, ld, mh, ef, cnt, i0, i1))
+                        q4e_mat_raw(L->up_exps.type, q4e_expert_rows(&L->up_exps, ef, ld, e),
+                                    up_rb, ld, xin, ld, mh, ef, cnt, i0, i1, tmp);
+                }
+                for (int t = 0; t < cnt; t++) {
+                    float *row = mh + (size_t)t * ef;
+                    for (int j = i0; j < i1; j++) row[j] = m5_clamped_relu2(row[j], q->relu_clamp);
+                }
+                if (dn_q32) {
+                    q4e_k_prequant32(mh + i0, ef, i1 - i0, 0, cnt,
+                                     Sc->moe_h_qx + (size_t)g0 * dn_qxs + i0, dn_qxs,
+                                     Sc->moe_h_sx + (size_t)g0 * dn_sxs + (i0 >> 5), dn_sxs,
+                                     Sc->moe_h_s32 + (size_t)g0 * dn_sxs + (i0 >> 5), dn_sxs);
+                }
+            }
+            PH_END_NOEPI
+
+            const int T_DN = 32;
+            const int n_dn_t = (ld + T_DN - 1) / T_DN;
+            PH_BEGIN(max_e * n_dn_t, 1)
+            const int nae_d = Sc->n_act_exp;
+            for (int it = lo; it < hi; it++) {
+                int ai_e = it / n_dn_t, ti = it % n_dn_t;
+                if (ai_e >= nae_d) continue;
+                int e = Sc->act_exp[ai_e];
+                int g0 = Sc->exp_off[e], cnt = Sc->exp_cnt[e];
+                int i0 = ti * T_DN, i1 = i0 + T_DN < ld ? i0 + T_DN : ld;
+                float *yo = Sc->moe_yout + (size_t)g0 * ld;
+                int done = 0;
+                if (dn_q32) {
+                    Q4eQxView Vdn = {
+                        Sc->moe_h_qx + (size_t)g0 * dn_qxs,
+                        Sc->moe_h_sx + (size_t)g0 * dn_sxs,
+                        NULL,
+                        Sc->moe_h_s32 + (size_t)g0 * dn_sxs,
+                        dn_qxs, dn_sxs, 0, dn_sxs, q4e_fast_act_enabled()
+                    };
+                    if (L->down_exps.kp) {
+                        const uint8_t *kp = q4e_rp_expert_ptr(L->down_exps.kp, L->down_exps.type, ld, ef, e);
+                        done = q4e_rp_dispatch_qx(L->down_exps.type, kp, ef, &Vdn, yo, ld, cnt, i0, i1);
+                    }
+                    if (!done)
+                        done = q4e_k_dispatch_qx(L->down_exps.type, q4e_expert_rows(&L->down_exps, ld, ef, e),
+                                                 dn_rb, ef, &Vdn, yo, ld, cnt, i0, i1);
+                }
+                if (!done) {
+                    float *mh = Sc->moe_h + (size_t)g0 * ef;
+                    if (!L->down_exps.kp ||
+                        !q4e_rp_dispatch(L->down_exps.type,
+                                         q4e_rp_expert_ptr(L->down_exps.kp, L->down_exps.type, ld, ef, e),
+                                         ef, mh, ef, yo, ld, cnt, i0, i1))
+                        q4e_mat_raw(L->down_exps.type, q4e_expert_rows(&L->down_exps, ld, ef, e),
+                                    dn_rb, ef, mh, ef, yo, ld, cnt, i0, i1, tmp);
                 }
             }
             PH_EPILOGUE
@@ -926,14 +1038,39 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
     }
     PH_END_NOEPI
 
-    // 4. Classifier
+    // 4. Classifier (respects --mtp-vocab subset via m->cls_n[0] / m->cls_lo[1] / m->cls_n[1])
     if (logits) {
         const float *xin = last_only ? (Sc->cur + (size_t)(nb - 1) * D) : Sc->cur;
         const int n_out = last_only ? 1 : nb;
-        PH_BEGIN((V + 15) / 16, 1)
-        int i0 = lo * 16, i1 = hi * 16 < V ? hi * 16 : V;
-        q4e_mat(&q->head, D, xin, D, logits, V, n_out, i0, i1, tmp);
-        PH_END_NOEPI
+        const int has_sub = (m->cls_n[0] > 0 && m->cls_n[0] < V);
+        const int c0 = has_sub ? m->cls_n[0] : V;
+        const int c1 = has_sub ? (m->cls_n[1] ? m->cls_lo[1] : V) : V;
+        if (has_sub) {
+            const int b0 = (c0 + 63) / 64;
+            const int b1 = c1 < V ? (V - c1 + 63) / 64 : 0;
+            PH_BEGIN(b0 + b1, 1)
+            if (lo < b0) {
+                int a1 = hi < b0 ? hi : b0;
+                int i0 = lo * 64, i1 = a1 * 64 < c0 ? a1 * 64 : c0;
+                q4e_mat(&q->head, D, xin, D, logits, V, n_out, i0, i1, tmp);
+            }
+            if (b1 && hi > b0) {
+                int a0 = lo > b0 ? lo - b0 : 0, a1 = hi - b0;
+                int i0 = c1 + a0 * 64, i1 = c1 + a1 * 64 < V ? c1 + a1 * 64 : V;
+                q4e_mat(&q->head, D, xin, D, logits, V, n_out, i0, i1, tmp);
+            }
+            PH_EPILOGUE
+            for (int b = 0; b < n_out; b++) {
+                float *lb = logits + (size_t)b * V;
+                for (int i = c0; i < c1; i++) lb[i] = RQ_LOGIT_OFF;
+            }
+            PH_END
+        } else {
+            PH_BEGIN((V + 63) / 64, 1)
+            int i0 = lo * 64, i1 = hi * 64 < V ? hi * 64 : V;
+            q4e_mat(&q->head, D, xin, D, logits, V, n_out, i0, i1, tmp);
+            PH_END_NOEPI
+        }
     }
 
     return RQ_OK;

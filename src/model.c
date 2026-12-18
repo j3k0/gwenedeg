@@ -3396,11 +3396,19 @@ static void mtp_build(RqModel *v, const RqMtpOpts *o, MtpLoader *ld) {
         if (o->vocab < 0) load_fail(e, "bad MTP vocabulary %d", o->vocab);
         if (o->vocab > 0) {
             if (!t->has_tok) load_fail(e, "%s: an MTP vocabulary subset needs the tokenizer", path);
-            int first = V;
-            for (int i = 0; i < t->tok.n_added; i++)
-                first = t->tok.added[i] < first ? t->tok.added[i] : first;
+            int first = V, last = -1;
+            for (int i = 0; i < t->tok.n_added; i++) {
+                int id = t->tok.added[i];
+                if (id < first) first = id;
+                if (id > last) last = id;
+            }
             int hi = o->vocab < V ? (o->vocab + 15) / 16 * 16 : V, lo1 = first / 16 * 16;
-            if (hi < lo1) {
+            if (last < hi && hi < V) {
+                // Tekken: all control/added tokens live in 0..last (< hi), so [0, hi) already includes them
+                v->cls_n[0] = hi;
+                v->cls_lo[1] = V;
+                v->cls_n[1] = 0;
+            } else if (hi < lo1) {
                 v->cls_n[0] = hi;
                 v->cls_lo[1] = lo1;
                 v->cls_n[1] = V - lo1;
@@ -3428,11 +3436,19 @@ static void mtp_build(RqModel *v, const RqMtpOpts *o, MtpLoader *ld) {
         if (o->vocab < 0) load_fail(e, "bad MTP vocabulary %d", o->vocab);
         if (o->vocab > 0) {
             if (!t->has_tok) load_fail(e, "%s: an MTP vocabulary subset needs the tokenizer", path);
-            int first = V;
-            for (int i = 0; i < t->tok.n_added; i++)
-                first = t->tok.added[i] < first ? t->tok.added[i] : first;
+            int first = V, last = -1;
+            for (int i = 0; i < t->tok.n_added; i++) {
+                int id = t->tok.added[i];
+                if (id < first) first = id;
+                if (id > last) last = id;
+            }
             int hi = o->vocab < V ? (o->vocab + 15) / 16 * 16 : V, lo1 = first / 16 * 16;
-            if (hi < lo1) {
+            if (last < hi && hi < V) {
+                // Tekken: all control/added tokens live in 0..last (< hi), so [0, hi) already includes them
+                v->cls_n[0] = hi;
+                v->cls_lo[1] = V;
+                v->cls_n[1] = 0;
+            } else if (hi < lo1) {
                 v->cls_n[0] = hi;
                 v->cls_lo[1] = lo1;
                 v->cls_n[1] = V - lo1;

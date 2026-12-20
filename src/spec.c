@@ -473,37 +473,6 @@ void mtp_seq_state(const RqSeq *s, int *hvalid, int *hpos, const float **hprev) 
     *hprev = s->hprev;
 }
 
-static void spec_top_k_distinct(const float *lg, int V, const unsigned char *allow, int k_want, int *out_tok, int *out_n) {
-    // Pick up to k_want distinct highest-logit allowed tokens (used for speculative tree branches)
-    int n = 0;
-    float best_v[8];
-    if (k_want > 8) k_want = 8;
-    for (int i = 0; i < V; i++) {
-        if (allow && !allow[i]) continue;
-        float v = lg[i];
-        if (n < k_want) {
-            int j = n++;
-            while (j > 0 && v > best_v[j - 1]) {
-                best_v[j] = best_v[j - 1];
-                out_tok[j] = out_tok[j - 1];
-                j--;
-            }
-            best_v[j] = v;
-            out_tok[j] = i;
-        } else if (v > best_v[k_want - 1]) {
-            int j = k_want - 1;
-            while (j > 0 && v > best_v[j - 1]) {
-                best_v[j] = best_v[j - 1];
-                out_tok[j] = out_tok[j - 1];
-                j--;
-            }
-            best_v[j] = v;
-            out_tok[j] = i;
-        }
-    }
-    *out_n = n;
-}
-
 int rq_spec_run(RqGen *g, RqCtx *c, float *logits, RqCtx *dc, RqSeq *ds, const RqSpecOpts *o, RqSpecStats *st) {
     RqSeq *s = g->s;
     RqSpecStats z;
@@ -527,26 +496,19 @@ int rq_spec_run(RqGen *g, RqCtx *c, float *logits, RqCtx *dc, RqSeq *ds, const R
     memset(&mx, 0, sizeof(mx));
     int kmax = k > kl ? k : kl, guess[RQ_SPEC_K_MAX + 1], nck0 = s->nck, aut = o && o->cost, mlen = 0, mtp = k > 0 && ds->m->is_mtp_model;
     int stoch = o && o->stochastic && g->cfg->temperature > 0 && !o->guess_hook;
-    int use_tree = o && o->tree && mtp && !s->m->m5 && !s->m->ink && !o->guess_hook && rq_ctx_max_batch(c) >= RQ_TREE_MAX;
-    if (use_tree && kmax < RQ_TREE_MAX - 1) kmax = RQ_TREE_MAX - 1;
     unsigned long long drng = s->rng ^ 0x9e3779b97f4a7c15ULL;
     if (!drng) drng = 1;
     double acm[2] = { 0, 0 }, acl[RQ_LOOKUP_LMAX + 1][2]; // (auto: the model's guesses, the lookup's per match length)
     // (auto: the draft's prior acceptance per guess; an MTP view's from Qwen3.8-27B's: ~0.76-0.88 at k 3, TODO S9d)
     double prior = o && o->prior > 0 ? o->prior : rq_spec_prior(k > 0 ? ds->m : NULL);
     memset(acl, 0, sizeof(acl));
-    float *h_root = NULL;
     if (kmax > 0) {
         if (!(out = malloc((size_t)(kmax + 1) * V * sizeof(float)))) return RQ_ERR_NOMEM;
         if (stoch) {
-            int qn = use_tree ? RQ_TREE_MAX : (k > 0 ? k : 1);
+            int qn = k > 0 ? k : 1;
             q_buf = malloc((size_t)qn * V * sizeof(float));
             p_buf = malloc((size_t)V * sizeof(float));
             if (!q_buf || !p_buf) { free(out); free(q_buf); free(p_buf); return RQ_ERR_NOMEM; }
-        }
-        if (use_tree) {
-            h_root = malloc((size_t)s->m->hdim * sizeof(float));
-            if (!h_root) { free(out); free(q_buf); free(p_buf); return RQ_ERR_NOMEM; }
         }
         ck_slots(s, kmax + 2);
         if (k > 0) ck_slots(ds, k + 2);
@@ -555,7 +517,6 @@ int rq_spec_run(RqGen *g, RqCtx *c, float *logits, RqCtx *dc, RqSeq *ds, const R
         free(out);
         free(q_buf);
         free(p_buf);
-        free(h_root);
         rq_lookup_free(lk);
         return RQ_ERR_NOMEM;
     }
@@ -593,226 +554,6 @@ int rq_spec_run(RqGen *g, RqCtx *c, float *logits, RqCtx *dc, RqSeq *ds, const R
             nd = src ? x.n : 0;
             kk = x.src == RQ_SPEC_MODEL ? x.n : 0;
             mlen = mlc;
-        }
-        if (use_tree && kk > 0 && !src && r != RQ_GEN_LAST) {
-            // Multi-branch MTP speculative tree (up to 9 nodes, 4 draft steps):
-            //   0(t) -> 1(c1) -> 2(c1a) -> 3(c1aa) -> 4(c1aaa), 1 -> 5(c1b)
-            //   0(t) -> 6(c2) -> 7(c2a)
-            //   0(t) -> 8(c3)
-            double td = rq_now();
-            float *lg = NULL;
-            e = mtp_catchup(&mx, rq_seq_tokens(s), P, t, &lg);
-            if (e != RQ_OK) break;
-            RqSpecTree tree;
-            tree.n = 1;
-            tree.tok[0] = t;
-            tree.parent[0] = -1;
-            tree.depth[0] = 0;
-            int has_q[RQ_TREE_MAX];
-            int primary_child[RQ_TREE_MAX];
-            memset(has_q, 0, sizeof(has_q));
-            for (int ii = 0; ii < RQ_TREE_MAX; ii++) primary_child[ii] = -1;
-            int max_depth = kk < 4 ? kk : 4;
-            int rem_tok = lim < max_depth ? lim : max_depth;
-            if (lg && rem_tok >= 1) {
-                memcpy(h_root, mx.g[0], (size_t)s->m->hdim * sizeof(float));
-                int top3[4], nt3 = 0;
-                int c1 = -1;
-                if (stoch) {
-                    float pmax = 0.0f;
-                    if ((e = rq_dist_from_logits(lg, V, g->cfg, q_buf + 0 * V, ctx_sampler_scratch(dc), &pmax)) != RQ_OK) break;
-                    has_q[0] = 1;
-                    if (!(tau > 0 && pmax < tau)) {
-                        c1 = rq_sample_from_dist(q_buf + 0 * V, V, random_f32(&drng));
-                        spec_top_k_distinct(lg, V, g->cfg->allow, 4, top3, &nt3);
-                    }
-                } else {
-                    float p1 = 0.0f;
-                    int d0 = rq_spec_pick(lg, V, g->cfg->allow, tau, &p1);
-                    if (d0 >= 0 && !(tau > 0 && p1 < tau)) {
-                        c1 = d0;
-                        spec_top_k_distinct(lg, V, g->cfg->allow, 3, top3, &nt3);
-                    }
-                }
-                if (c1 >= 0) {
-                    // Build distinct root children: c1 (primary), plus up to 2 distinct alternatives c2, c3
-                    int root_c[3], nrc = 0;
-                    root_c[nrc++] = c1;
-                    for (int ti = 0; ti < nt3 && nrc < 3; ti++) {
-                        int dup = 0;
-                        for (int ri = 0; ri < nrc; ri++) if (root_c[ri] == top3[ti]) dup = 1;
-                        if (!dup) root_c[nrc++] = top3[ti];
-                    }
-                    // Branch 1: c1 -> c1a -> c1aa -> c1aaa, plus sibling c1b from c1's logits
-                    int idx_c1 = tree.n++;
-                    tree.tok[idx_c1] = root_c[0];
-                    tree.parent[idx_c1] = 0;
-                    tree.depth[idx_c1] = 1;
-                    primary_child[0] = idx_c1;
-                    if (rem_tok >= 2 && rq_seq_len(ds) < rq_seq_capacity(ds)) {
-                        int cur_p = idx_c1, cur_d = root_c[0];
-                        int idx_c1b_tok = -1;
-                        for (int dp = 2; dp <= rem_tok && tree.n < RQ_TREE_MAX - 3; dp++) {
-                            if (rq_seq_len(ds) >= rq_seq_capacity(ds)) break;
-                            st->draft_steps++;
-                            st->mtp_rows++;
-                            e = fw_rows(dc, ds, &cur_d, 1, RQ_LOGITS_LAST, NULL, &lg, mx.g[1], mx.g[0]);
-                            float *ht = mx.g[0]; mx.g[0] = mx.g[1]; mx.g[1] = ht;
-                            if (e != RQ_OK || !lg) break;
-                            int next_d = -1;
-                            int top2[3], nt2 = 0;
-                            if (stoch) {
-                                float pmax = 0.0f;
-                                if ((e = rq_dist_from_logits(lg, V, g->cfg, q_buf + (size_t)cur_p * V, ctx_sampler_scratch(dc), &pmax)) != RQ_OK) break;
-                                has_q[cur_p] = 1;
-                                if (!(tau > 0 && pmax < tau)) {
-                                    next_d = rq_sample_from_dist(q_buf + (size_t)cur_p * V, V, random_f32(&drng));
-                                    if (dp == 2) spec_top_k_distinct(lg, V, g->cfg->allow, 3, top2, &nt2);
-                                }
-                            } else {
-                                float p1 = 0.0f;
-                                int d0 = rq_spec_pick(lg, V, g->cfg->allow, tau, &p1);
-                                if (d0 >= 0 && !(tau > 0 && p1 < tau)) {
-                                    next_d = d0;
-                                    if (dp == 2) spec_top_k_distinct(lg, V, g->cfg->allow, 2, top2, &nt2);
-                                }
-                            }
-                            if (next_d < 0) break;
-                            int idx_n = tree.n++;
-                            tree.tok[idx_n] = next_d;
-                            tree.parent[idx_n] = cur_p;
-                            tree.depth[idx_n] = dp;
-                            primary_child[cur_p] = idx_n;
-                            if (dp == 2) {
-                                for (int ti = 0; ti < nt2; ti++)
-                                    if (top2[ti] != next_d) { idx_c1b_tok = top2[ti]; break; }
-                            }
-                            cur_p = idx_n;
-                            cur_d = next_d;
-                        }
-                        if (idx_c1b_tok >= 0 && tree.n < RQ_TREE_MAX - 3) {
-                            int idx_b = tree.n++;
-                            tree.tok[idx_b] = idx_c1b_tok;
-                            tree.parent[idx_b] = idx_c1;
-                            tree.depth[idx_b] = 2;
-                        }
-                    }
-                    // Branch 2: c2 -> c2a (truncate ds back to P + 1 and feed c2 with exact h_root!)
-                    if (e == RQ_OK && nrc >= 2 && tree.n < RQ_TREE_MAX) {
-                        int idx_c2 = tree.n++;
-                        tree.tok[idx_c2] = root_c[1];
-                        tree.parent[idx_c2] = 0;
-                        tree.depth[idx_c2] = 1;
-                        if (rem_tok >= 2 && tree.n < RQ_TREE_MAX && P + 1 < rq_seq_capacity(ds)) {
-                            if (rq_seq_len(ds) > P + 1) e = rq_seq_truncate(ds, P + 1);
-                            if (e == RQ_OK) {
-                                st->draft_steps++;
-                                st->mtp_rows++;
-                                int d2 = root_c[1];
-                                e = fw_rows(dc, ds, &d2, 1, RQ_LOGITS_LAST, NULL, &lg, mx.g[1], h_root);
-                                if (e == RQ_OK && lg) {
-                                    int c2a = -1;
-                                    if (stoch) {
-                                        float pmax = 0.0f;
-                                        if ((e = rq_dist_from_logits(lg, V, g->cfg, q_buf + (size_t)idx_c2 * V, ctx_sampler_scratch(dc), &pmax)) == RQ_OK) {
-                                            has_q[idx_c2] = 1;
-                                            if (!(tau > 0 && pmax < tau))
-                                                c2a = rq_sample_from_dist(q_buf + (size_t)idx_c2 * V, V, random_f32(&drng));
-                                        }
-                                    } else {
-                                        float p1 = 0.0f;
-                                        int d0 = rq_spec_pick(lg, V, g->cfg->allow, tau, &p1);
-                                        if (d0 >= 0 && !(tau > 0 && p1 < tau)) c2a = d0;
-                                    }
-                                    if (c2a >= 0) {
-                                        int idx_2a = tree.n++;
-                                        tree.tok[idx_2a] = c2a;
-                                        tree.parent[idx_2a] = idx_c2;
-                                        tree.depth[idx_2a] = 2;
-                                        primary_child[idx_c2] = idx_2a;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    // Branch 3: c3 (depth 1, zero extra draft step!)
-                    if (e == RQ_OK && nrc >= 3 && tree.n < RQ_TREE_MAX) {
-                        int idx_c3 = tree.n++;
-                        tree.tok[idx_c3] = root_c[2];
-                        tree.parent[idx_c3] = 0;
-                        tree.depth[idx_c3] = 1;
-                    }
-                }
-            }
-            st->t_draft += rq_now() - td;
-            if (e != RQ_OK) break;
-
-            // Verify entire tree in ONE single target pass!
-            double tv = rq_now();
-            float *rows = NULL;
-            e = fw_rows_tree(c, s, &tree, out, &rows, mx.H);
-            st->t_verify += rq_now() - tv;
-            if (e != RQ_OK) break;
-            st->passes++;
-            st->drafted += tree.n - 1;
-
-            // Exact tree acceptance walk starting at root node 0
-            int path[RQ_TREE_MAX], path_len = 1, cur = 0, fed = 0;
-            path[0] = 0;
-            while (1) {
-                int pos_cur = P + path_len - 1;
-                int next = -1;
-                if (stoch && has_q[cur] && primary_child[cur] >= 0) {
-                    float *row_lg = rows + (size_t)cur * V;
-                    if (g->cb && g->cb->on_logits)
-                        g->cb->on_logits(g->cb->user, pos_cur, row_lg);
-                    if ((e = rq_dist_from_logits(row_lg, V, g->cfg, p_buf, ctx_sampler_scratch(c), NULL)) != RQ_OK) break;
-                    int pc = primary_child[cur];
-                    int d = tree.tok[pc];
-                    float pd = p_buf[d];
-                    float qd = q_buf[(size_t)cur * V + d];
-                    float u = random_f32(&s->rng);
-                    if (pd >= qd || (qd > 0.0f && u * qd < pd)) {
-                        next = d;
-                    } else {
-                        float u2 = random_f32(&s->rng);
-                        next = rq_sample_residual(p_buf, q_buf + (size_t)cur * V, V, u2);
-                    }
-                    r = rq_gen_accept(g, pos_cur, next);
-                } else {
-                    r = rq_gen_step(g, c, pos_cur, rows + (size_t)cur * V);
-                    next = g->token;
-                }
-                if (r < 0) { e = r; break; }
-                if (r == RQ_GEN_DONE) break;
-                // Check if ANY child of cur in the tree matches the accepted/sampled token `next`!
-                int match = -1;
-                for (int ch = cur + 1; ch < tree.n; ch++) {
-                    if (tree.parent[ch] == cur && tree.tok[ch] == next) { match = ch; break; }
-                }
-                if (match >= 0) {
-                    st->accepted++;
-                    path[path_len++] = match;
-                    cur = match;
-                    if (r == RQ_GEN_LAST) { fed = 1; break; }
-                    continue;
-                }
-                break;
-            }
-            if (e != RQ_OK) break;
-            if ((e = rq_tree_commit(c, s, &tree, path, path_len)) != RQ_OK) break;
-            // Compact mx.H to winning path order for mtp_catchup / mtp_hkeep
-            size_t hdim = (size_t)s->m->hdim;
-            for (int j = 0; j < path_len; j++) {
-                if (path[j] != j)
-                    memcpy(mx.H + (size_t)j * hdim, mx.H + (size_t)path[j] * hdim, hdim * sizeof(float));
-            }
-            mx.h0 = P;
-            mx.hn = path_len;
-            if ((e = rq_seq_truncate(ds, rq_seq_len(ds) < P + 1 ? rq_seq_len(ds) : P + 1)) != RQ_OK) break;
-            mtp_hkeep(&mx, P + path_len - 1);
-            if (fed) break;
-            continue;
         }
         if (mtp) { // the view's rows up to t at P (every round), with the first guess's logits if it drafts; then its guesses
             double td = rq_now();
@@ -970,7 +711,6 @@ int rq_spec_run(RqGen *g, RqCtx *c, float *logits, RqCtx *dc, RqSeq *ds, const R
     free(out);
     free(q_buf);
     free(p_buf);
-    free(h_root);
     free(buf.v);
     rq_lookup_free(lk);
     if (kmax > 0 && s->m->hy.on) {

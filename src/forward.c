@@ -185,12 +185,6 @@ struct RqCtx {
     // Mistral 5 / NemoChonk (nemochonk): the pass's scratch (m5.h) and error
     struct M5Scratch *m5;
     int m5_err;
-    // Speculative tree verification (fw_rows_tree / rq_tree_commit)
-    const RqSpecTree *tree;
-    float *tree_k, *tree_v; // [n_kvs][RQ_TREE_MAX][kv_dim]
-    float *tree_idx_k;      // [n_kvs][RQ_TREE_MAX][idx_head_dim] (Qwen4 QSA indexer keys)
-    int tree_pos0;
-    int tree_ck_slot[RQ_TREE_MAX];
     char err[256];      // the last error's details
 #ifdef GWENEDEG_PROFILE
     double pf_time[PF_N], pf_t;
@@ -781,7 +775,7 @@ static int ctx_alloc_att(RqCtx *c, int att_nb) {
     float *att_b = NULL, *att_pb = NULL;
     if (c->nb_max > 1) {
         att_b = calloc((size_t)c->nt * att_scores_floats(vr, att_nb), sizeof(float));
-        att_pb = calloc((size_t)c->nt * vr * (att_nb + 1) * pst, sizeof(float));
+        att_pb = calloc((size_t)c->nt * vr * att_nb * pst, sizeof(float));
     }
     if (!att || !part || (c->nb_max > 1 && (!att_b || !att_pb))) {
         free(att);
@@ -968,9 +962,6 @@ void rq_ctx_free(RqCtx *c) {
     free(c->ink_rows);
     if (c->q4e) q4e_scratch_free(c->q4e); // (q4e.h)
     if (c->m5) m5_scratch_free(c->m5); // (m5.h)
-    free(c->tree_k);
-    free(c->tree_v);
-    free(c->tree_idx_k);
     rq_sync_free(&c->sync);
     free(c);
 }
@@ -3331,24 +3322,15 @@ static int q4e_step(RqCtx *c, RqSeq *s, const int *tokens, int n, float *logits,
     c->q4e_err = 0;
     q4e_set_fast_act(c->m->fast_act);
     q4t_set_fast_act(c->m->fast_act);
-    (void)q4e_moe_topp();
-    (void)q4e_moe_mink();
-    (void)q4e_moe_fuse_enabled();
     if (!q4e_scratch_ensure(c, n))
         return ctx_fail(c, RQ_ERR_NOMEM, "qwen4exp: no memory for scratch");
-    if (c->tree && c->m->hy.on && !c->q4e->tree_dn_s) {
-        size_t sz = (size_t)c->q4e->nthr * RQ_TREE_MAX * (size_t)c->m->hy.dk * c->m->hy.dv * sizeof(float);
-        c->q4e->tree_dn_s = malloc(sz);
-        if (!c->q4e->tree_dn_s)
-            return ctx_fail(c, RQ_ERR_NOMEM, "qwen4exp: no memory for tree_dn_s");
-    }
     int e = q4e_seq_ensure(s);
     if (e != RQ_OK)
         return ctx_fail(c, e, "qwen4exp: no memory for sequence state");
-    if (c->m->hy.on && !c->tree) ck_plan(s, s->len, n);
+    if (c->m->hy.on) ck_plan(s, s->len, n);
     if (rq_begin(&c->sync, q4e_phases(c->m, logits != NULL), 0, rq_nthreads(),
                  n == 1 ? rq_spin_dec : rq_spin_pf) != 0) {
-        if (c->m->hy.on && !c->tree) ck_unplan(s);
+        if (c->m->hy.on) ck_unplan(s);
         return ctx_fail(c, RQ_ERR_NOMEM, "malloc failed!");
     }
     Q4eJob job = { c, s, tokens, n, last, logits, hidden, h_in };
@@ -3368,9 +3350,6 @@ static int m5_step(RqCtx *c, RqSeq *s, const int *tokens, int n, float *logits, 
     c->m5_err = 0;
     q4e_set_fast_act(c->m->fast_act);
     q4t_set_fast_act(c->m->fast_act);
-    (void)q4e_moe_topp();
-    (void)q4e_moe_mink();
-    (void)q4e_moe_fuse_enabled();
     if (!m5_scratch_ensure(c, n))
         return ctx_fail(c, RQ_ERR_NOMEM, "nemochonk: no memory for scratch");
     int e = m5_seq_ensure(s);
@@ -4428,140 +4407,4 @@ int fw_rows(RqCtx *c, RqSeq *s, const int *tokens, int n, int mode, float *out, 
 
 int rq_prefill(RqCtx *c, RqSeq *s, const int *tokens, int n, int mode, float *out, float **logits) {
     return fw_rows(c, s, tokens, n, mode, out, logits, NULL, NULL);
-}
-
-int fw_rows_tree(RqCtx *c, RqSeq *s, const RqSpecTree *tree, float *out, float **logits, float *hidden) {
-    const RqModel *m = c->m;
-    const Config *p = &m->config;
-    int V = p->vocab_size, n = tree ? tree->n : 0, e = ctx_check_seq(c, s);
-    c->err[0] = 0;
-    if (logits) *logits = NULL;
-    if (e != RQ_OK) return e;
-    if (!tree || n < 1 || n > RQ_TREE_MAX || n > c->nb_max || !out)
-        return ctx_fail(c, RQ_ERR_ARG, "bad tree arguments (n %d)", n);
-    if (m->m5 || m->ink || m->is_mtp_model)
-        return ctx_fail(c, RQ_ERR_STATE, "fw_rows_tree not supported for this model family yet");
-    int max_d = 0;
-    for (int i = 0; i < n; i++) {
-        if (tree->tok[i] < 0 || tree->tok[i] >= V) return ctx_fail(c, RQ_ERR_ARG, "tree token out of range");
-        if (i == 0 ? tree->parent[i] != -1 : (tree->parent[i] < 0 || tree->parent[i] >= i))
-            return ctx_fail(c, RQ_ERR_ARG, "tree parent order invalid at %d", i);
-        if (tree->depth[i] > max_d) max_d = tree->depth[i];
-    }
-    if (s->len + max_d + 1 > s->cap)
-        return ctx_fail(c, RQ_ERR_CONTEXT, "tree depth %d past capacity %d", max_d, s->cap);
-
-    // Lazily allocate tree K/V scratch: [n_kvs][RQ_TREE_MAX][kv_dim]
-    if (m->n_kvs > 0 && !c->tree_k) {
-        size_t sz = (size_t)m->n_kvs * RQ_TREE_MAX * (size_t)m->kv_dim * sizeof(float);
-        c->tree_k = malloc(sz);
-        c->tree_v = malloc(sz);
-        if (!c->tree_k || !c->tree_v) {
-            free(c->tree_k); free(c->tree_v); c->tree_k = c->tree_v = NULL;
-            return ctx_fail(c, RQ_ERR_NOMEM, "tree_kv malloc failed");
-        }
-    }
-    if (m->q4e) {
-        const Q4eModel *q = m->q4e;
-        if (m->n_kvs > 0 && q->idx_head_dim > 0 && !c->tree_idx_k) {
-            c->tree_idx_k = malloc((size_t)m->n_kvs * RQ_TREE_MAX * (size_t)q->idx_head_dim * sizeof(float));
-            if (!c->tree_idx_k) return ctx_fail(c, RQ_ERR_NOMEM, "tree_idx_k malloc failed");
-        }
-        if (q4e_rb_ensure(s, n + 1) != 0)
-            return ctx_fail(c, RQ_ERR_NOMEM, "q4e_rb_ensure for tree failed");
-        c->tree = tree;
-        c->tree_pos0 = s->len;
-        int qe = q4e_step(c, s, tree->tok, n, out, hidden, NULL, 0);
-        c->tree = NULL;
-        if (qe == RQ_OK && logits) *logits = out;
-        return qe;
-    }
-    // Reserve n distinct checkpoint slots for DeltaNet tree states
-    if (m->hy.on) {
-        if (s->nck < n + 2) {
-            if (rq_seq_set_checkpoints(s, n + 2) != RQ_OK)
-                return ctx_fail(c, RQ_ERR_NOMEM, "tree ck slots failed");
-        }
-        // Clear any previous row checkpoints
-        for (int i = 0; i < s->nck; i++) {
-            if (s->ck[i].rows) { s->ck[i].pos = -1; s->ck[i].rows = 0; }
-        }
-        for (int b = 0; b < n; b++) {
-            int sl = ck_slot(s);
-            if (sl < 0) return ctx_fail(c, RQ_ERR_NOMEM, "tree ck_slot failed");
-            s->ck[sl].pos = 0x70000000 + b;
-            s->ck[sl].rows = 1;
-            c->tree_ck_slot[b] = sl;
-        }
-    }
-
-    int ar = m->att_rows, nrb = 0;
-    PfSeg *sg = &c->seg[0];
-    sg->seq = s;
-    sg->b0 = 0;
-    sg->n = n;
-    sg->pos0 = s->len;
-    sg->logits = RQ_LOGITS_ALL;
-    sg->hid = hidden;
-    sg->hin = NULL;
-    for (int b = 0; b < n; b++) {
-        c->row_tok[b] = tree->tok[b];
-        c->row_pos[b] = s->len + tree->depth[b];
-        c->row_seg[b] = 0;
-        c->sel_row[b] = b;
-    }
-    for (int rb = (n + ar - 1) / ar - 1; rb >= 0; rb--, nrb++) {
-        c->rb_seg[nrb] = 0;
-        c->rb_b0[nrb] = rb * ar;
-        c->rb_b1[nrb] = rb * ar + ar < n ? rb * ar + ar : n;
-    }
-
-    c->tree = tree;
-    c->tree_pos0 = s->len;
-    // Run batch_decode_worker with split=0 (tree attention reads prefix via attention_part + merges ancestors)
-    int nkv = p->n_kv_heads, nt = rq_nthreads();
-    BatchDecJob job = { c, n, 1, nrb, n, out, n <= c->bd_epi, 0, 1, 0 };
-    PROF_START(c);
-    if (rq_begin(&c->sync, bd_phases(m, job.epi, n), m->n_apps * bd_counters(nkv, n, m->hy.on ? m->hy.nv : 0), nt, rq_spin_dec) != 0) {
-        c->tree = NULL;
-        return ctx_fail(c, RQ_ERR_NOMEM, "tree sync begin failed");
-    }
-    rq_parallel(batch_decode_worker, &job);
-    c->tree = NULL;
-    if (logits) *logits = out;
-    return RQ_OK;
-}
-
-int rq_tree_commit(RqCtx *c, RqSeq *s, const RqSpecTree *tree, const int *path, int path_len) {
-    const RqModel *m = c->m;
-    const Config *p = &m->config;
-    int P = c->tree_pos0;
-    int nkv = p->n_kv_heads, hd = p->head_dim, kv_dim = m->kv_dim;
-    if (!tree || !path || path_len < 1 || path_len > tree->n) return RQ_ERR_ARG;
-    if (m->q4e) return q4e_tree_commit(c, s, tree, path, path_len);
-    for (int ks = 0; ks < m->n_kvs; ks++) {
-        uint64_t loff = (uint64_t)ks * (uint64_t)kv_dim * (uint64_t)s->kv_len;
-        void *kl = (char *)s->key_cache + seq_kvb(s, loff, 0);
-        void *vl = (char *)s->value_cache + seq_kvb(s, loff, 1);
-        for (int j = 0; j < path_len; j++) {
-            int b = path[j];
-            for (int g = 0; g < nkv; g++) {
-                size_t toff = ((size_t)ks * RQ_TREE_MAX + b) * kv_dim + (size_t)g * hd;
-                kv_store(s->att, kl, vl, P + j, g, nkv, hd, c->tree_k + toff, c->tree_v + toff);
-            }
-        }
-    }
-    if (m->hy.on) {
-        int last_b = path[path_len - 1];
-        memcpy(s->ssm, s->ck[c->tree_ck_slot[last_b]].st, s->ssm_bytes);
-        for (int b = 0; b < tree->n; b++) {
-            int sl = c->tree_ck_slot[b];
-            s->ck[sl].pos = -1;
-            s->ck[sl].rows = 0;
-        }
-    }
-    for (int j = 0; j < path_len; j++)
-        s->tokens[P + j] = tree->tok[path[j]];
-    seq_grow(s, P + path_len);
-    return RQ_OK;
 }

@@ -555,29 +555,10 @@ static void dn_bd(RqCtx *c, TransformerWeights *w, int li, int ss, int a, int nc
                 rows_mm(c, w->wqkv + li, lb, lw, &c->xq_b, xs, c->bq_corr, c->bq_xf, c->bq_c16, n, dim, r0[t], r0[t] + rn[t]);
             rows_mm(c, w->wz + li, lb + hy->conv_dim, lw, &c->xq_b, xs, c->bq_corr, c->bq_xf, c->bq_c16, n, dim, i0, i0 + hy->dv);
             rq_wait_count(S, cb, nab);
-            if (c->tree) {
-                const RqSpecTree *T = c->tree;
-                RqSeq *sq = seg[0].seq;
-                float *st_cur = sq->ssm + (size_t)ss * m->ssm_layer;
-                int K = hy->conv;
-                for (int b = 0; b < n; b++) {
-                    if (b > 0) {
-                        const float *pst = sq->ck[c->tree_ck_slot[T->parent[b]]].st + (size_t)ss * m->ssm_layer;
-                        for (int t = h < hy->nk ? 0 : 2; t < 3; t++) {
-                            size_t c0; int cn;
-                            dn_chan(hy, h, t, &c0, &cn);
-                            memcpy(st_cur + (size_t)(K - 1) * c0, pst + (size_t)(K - 1) * c0, (size_t)(K - 1) * cn * sizeof(float));
-                        }
-                    }
-                    float *dst_ck = sq->ck[c->tree_ck_slot[b]].st + (size_t)ss * m->ssm_layer;
-                    dn_prep(m, li, h, st_cur, T->depth[b] == 0 && c->tree_pos0 == 0, dst_ck, lb + (size_t)b * lw);
-                }
-            } else {
-                for (int b = 0; b < n; b++) { // (a segment's rows in order: the conv state)
-                    RqSeq *sq = seg[c->row_seg[b]].seq;
-                    int pos = c->row_pos[b];
-                    dn_prep(m, li, h, sq->ssm + (size_t)ss * m->ssm_layer, pos == 0, dn_ck(sq, ss, pos), lb + (size_t)b * lw);
-                }
+            for (int b = 0; b < n; b++) { // (a segment's rows in order: the conv state)
+                RqSeq *sq = seg[c->row_seg[b]].seq;
+                int pos = c->row_pos[b];
+                dn_prep(m, li, h, sq->ssm + (size_t)ss * m->ssm_layer, pos == 0, dn_ck(sq, ss, pos), lb + (size_t)b * lw);
             }
             rq_count(S, cb + 1 + h, 1);
             continue;
@@ -586,31 +567,11 @@ static void dn_bd(RqCtx *c, TransformerWeights *w, int li, int ss, int a, int nc
         rq_wait_count(S, cb + 1 + h, 1);
         if (h >= hy->nk) // (its key head's q / k)
             rq_wait_count(S, cb + 1 + h % hy->nk, 1);
-        if (c->tree) {
-            const RqSpecTree *T = c->tree;
-            RqSeq *sq = seg[0].seq;
-            float *st_cur = sq->ssm + (size_t)ss * m->ssm_layer;
-            float *S_work = dn_sblock(m, st_cur, h, jb);
-            size_t sb_bytes = (size_t)hy->dk * DN_BW * sizeof(float);
-            CkPass no_ck;
-            no_ck.n = 0;
-            for (int b = 0; b < n; b++) {
-                if (b > 0 && T->parent[b] != b - 1) {
-                    const float *Sp = dn_sblock(m, sq->ck[c->tree_ck_slot[T->parent[b]]].st + (size_t)ss * m->ssm_layer, h, jb);
-                    memcpy(S_work, Sp, sb_bytes);
-                }
-                dn_rec_run(m, h, jb, st_cur, T->depth[b] == 0 && c->tree_pos0 == 0,
-                           lb + (size_t)b * lw, lw, c->xb_b + (size_t)b * xs + i0, xs, 1, &no_ck, 0);
-                float *Sd = dn_sblock(m, sq->ck[c->tree_ck_slot[b]].st + (size_t)ss * m->ssm_layer, h, jb);
-                memcpy(Sd, S_work, sb_bytes);
-            }
-        } else {
-            for (int i = 0; i < job->nseg; i++) { // (a segment's rows in order: the recurrence)
-                const PfSeg *sg = &seg[i];
-                RqSeq *sq = sg->seq;
-                dn_rec_run(m, h, jb, sq->ssm + (size_t)ss * m->ssm_layer, sg->pos0 == 0, lb + (size_t)sg->b0 * lw, lw,
-                           c->xb_b + (size_t)sg->b0 * xs + i0, xs, sg->n, &sq->ckw, (size_t)ss * m->ssm_layer);
-            }
+        for (int i = 0; i < job->nseg; i++) { // (a segment's rows in order: the recurrence)
+            const PfSeg *sg = &seg[i];
+            RqSeq *sq = sg->seq;
+            dn_rec_run(m, h, jb, sq->ssm + (size_t)ss * m->ssm_layer, sg->pos0 == 0, lb + (size_t)sg->b0 * lw, lw,
+                       c->xb_b + (size_t)sg->b0 * xs + i0, xs, sg->n, &sq->ckw, (size_t)ss * m->ssm_layer);
         }
         if (rq_count(S, cb + 1 + hy->nv + h, 1) < nblk)
             continue;
@@ -642,7 +603,7 @@ static void attn_bd(RqCtx *c, TransformerWeights *w, const AttnSpec *ts, int al,
     int nrb = job->nrb, nat = job->split ? c->row_it0[nrb] : nrb; // attention items per kv head
     size_t bs = (size_t)nkv * ATT_P * hd, pst = ATT_PSTRIDE(hd);
     float *att = c->att_b + (size_t)tid * att_scores_floats((size_t)m->att_rows * kv_mul, c->att_nb);
-    float *part = c->att_pb + (size_t)tid * m->att_rows * kv_mul * (c->att_nb + 1) * pst;
+    float *part = c->att_pb + (size_t)tid * m->att_rows * kv_mul * c->att_nb * pst;
     float *conv = c->att_conv + (size_t)tid * 2 * ATT_P * hd;
     int cb = a * ncl; // this layer's dependency counters
     uint64_t loff = ts->kv * (uint64_t)kv_dim; // (times the sequence's kv_len)
@@ -673,15 +634,9 @@ static void attn_bd(RqCtx *c, TransformerWeights *w, const AttnSpec *ts, int al,
                 qk_norm_rope(c->q_b + (size_t)b * qd + g * nq, kv_mul, qh, w->q_norm_weights + al * hd, hd, cs, rd);
                 att_q_rot(sq->att, c->q_b + (size_t)b * qd + g * nq, kv_mul, qh, hd);
                 qk_norm_rope(kr, 1, hd, w->k_norm_weights + al * hd, hd, cs, rd);
-                if (c->tree) {
-                    size_t toff = ((size_t)ts->kv * RQ_TREE_MAX + b) * kv_dim + (size_t)g * hd;
-                    memcpy(c->tree_k + toff, kr, (size_t)hd * sizeof(float));
-                    memcpy(c->tree_v + toff, c->v_b + (size_t)b * kv_dim + g * hd, (size_t)hd * sizeof(float));
-                } else {
-                    kv_store(sq->att, (char *)sq->key_cache + seq_kvb(sq, loff * sq->kv_len, 0),
-                             (char *)sq->value_cache + seq_kvb(sq, loff * sq->kv_len, 1), c->row_pos[b], g, nkv, hd, kr,
-                             c->v_b + (size_t)b * kv_dim + g * hd);
-                }
+                kv_store(sq->att, (char *)sq->key_cache + seq_kvb(sq, loff * sq->kv_len, 0),
+                         (char *)sq->value_cache + seq_kvb(sq, loff * sq->kv_len, 1), c->row_pos[b], g, nkv, hd, kr,
+                         c->v_b + (size_t)b * kv_dim + g * hd);
             }
             rq_count(S, cb + nkv + g, 1);
             continue;
@@ -713,83 +668,7 @@ static void attn_bd(RqCtx *c, TransformerWeights *w, const AttnSpec *ts, int al,
                 pv[nv] = c->att_sp + ((size_t)b * nh + g * kv_mul + r) * job->nbmax * pst;
                 npv[nv] = c->row_pos[b] + 1;
             }
-        if (c->tree) {
-            const RqSpecTree *T = c->tree;
-            int P = c->tree_pos0;
-            int nbm = P > 0 ? (P + ATT_P - 1) / ATT_P : 0;
-            int is_qkv = kv_quant(sq->att);
-            float *tpv[ATT_NV_MAX];
-            for (int r = 0; r < nv; r++) {
-                npv[r] = P;
-                tpv[r] = part + (size_t)r * (nbm + 1) * pst;
-            }
-            if (nbm > 0)
-                attention_part(sq->att, nv, qv, NULL, tpv, npv, 0, nbm, kl, vl, bs, hd, m->att_scale, att, conv);
-            float tk_rot[RQ_TREE_MAX][256], tv_rot[RQ_TREE_MAX][256];
-            const float *tkp[RQ_TREE_MAX], *tvp[RQ_TREE_MAX];
-            int kvt_base = sq->att & ~KV_DOT;
-            for (int a_i = 0; a_i < n; a_i++) {
-                size_t toff = ((size_t)ts->kv * RQ_TREE_MAX + a_i) * kv_dim + (size_t)g * hd;
-                if (is_qkv) {
-                    memcpy(tk_rot[a_i], c->tree_k + toff, (size_t)hd * sizeof(float));
-                    memcpy(tv_rot[a_i], c->tree_v + toff, (size_t)hd * sizeof(float));
-                    kvq_rot(tk_rot[a_i], hd, 0);
-                    kvq_rot(tv_rot[a_i], hd, 0);
-                    tkp[a_i] = tk_rot[a_i];
-                    tvp[a_i] = tv_rot[a_i];
-                } else if (kvt_base == KV_F16) {
-                    const float *ks = c->tree_k + toff, *vs = c->tree_v + toff;
-                    for (int d_i = 0; d_i < hd; d_i++) {
-                        tk_rot[a_i][d_i] = fp16_to_f32(f32_f16(ks[d_i]));
-                        tv_rot[a_i][d_i] = fp16_to_f32(f32_f16(vs[d_i]));
-                    }
-                    tkp[a_i] = tk_rot[a_i];
-                    tvp[a_i] = tv_rot[a_i];
-                } else if (kvt_base == KV_BF16) {
-                    const float *ks = c->tree_k + toff, *vs = c->tree_v + toff;
-                    for (int d_i = 0; d_i < hd; d_i++) {
-                        tk_rot[a_i][d_i] = bf16_f32(f32_bf16(ks[d_i]));
-                        tv_rot[a_i][d_i] = bf16_f32(f32_bf16(vs[d_i]));
-                    }
-                    tkp[a_i] = tk_rot[a_i];
-                    tvp[a_i] = tv_rot[a_i];
-                } else {
-                    tkp[a_i] = c->tree_k + toff;
-                    tvp[a_i] = c->tree_v + toff;
-                }
-            }
-            for (int b = b0; b < b1; b++) {
-                int anc[RQ_TREE_MAX], na = 0;
-                for (int cur = b; cur >= 0; cur = T->parent[cur]) anc[na++] = cur;
-                for (int i0_ = 0, i1_ = na - 1; i0_ < i1_; i0_++, i1_--) {
-                    int sw = anc[i0_]; anc[i0_] = anc[i1_]; anc[i1_] = sw;
-                }
-                for (int r = 0; r < kv_mul; r++) {
-                    int vi = (b - b0) * kv_mul + r;
-                    const float *qvec = qv[vi];
-                    float *pt = tpv[vi] + (size_t)nbm * pst;
-                    float sc[RQ_TREE_MAX], mx = -1e30f;
-                    for (int ai = 0; ai < na; ai++) {
-                        const float *kv_a = tkp[anc[ai]];
-                        float dot = 0.0f;
-                        for (int d_i = 0; d_i < hd; d_i++) dot += qvec[d_i] * kv_a[d_i];
-                        sc[ai] = dot * m->att_scale;
-                        if (sc[ai] > mx) mx = sc[ai];
-                    }
-                    float ls = 0.0f;
-                    for (int d_i = 0; d_i < hd; d_i++) pt[d_i] = 0.0f;
-                    for (int ai = 0; ai < na; ai++) {
-                        float w_a = exp_att(sc[ai] - mx);
-                        ls += w_a;
-                        const float *vv_a = tvp[anc[ai]];
-                        for (int d_i = 0; d_i < hd; d_i++) pt[d_i] = ATT_FMA(w_a, vv_a[d_i], pt[d_i]);
-                    }
-                    pt[hd] = mx;
-                    pt[hd + 1] = ls;
-                    att_combine(ov[vi], nbm + 1, tpv[vi], pst, hd);
-                }
-            }
-        } else if (job->split && nbk > 1) { // block j's partial results; the last block of (row block, kv head) combines
+        if (job->split && nbk > 1) { // block j's partial results; the last block of (row block, kv head) combines
             attention_part(sq->att, nv, qv, ov, pv, npv, j, j + 1, kl, vl, bs, hd, m->att_scale, att, conv);
             if (rq_count(S, cb + 2 * nkv + n + u * nkv + g, 1) < nbk)
                 continue;

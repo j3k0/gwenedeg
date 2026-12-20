@@ -1164,7 +1164,6 @@ int main(int argc, char *argv[]) {
     int lookup = 0, lookup_min = 0; // --lookup, --lookup-min (0: RQ_LOOKUP_MIN_DEFAULT)
     int spec_auto = 0;          // --spec auto (G7: the cost model's choice per pass)
     int spec_sample = 0;        // --spec-sample: exact Leviathan speculative sampling when temperature > 0
-    int spec_tree = 0;          // --spec-tree: multi-branch speculative tree verification
     int mtp_vocab = -1;         // --mtp-vocab (-D mtp: RqMtpOpts.vocab; 0 all; -1: RQ_MTP_VOCAB_DEFAULT)
     int repack = 0, repack_info = 0; // --repack[=LIST] / --no-repack (-1): RqModelOpts.repack; --repack-info
     int act256 = 0;             // --act256 / --no-act256: RqModelOpts.act256 (0: the file's choice)
@@ -1182,7 +1181,6 @@ int main(int argc, char *argv[]) {
         if (!strcmp(argv[i], "--no-act256")) { act256 = -1; i--; continue; }
         if (!strcmp(argv[i], "--fast-act")) { fast_act = 1; i--; continue; }
         if (!strcmp(argv[i], "--spec-sample")) { spec_sample = 1; i--; continue; }
-        if (!strcmp(argv[i], "--spec-tree")) { spec_tree = 1; i--; continue; }
         if (!strcmp(argv[i], "--load-only")) { load_only = 1; i--; continue; }
         if (!strcmp(argv[i], "--ids")) {
             if (i + 1 >= argc) error_usage();
@@ -1382,7 +1380,6 @@ int main(int argc, char *argv[]) {
         draft.o.lookup_min = lookup_min;
     }
     draft.o.stochastic = spec_sample;
-    draft.o.tree = spec_tree;
 
     // the sequence (KV cache of -c positions) and the compute context (batched buffers for -b rows)
     int e;

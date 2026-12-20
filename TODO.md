@@ -272,6 +272,22 @@ plus the last reply (met: 46 of 52 tool turns exact, none beyond).
   guess, as tau, instead of the geometric p only); (e) S10's seed-coupled draft would raise p at temperature > 0, which
   the policy would then pick up.
 
+## Qwen4-35B-A3B (qwen4exp): breakthrough experiments (`f1e1be7`, 2026-12-18..20)
+
+`f1e1be7` prototyped opt-in experiments around `qwen4exp` (and Qwen3.5). Live Zen 4 measurements on
+`Qwen4-35B-A3B-UD-IQ4_XS` (`--repack -k q8-dot`) showed only the AVX-512 Q8_0 repack tile (`NC=12 -> 8`, 378 -> 529
+GOPS/core, bit-exact), the L1 anti-conflict skew (`src/q4t_kern.h`), and `--spec-sample` (lossless Leviathan/Chen
+speculative sampling) earned their keep. `GWENEDEG_MOE_FUSE`, `RQ_BATCH_MAX=4096`, `GWENEDEG_MOE_TOPP`/`MINK` (+3.1%
+PPL, 0.147 nats KL at 0.90 for +4% decode), and `--spec-tree` (diverged from plain decode and 44% slower at 29.4 vs
+52.6 tok/s because 9 tree rows activate ~2.5x more unique experts in a 512-expert MoE) were reverted.
+
+- [ ] **Optional: exact speculative sampling in the server.** `--spec-sample` (exact Leviathan/Chen accept and
+  residual resample, `RqSpecOpts.stochastic`) is CLI-only: `src/engine.c`'s batched speculative loop still accepts
+  by equality with the draft's greedy guess. Measured on Qwen4 (256 tokens, t=1.0 p=0.95, `-D mtp -G 4`): at matched
+  `--tau 0` K=20 35.7 tok/s (2.02 tok/pass) vs legacy 35.0 (1.86); at `--tau 0.5` K=0 39.9 (1.97) vs 37.2 (1.83) —
+  lossless and about free (`rq_dist_from_logits` / residual cost ~0.07 ms per call at V=248320). Wiring it into the
+  engine needs the same dist + accept/residual in the verify rows' sampling rounds (temperature > 0 only).
+
 ## Platforms
 
 - [ ] **macOS / NEON after Steps 8-11.** The full suite last ran on the Mac before the library split (Step 8); since

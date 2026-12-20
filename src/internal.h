@@ -462,16 +462,6 @@ void seq_kv_populate(const RqSeq *s, int n, int it);
 // view's h input rows h_in (n x dim; NULL: zeros; RQ_ERR_ARG on another model): the same logits, cache and state as
 // without them (the speculative loop's MTP drafter, spec.c; tests/api_test.c --mtp)
 int fw_rows(RqCtx *c, RqSeq *s, const int *tokens, int n, int mode, float *out, float **logits, float *hidden, const float *h_in);
-// Speculative tree verification (DFS preorder: parent[0] = -1, 0 <= parent[b] < b, depth[b] = depth[parent[b]] + 1)
-#define RQ_TREE_MAX 16
-typedef struct {
-    int n;
-    int tok[RQ_TREE_MAX];
-    int parent[RQ_TREE_MAX];
-    int depth[RQ_TREE_MAX];
-} RqSpecTree;
-int fw_rows_tree(RqCtx *c, RqSeq *s, const RqSpecTree *tree, float *out, float **logits, float *hidden);
-int rq_tree_commit(RqCtx *c, RqSeq *s, const RqSpecTree *tree, const int *path, int path_len);
 // spec.c: an MTP view sequence's hvalid, hpos and hprev (RqSeq above; tests/api_test.c --spec's mtp_lockstep)
 void mtp_seq_state(const RqSeq *s, int *hvalid, int *hpos, const float **hprev);
 

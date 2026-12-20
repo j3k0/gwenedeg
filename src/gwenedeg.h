@@ -352,7 +352,7 @@ typedef struct RqCtx RqCtx;
 #define RQ_BATCH_DEFAULT 512 // default rows per batched forward pass (prefill chunk)
 #endif
 #ifndef RQ_BATCH_MAX // (-DRQ_BATCH_MAX=N: a build for measuring bigger chunks, PP-RESULTS.md)
-#define RQ_BATCH_MAX 4096 // rows per batched forward pass (prefill chunk), at most
+#define RQ_BATCH_MAX 2048 // rows per batched forward pass (prefill chunk), at most
 #endif
 
 // max_batch: rows per batched pass (<= RQ_BATCH_MAX; 0 or 1: no batched buffers, prefill token by
@@ -651,7 +651,6 @@ typedef struct {
     double prior;   // auto: the prior acceptance per guess of the draft (0: 0.6 for a draft model, 0.8 for an MTP view)
     int stochastic; // 1: exact Leviathan/Chen speculative sampling when temperature > 0 (draft samples from p_draft,
                     // accept w.p. min(1, p_target/p_draft), residual resample on reject — 100% exact target distribution)
-    int tree;       // 1: multi-branch speculative tree verification (MTP top-W branches + prompt lookup in one verify pass)
 } RqSpecOpts;
 typedef struct {
     RqGenStats gen;    // as rq_generate's (t_prefill: both models' prompt; t_gen: the loop)

@@ -165,8 +165,10 @@ on Qwen3.5 but unusable on Qwen3 (4-bit K: top-1 50%). Decode at 64k on Saluki ~
   qwen35 pre-tokenizer). GGUF Q8_0 / Q3_K_M / Q4_K_M / Q5_K_M and the i-quant mixes (any mix of Q8_0, Q2_K .. Q6_K, IQ1_S, IQ1_M,
   IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS tensors; F32 or BF16 (widened to F32 at load) only for Qwen3.5's `ssm_alpha` / `ssm_beta`, as in
   Qwen3.8-27B) and qwen3.c's `.bin`. The i-quants have AVX-512 kernels (fastest with AVX512-VBMI), NEON ones and the
-  generic ones; their prefill is ~0.72x the K-quants' on AVX-512 (docs/iquants.md). No other quantization types, no MoE, no RoPE scaling,
-  no images, no Jinja interpreter (the templates are built in: Qwen3's, Qwen3.5's, Qwen3.8's). Qwen3.8-27B: it needs ~17 GB of free RAM
+  generic ones; their prefill is ~0.72x the K-quants' on AVX-512 (docs/iquants.md). No other quantization types for these dense models,
+  no RoPE scaling, no images, no Jinja interpreter (the templates are built in). MoE architectures are covered separately:
+  Qwen4 / Qwen3.8-Flash-Next and Mistral 5 / NemoChonk-Nano are supported ([models.md](models.md)); NemoChonk uses native
+  MXFP4 experts, `tekken` tokenization, its built-in chat template, and `-D mtp`. Qwen3.8-27B: it needs ~17 GB of free RAM
   (18.65 GiB estimated at the default `-c` 40,960 for the Q4_K_M file); its MTP block is the draft of `-D mtp` / `--draft mtp`.
 - Fast paths: x86-64 with AVX-512 VNNI (selected at compile time with `-march=native`) and AArch64 with
   the dot-product extension. Other CPUs, including x86 without AVX-512 VNNI, use the generic C kernels:
@@ -176,7 +178,7 @@ on Qwen3.5 but unusable on Qwen3 (4-bit K: top-1 50%). Decode at 64k on Saluki ~
   Everything else passes there, but the goldens need an arm64 baseline, and the Qwen3 1.7B-8B fixes have
   not been re-run on the Mac yet (docs/DEVELOPMENT.md).
 - `gwenedeg serve`: no TLS, no images, `n` = 1, no `json_object` or free-form string constraints; tool calls only
-  with the Qwen3.5 / Qwen3.8 templates (not Qwen3's), `tool_choice` auto / none only; the KV memory is a fixed
+  with the Qwen3.5 / Qwen3.8 / Inkling-2 / Mistral 5 templates (not Qwen3's), `tool_choice` auto / none only; the KV memory is a fixed
   pool of slots (no paging).
 - CPU only; the CLI and the server run one model per process, and its draft model for speculative decoding (the library
   can hold several with the same activation group size, tested by `api_test --two`).

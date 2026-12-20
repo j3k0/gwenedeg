@@ -1,0 +1,54 @@
+NemoChonk-Nano-95B-A7B-Preview MXFP4, 2026-12-19/20
+Base commit: f1e1be7 plus the NemoChonk hardening / max-effort change set
+CPU: AMD EPYC 7502P (Zen 2), 32 cores / 64 threads, AVX2/FMA/F16C, no AVX-512
+Compiler: gcc 9.4.0, -Ofast -march=native
+Model: NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf (59,897,383,776 bytes)
+Settings: 64 threads, -b 512, F16 KV, greedy; model load and repack excluded
+Host: shared; two unrelated model servers remained resident
+
+CLI: exact prose prompt, -n 1 for PP; one-token "Hello" prompt, -n 128 for TG128
+raw PP1024
+[timing] prompt: 1024 tok in 21.919 s (46.7 tok/s) | generated: 1 tok in 0.130 s (7.7 tok/s)
+raw PP2048
+[timing] prompt: 2048 tok in 37.365 s (54.8 tok/s) | generated: 1 tok in 0.143 s (7.0 tok/s)
+raw TG128
+[timing] prompt: 1 tok in 0.175 s (5.7 tok/s) | generated: 128 tok in 16.185 s (7.9 tok/s)
+
+repack run 1 PP1024
+[timing] prompt: 1024 tok in 15.522 s (66.0 tok/s) | generated: 1 tok in 0.125 s (8.0 tok/s)
+repack run 2 PP1024
+[timing] prompt: 1024 tok in 15.556 s (65.8 tok/s) | generated: 1 tok in 0.118 s (8.5 tok/s)
+repack run 1 PP2048
+[timing] prompt: 2048 tok in 33.837 s (60.5 tok/s) | generated: 1 tok in 0.143 s (7.0 tok/s)
+repack run 2 PP2048
+[timing] prompt: 2048 tok in 34.070 s (60.1 tok/s) | generated: 1 tok in 0.138 s (7.3 tok/s)
+repack run 1 TG128
+[timing] prompt: 1 tok in 0.123 s (8.1 tok/s) | generated: 128 tok in 14.406 s (8.9 tok/s)
+repack run 2 TG128
+[timing] prompt: 1 tok in 0.127 s (7.9 tok/s) | generated: 128 tok in 14.882 s (8.6 tok/s)
+repack MTP run 1 TG128 (-D mtp -G 3, default --mtp-vocab 100000)
+[timing] prompt: 1 tok in 0.125 s (8.0 tok/s) | generated: 127 tok in 8.113 s (15.7 tok/s)
+[timing] speculative: draft mtp (blk.40, vocab 100000), k 3: 45 passes, 134 drafted, 81 accepted (60.4%), 2.82 tok/pass | draft 1.195 s (135 steps), verify 6.848 s | mtp rows 216 (approx 0)
+repack MTP run 2 TG128
+[timing] prompt: 1 tok in 0.129 s (7.8 tok/s) | generated: 127 tok in 8.302 s (15.3 tok/s)
+[timing] speculative: draft mtp (blk.40, vocab 100000), k 3: 45 passes, 134 drafted, 81 accepted (60.4%), 2.82 tok/pass | draft 1.263 s (135 steps), verify 6.967 s | mtp rows 216 (approx 0)
+
+Raw / repack / MTP output parity: byte-identical for PP1024, PP2048 and TG128.
+
+Long PP runs: direct rq_prefill() driver around the same public API and settings, RQ_LOGITS_LAST,
+one call over exactly N token IDs (57-token fixed prose paragraph repeated), max_batch 512.
+This avoids Linux MAX_ARG_STRLEN for 16K/32K-token prose. PP2048 sanity check through this
+driver: PP2048 33.450312 s 61.23 tok/s, consistent with the CLI runs above.
+
+start PP4096 2026-12-20T18:47:29Z
+PP4096 72.706484 s 56.34 tok/s base_tokens=57
+done PP4096 2026-12-20T18:49:01Z
+start PP8192 2026-12-20T18:49:01Z
+PP8192 152.256611 s 53.80 tok/s base_tokens=57
+done PP8192 2026-12-20T18:51:51Z
+start PP16384 2026-12-20T18:51:51Z
+PP16384 314.617246 s 52.08 tok/s base_tokens=57
+done PP16384 2026-12-20T18:57:24Z
+start PP32768 2026-12-20T18:57:24Z
+PP32768 656.664408 s 49.90 tok/s base_tokens=57
+done PP32768 2026-12-20T19:08:38Z

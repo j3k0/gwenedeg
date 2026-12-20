@@ -34,6 +34,34 @@ The [Apple M1 Pro section](#apple-m1-pro-macos-neon) is a different machine and 
 (2026-10-25, 14:56-22:30 UTC, branch `mac-m1-pro`) and is not comparable with the tables above
 (other CPU; Q4_K_M as well as Q8_0).
 
+## Mistral 5 / NemoChonk-Nano MXFP4 on Zen 2 (2026-12-19 / 20)
+
+Official `ggml-org/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (59,897,383,776 bytes), on the same
+32-core AMD EPYC 7502P Zen 2 host as the AVX2 Qwen3.8 section: 64 threads, AVX2/FMA/F16C, no AVX-512,
+gcc 9.4.0, `-Ofast -march=native`. Base `f1e1be7` plus the NemoChonk hardening / max-effort change set.
+All runs use `-b 512`, F16 KV, greedy decoding and a warm page cache; model loading and repacking are
+outside the timed regions. Two unrelated model servers remained resident on this shared host. Raw
+output and methodology: [bench/nemochonk-nano-2026-12-20.txt](bench/nemochonk-nano-2026-12-20.txt).
+
+| test | raw MXFP4 (tok/s) | `--repack` (tok/s) | `--repack -D mtp -G 3` (tok/s) |
+|---|---:|---:|---:|
+| PP1024 | 46.7 | **65.8–66.0** | — |
+| PP2048 | 54.8 | **60.1–60.5** | — |
+| PP4096 | — | **56.34** | — |
+| PP8192 | — | **53.80** | — |
+| PP16384 | — | **52.08** | — |
+| PP32768 | — | **49.90** | — |
+| TG128 | 7.9 | **8.6–8.9** | **15.3–15.7** |
+
+CLI PP runs use exactly N prompt tokens and one generated token; TG128 uses a one-token prompt and up
+to 128 generated tokens (plain reports 128, the speculative CLI 127 after its prefill loop). Ranges are
+two runs; the other cells are one run. PP1024 / 2048 use the CLI with exact-length prose. PP4096–32768
+time `rq_prefill()` directly with last-row logits, the same settings and a repeated 57-token prose paragraph,
+avoiding Linux's per-argument size limit; that driver's PP2048 sanity result, 61.23 tok/s, agrees with the
+CLI's 60.1–60.5. MTP uses the embedded block with its default 100,000-token vocabulary: 60.4% acceptance,
+2.82 tokens/pass, about **1.77×** repacked plain TG128. Raw, repacked and MTP outputs are byte-identical
+for PP1024, PP2048 and TG128. These numbers are a separate model, host and session from every table below.
+
 ## Versions
 
 Numbers carry the release they were measured on. **v0.1** (tag `v0.1`) is one activation scale per 32 values;

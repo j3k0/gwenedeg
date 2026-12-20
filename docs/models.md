@@ -71,6 +71,28 @@ the 20B–54B `per_layer_token_embd.weight` (PLE / Engram) n-gram table.
   (`vpmaddubsw`/`vpmaddwd`) kernels with 8-token batching, per-256 integer accumulation, and per-phase activation caching
   (`GWENEDEG_Q4E_FP32=1` restores the bit-exact FP32 path; verified by `make q4e-simd-test`).
 
+## Mistral 5 / NemoChonk (`nemochonk`)
+
+**NemoChonk-Nano-95B-A7B-Preview** is supported natively (`src/m5.h`, `src/m5_model.h`): 3-stream wide residuals,
+Gated DeltaProduct linear attention, NoPE sparse MQA with the DSA lightning indexer, dense FFN and Latent Shortcut MoE,
+and native MXFP4 routed experts. The `tekken` / `tekken-num3` tokenizers and Mistral 5 chat template are built in,
+including reasoning (`low` / `high` / `max`), tool calls and tool results. Vision is not supported; do not pass an
+`mmproj` file.
+
+The official [ggml-org GGUF](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF) works directly:
+
+```sh
+MODEL=NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
+./gwenedeg "$MODEL" -m generate -i 'Hello' -n 64 -c 8192 -b 128 --repack
+# The official file embeds its MTP block; use it as the speculative draft:
+./gwenedeg "$MODEL" -m chat -i 'Hello' -n 64 -c 8192 -D mtp -G 3 --repack
+```
+
+A separately exported `mtp-*.gguf` can instead be passed as `-D mtp-*.gguf`. Real-checkpoint checks cover plain and
+embedded-MTP generation (byte-identical), `--repack`, batch-invariant output across a 4,801-token sparse-attention
+prompt, and tokenizer parity with `tiktoken`. `make mxfp4-test m5-chat-test m5-synth-test` runs the smaller regression
+suites (the last one needs NumPy). NemoChonk-Flash has the same architecture but has not been tested on a real file.
+
 ## Not supported, and untested
 
 In standard (Qwen3 / 3.5 / 3.8) models, Q4_0, Q4_1, and F16 matrices stay in their compact on-disk form at **1x file RAM**

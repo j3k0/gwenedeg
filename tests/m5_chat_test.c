@@ -99,6 +99,16 @@ int main(int argc, char **argv) {
     );
 
     check_render(
+        "effort_max",
+        "{\"reasoning_effort\":\"max\",\"messages\":[{\"role\":\"user\",\"content\":\"Go\"}]}",
+        "<s>[MODEL_SETTINGS]{\"reasoning_effort\": \"max\"}[/MODEL_SETTINGS][INST]Go[/INST]"
+    );
+    if (rq_chat_effort("max") != RQ_THINK_MAX || strcmp(rq_chat_effort_name(RQ_THINK_MAX), "max") != 0) {
+        fprintf(stderr, "FAIL [effort_max CLI mapping]\n");
+        fails++;
+    }
+
+    check_render(
         "bad_effort",
         "{\"reasoning_effort\":\"medium\",\"messages\":[{\"role\":\"user\",\"content\":\"Go\"}]}",
         NULL

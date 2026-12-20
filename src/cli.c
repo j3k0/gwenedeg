@@ -294,6 +294,10 @@ static void render_conversation(RqTokens *out, const RqTokens *sys, const ChatTu
     push(out, turns[k].prompt.v, turns[k].prompt.n);
 }
 
+static const char *m5_effort_name(int thinking) {
+    return thinking == RQ_THINK_LOW ? "low" : thinking == RQ_THINK_MAX ? "max" : "high";
+}
+
 static const char *ink_effort_name(int thinking) {
     // -r / -e for Inkling's template: the effort line's value (RQ_THINK_ON = its default 0.9, "high";
     // xhigh / max also give RQ_THINK_ON for the CLI: the template's name for 0.9 is printed instead)
@@ -431,7 +435,7 @@ static void ink_chat(RqModel *m, RqCtx *c, RqSeq *s, const RqSampling *cfg, char
             jb_reset(&req);
             jb_reset(&text);
             ink_req_json(&req, sys, turns + j, n_turns - j,
-                         info.chat == RQ_CHAT_MISTRAL5 ? (thinking == RQ_THINK_LOW ? "low" : "high") : ink_effort_name(thinking));
+                         info.chat == RQ_CHAT_MISTRAL5 ? m5_effort_name(thinking) : ink_effort_name(thinking));
             JsDoc *doc = req.oom ? NULL : json_parse(req.p, req.n, err, sizeof(err));
             e = RQ_ERR_NOMEM;
             if (doc && !req.oom &&
@@ -666,7 +670,7 @@ static void render_one(const RqModel *m, const Js *a, int thinking) {
         // Inkling-2 / Mistral 5 template: render over the messages as given (its roles / contents / effort)
         JBuf req = { 0 }, b = { 0 };
         char err[300] = "";
-        const char *eff = info.chat == RQ_CHAT_MISTRAL5 ? (thinking == RQ_THINK_LOW ? "low" : "high") : ink_effort_name(thinking);
+        const char *eff = info.chat == RQ_CHAT_MISTRAL5 ? m5_effort_name(thinking) : ink_effort_name(thinking);
         jb_cstr(&req, "{\"messages\": ");
         jb_value(&req, a, ":", ", ");
         jb_printf(&req, ", \"reasoning_effort\": \"%s\"}", eff);
@@ -700,7 +704,7 @@ static void render_one(const RqModel *m, const Js *a, int thinking) {
     printf("\n");
     if (info.chat == RQ_CHAT_QWEN38 || info.chat == RQ_CHAT_INKLING || info.chat == RQ_CHAT_MISTRAL5) // (the effort: Qwen3.8 / Inkling / Mistral 5)
         fprintf(stderr, "[render] chat template %s, thinking %d (%s): %d tokens\n", rq_chat_name(info.chat), thinking != 0,
-                info.chat == RQ_CHAT_MISTRAL5 ? (thinking == RQ_THINK_LOW ? "low" : "high")
+                info.chat == RQ_CHAT_MISTRAL5 ? m5_effort_name(thinking)
                 : info.chat == RQ_CHAT_INKLING ? ink_effort_name(thinking) : rq_chat_effort_name(thinking), t.n);
     else
         fprintf(stderr, "[render] chat template %s, thinking %d: %d tokens\n", rq_chat_name(info.chat), thinking != 0, t.n);
@@ -906,7 +910,7 @@ static void error_usage(void) {
     fprintf(stderr, "  -y <string> system prompt in chat mode, default is none\n");
     fprintf(stderr, "  -r <int>    reasoning mode, 0 (default) = no thinking, 1 = thinking (Qwen3-*-Instruct-2507: never,\n");
     fprintf(stderr, "              -Thinking-2507: always; Qwen3.8: 1 by default; the chat template variant is read from the GGUF)\n");
-    fprintf(stderr, "  -e <string> reasoning effort with thinking (Qwen3.8's template): xhigh (default) | high (= xhigh) | medium | low\n");
+    fprintf(stderr, "  -e <string> reasoning effort (Qwen3.8 / Inkling / Mistral 5): xhigh | high (default) | medium | low | max (Mistral 5)\n");
     fprintf(stderr, "  -n <int>    max new tokens per response, 0 (default) = unlimited\n");
     fprintf(stderr, "  -b <int>    prefill chunk size (batched prompt processing), default %d, max %d;\n", RQ_BATCH_DEFAULT, RQ_BATCH_MAX);
     fprintf(stderr, "              0 or 1 = one token at a time\n");

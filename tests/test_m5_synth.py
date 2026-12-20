@@ -614,6 +614,16 @@ def main():
                 assert rtoks[0] == 1 and 11 in rtoks and 12 in rtoks and 16 in rtoks and 17 in rtoks and 3 in rtoks and rtoks[-1] == 4, f"render failed: {rtoks}"
                 print(f"[render] Mistral 5 template -> {len(rtoks)} tokens OK")
 
+                # The CLI preserves Mistral 5's third effort level instead of folding max into high.
+                conv = '[{"role":"user","content":"hello"}]'
+                r_max = subprocess.run([bin_nat, gguf, "-m", "render", "-e", "max", "-i", conv],
+                                       capture_output=True, text=True, check=True)
+                max_text = '<s>[MODEL_SETTINGS]{"reasoning_effort": "max"}[/MODEL_SETTINGS][INST]hello[/INST]'
+                r_max_ref = subprocess.run([bin_nat, gguf, "-m", "tokenize", "-i", max_text],
+                                           capture_output=True, text=True, check=True)
+                assert r_max.stdout == r_max_ref.stdout, "CLI -e max does not render Mistral 5's max effort"
+                print("[render] CLI -e max preserved OK")
+
                 # Standalone MTP draft GGUF speculative decoding vs plain decoding (greedy, temperature 0)
                 r_plain = subprocess.run(
                     [bin_nat, gguf, "-m", "generate", "-i", "hello", "-n", "12", "-t", "0", "-c", "64"],

@@ -51,6 +51,7 @@ typedef struct M5Scratch {
     float *router_lg;  // [nb, n_experts]
     int   *topk_id;    // [nb, n_used]
     float *topk_w;     // [nb, n_used]
+    float *topk_sel;   // [nb, n_used] biased router scores during selection
     float *lat_in;     // [nb, latent_size]
     float *lat_out;    // [nb, latent_size]
     // Batched MoE expert grouping
@@ -84,7 +85,7 @@ static void m5_scratch_free(M5Scratch *S) {
     free(S->idx_q_in); free(S->idx_q); free(S->idx_k_tmp); free(S->idx_w);
     free(S->idx_sel); free(S->idx_nsel); free(S->idx_sc);
     free(S->ff_h); free(S->sh_out);
-    free(S->router_lg); free(S->topk_id); free(S->topk_w);
+    free(S->router_lg); free(S->topk_id); free(S->topk_w); free(S->topk_sel);
     free(S->lat_in); free(S->lat_out);
     free(S->exp_cnt); free(S->exp_off); free(S->act_exp);
     free(S->grp_tok); free(S->bs_to_grp);
@@ -165,6 +166,7 @@ static M5Scratch *m5_scratch_ensure(RqCtx *c, int nb) {
     S->router_lg = malloc((size_t)nb * S->n_experts * sizeof(float));
     S->topk_id   = malloc((size_t)nb * S->n_used * sizeof(int));
     S->topk_w    = malloc((size_t)nb * S->n_used * sizeof(float));
+    S->topk_sel  = malloc((size_t)nb * S->n_used * sizeof(float));
     S->lat_in    = malloc((size_t)nb * S->latent_size * sizeof(float));
     S->lat_out   = malloc((size_t)nb * S->latent_size * sizeof(float));
 
@@ -193,7 +195,7 @@ static M5Scratch *m5_scratch_ensure(RqCtx *c, int nb) {
         !S->q_att || !S->k_att || !S->v_att || !S->att_out ||
         !S->idx_q_in || !S->idx_q || !S->idx_k_tmp || !S->idx_w ||
         !S->idx_sel || !S->idx_nsel ||
-        !S->ff_h || !S->sh_out || !S->router_lg || !S->topk_id || !S->topk_w ||
+        !S->ff_h || !S->sh_out || !S->router_lg || !S->topk_id || !S->topk_w || !S->topk_sel ||
         !S->lat_in || !S->lat_out ||
         !S->exp_cnt || !S->exp_off || !S->act_exp || !S->grp_tok || !S->bs_to_grp ||
         !S->moe_xin || !S->moe_h || !S->moe_yout ||
@@ -652,24 +654,34 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
                 int cap_need = pos0 + nb;
                 if (Sc->idx_sc_cap < cap_need) {
                     int ncap = cap_need + 1024;
-                    float *p_sc = realloc(Sc->idx_sc, (size_t)Sc->nthr * (size_t)ncap * sizeof(float));
-                    if (p_sc) { Sc->idx_sc = p_sc; Sc->idx_sc_cap = ncap; }
+                    float *p_sc = (size_t)ncap <= SIZE_MAX / sizeof(float) / (size_t)Sc->nthr
+                        ? realloc(Sc->idx_sc, (size_t)Sc->nthr * (size_t)ncap * sizeof(float)) : NULL;
+                    if (p_sc) {
+                        Sc->idx_sc = p_sc;
+                        Sc->idx_sc_cap = ncap;
+                    } else {
+                        // Keep participating in every phase: an early return would strand the other workers.
+                        // idx_nsel stays zero, and m5_step reports the error after they all finish.
+                        c->m5_err = RQ_ERR_NOMEM;
+                    }
                 }
             }
             PH_END
 
             if (need_sparse) {
-                // Project idx_q_b
+                // Project idx_q_b (after an allocation failure, keep the phases but do no work)
                 const int iq_rows = ih * id;
                 PH_BEGIN((iq_rows + 15) / 16, 1)
                 int i0 = lo * 16, i1 = hi * 16 < iq_rows ? hi * 16 : iq_rows;
-                q4e_mat(&L->idx_q_b, D, Sc->idx_q_in, D, Sc->idx_q, iq_rows, nb, i0, i1, tmp);
+                if (Sc->idx_sc_cap >= pos0 + nb)
+                    q4e_mat(&L->idx_q_b, D, Sc->idx_q_in, D, Sc->idx_q, iq_rows, nb, i0, i1, tmp);
                 PH_END_NOEPI
 
                 // Score causal keys & select top-k per sparse token
                 PH_BEGIN(nb, 1)
-                float *sc_buf = Sc->idx_sc + (size_t)tid * Sc->idx_sc_cap;
-                for (int b = lo; b < hi; b++) {
+                float *sc_buf = Sc->idx_sc_cap >= pos0 + nb
+                    ? Sc->idx_sc + (size_t)tid * Sc->idx_sc_cap : NULL;
+                for (int b = lo; sc_buf && b < hi; b++) {
                     int n_kv = pos0 + b + 1;
                     if (n_kv <= topk) { Sc->idx_nsel[b] = 0; continue; }
                     const float *qb = Sc->idx_q + (size_t)b * ih * id;
@@ -820,7 +832,7 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
                 const float *lg = Sc->router_lg + (size_t)b * E;
                 int *ids = Sc->topk_id + (size_t)b * K;
                 float *ws = Sc->topk_w + (size_t)b * K;
-                float best_sel[64];
+                float *best_sel = Sc->topk_sel + (size_t)b * K;
                 for (int k_i = 0; k_i < K; k_i++) { ids[k_i] = -1; best_sel[k_i] = -INFINITY; }
                 for (int e = 0; e < E; e++) {
                     float pr = q4e_sigmoid(lg[e]);

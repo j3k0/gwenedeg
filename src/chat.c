@@ -59,11 +59,12 @@ static const char *chat_effort(const RqModel *m, int thinking) {
 int rq_chat_effort(const char *name) {
     if (!name) return -1;
     return !strcmp(name, "xhigh") || !strcmp(name, "high") ? RQ_THINK_ON : !strcmp(name, "medium") ? RQ_THINK_MEDIUM
-         : !strcmp(name, "low") ? RQ_THINK_LOW : -1;
+         : !strcmp(name, "low") ? RQ_THINK_LOW : !strcmp(name, "max") ? RQ_THINK_MAX : -1;
 }
 
 const char *rq_chat_effort_name(int thinking) {
-    return !thinking ? "off" : thinking == RQ_THINK_MEDIUM ? "medium" : thinking == RQ_THINK_LOW ? "low" : "xhigh";
+    return !thinking ? "off" : thinking == RQ_THINK_MEDIUM ? "medium" : thinking == RQ_THINK_LOW ? "low"
+         : thinking == RQ_THINK_MAX ? "max" : "xhigh";
 }
 
 const char *rq_strerror(int err) {

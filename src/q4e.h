@@ -881,13 +881,13 @@ static void q4e_mat_bf16(const uint16_t *wb, int k, const float *x, int ldx,
 
 static inline void q4e_mat_raw(int type, const uint8_t *wb, size_t rb, int k, const float *x, int ldx,
                                float *out, int ldo, int nb, int i0, int i1, float *tmp) {
+    if (q4e_k_dispatch(type, wb, rb, k, x, ldx, out, ldo, nb, i0, i1)) return;
 #if (defined(__AVX512F__) || (defined(__AVX2__) && defined(__FMA__))) && !defined(GWENEDEG_GENERIC)
     if (type == GGML_BF16 && (k & 15) == 0) {
         q4e_mat_bf16((const uint16_t *)wb, k, x, ldx, out, ldo, nb, i0, i1);
         return;
     }
 #endif
-    if (q4e_k_dispatch(type, wb, rb, k, x, ldx, out, ldo, nb, i0, i1)) return;
     if (type == GGML_Q4T) {
         for (int i = i0; i < i1; i++) {
             q4t_dequant_row(wb, i, k, tmp);
@@ -1402,6 +1402,38 @@ static inline void q4e_kv_dequant_slice(const RqSeq *s, int hd, int nkv, uint64_
     const uint16_t *vh = (const uint16_t *)((const char *)s->value_cache + seq_kvb(s, loff + o, 1)) + tile_el;
     const int is_dot = (s->att & KV_DOT) != 0;
     if (s->kvt == KV_F16) {
+#if defined(__F16C__) && defined(__AVX2__) && !defined(GWENEDEG_GENERIC)
+        if (!is_dot) {
+            if (np == 8) {
+                for (int d = 0; d < hd; d++) {
+                    const uint16_t *kd = kh + (size_t)d * ATT_T + tin0;
+                    _mm256_storeu_ps(k_out + (size_t)d * k_stride + p_off,
+                                     _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)kd)));
+                }
+            } else if (np == 4) {
+                for (int d = 0; d < hd; d++) {
+                    const uint16_t *kd = kh + (size_t)d * ATT_T + tin0;
+                    _mm_storeu_ps(k_out + (size_t)d * k_stride + p_off,
+                                  _mm_cvtph_ps(_mm_loadl_epi64((const __m128i *)kd)));
+                }
+            } else {
+                for (int d = 0; d < hd; d++) {
+                    float *ko = k_out + (size_t)d * k_stride + p_off;
+                    const uint16_t *kd = kh + (size_t)d * ATT_T + tin0;
+                    for (int p = 0; p < np; p++) ko[p] = fp16_to_f32(kd[p]);
+                }
+            }
+            for (int p = 0; p < np; p++) {
+                const uint16_t *vr = vh + (size_t)(tin0 + p) * hd;
+                float *vo = v_out + (size_t)(p_off + p) * hd;
+                int d = 0;
+                for (; d + 8 <= hd; d += 8)
+                    _mm256_storeu_ps(vo + d, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(vr + d))));
+                for (; d < hd; d++) vo[d] = fp16_to_f32(vr[d]);
+            }
+            return;
+        }
+#endif
         for (int d = 0; d < hd; d++) {
             float *ko = k_out + (size_t)d * k_stride + p_off;
             const uint16_t *kd = kh + (size_t)d * ATT_T + tin0;

@@ -3173,12 +3173,90 @@ static inline __m256 q4e_rp256_e8m0_half(const uint8_t *ep) {
     return _mm256_castsi256_ps(_mm256_blendv_epi8(norm, den, lt2));
 }
 
-static void q4e_rp256_mxfp4_qx(const uint8_t *kp, int k, const Q4eQxView *V, float *out, int ldo,
-                               int nb, int i0, int i1) {
+static inline __attribute__((always_inline)) void q4e_rp256_mxfp4_half(
+    const uint8_t *tile, int ng, int h, int hr, const Q4eQxView *V, int t0, int BN,
+    float *out, int ldo, int r) {
     const __m256i m0f = _mm256_set1_epi8(0x0f);
     const __m256i ones = _mm256_set1_epi16(1);
     const __m128i lut128 = _mm_add_epi8(_mm_loadu_si128((const __m128i *)kvalues_mxfp4), _mm_set1_epi8(12));
     const __m256i lut = _mm256_broadcastsi128_si256(lut128);
+    const int8_t *qxp[4];
+    const float *sxp[4];
+    const int32_t *s32p[4];
+    __m256 acc[4];
+    for (int t = 0; t < BN; t++) {
+        qxp[t] = V->qx + (size_t)(t0 + t) * V->qx_stride;
+        sxp[t] = V->sx + (size_t)(t0 + t) * V->sx_stride;
+        s32p[t] = V->sumx32 + (size_t)(t0 + t) * V->s32_stride;
+        acc[t] = _mm256_setzero_ps();
+    }
+    for (int g = 0; g < ng; g++) {
+        const uint8_t *gt = tile + (size_t)g * Q4E_RP_TILE_MXFP4;
+        const uint8_t *qs = gt + 16 + h * 32;
+        __m256i dp[4];
+        // Safe exact INT16 fusion: wu in [0..24], qx in [-127..127] => max |maddubs| <= 6096.
+        // Summing 4 maddubs (c=0..1 lo+hi) <= 24384 < 32767: zero overflow, cuts vpmaddwd 8 -> 3!
+        {
+            __m256i raw = _mm256_loadu_si256((const __m256i *)(qs + 0));
+            __m256i wu_lo = _mm256_shuffle_epi8(lut, _mm256_and_si256(raw, m0f));
+            __m256i wu_hi = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(raw, 4), m0f));
+            int off = g * 32;
+            for (int t = 0; t < BN; t++) {
+                __m256i p0 = _mm256_maddubs_epi16(wu_lo, q4e_rp_bc4_256(qxp[t] + off));
+                __m256i p1 = _mm256_maddubs_epi16(wu_hi, q4e_rp_bc4_256(qxp[t] + off + 4));
+                dp[t] = _mm256_add_epi16(p0, p1);
+            }
+        }
+        {
+            __m256i raw = _mm256_loadu_si256((const __m256i *)(qs + 64));
+            __m256i wu_lo = _mm256_shuffle_epi8(lut, _mm256_and_si256(raw, m0f));
+            __m256i wu_hi = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(raw, 4), m0f));
+            int off = g * 32 + 8;
+            for (int t = 0; t < BN; t++) {
+                __m256i p0 = _mm256_maddubs_epi16(wu_lo, q4e_rp_bc4_256(qxp[t] + off));
+                __m256i p1 = _mm256_maddubs_epi16(wu_hi, q4e_rp_bc4_256(qxp[t] + off + 4));
+                dp[t] = _mm256_madd_epi16(_mm256_add_epi16(dp[t], _mm256_add_epi16(p0, p1)), ones);
+            }
+        }
+        {
+            __m256i raw = _mm256_loadu_si256((const __m256i *)(qs + 128));
+            __m256i wu_lo = _mm256_shuffle_epi8(lut, _mm256_and_si256(raw, m0f));
+            __m256i wu_hi = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(raw, 4), m0f));
+            int off = g * 32 + 16;
+            for (int t = 0; t < BN; t++) {
+                __m256i p0 = _mm256_maddubs_epi16(wu_lo, q4e_rp_bc4_256(qxp[t] + off));
+                __m256i p1 = _mm256_maddubs_epi16(wu_hi, q4e_rp_bc4_256(qxp[t] + off + 4));
+                dp[t] = _mm256_add_epi32(dp[t], _mm256_madd_epi16(_mm256_add_epi16(p0, p1), ones));
+            }
+        }
+        {
+            __m256i raw = _mm256_loadu_si256((const __m256i *)(qs + 192));
+            __m256i wu_lo = _mm256_shuffle_epi8(lut, _mm256_and_si256(raw, m0f));
+            __m256i wu_hi = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(raw, 4), m0f));
+            int off = g * 32 + 24;
+            for (int t = 0; t < BN; t++) {
+                __m256i p0 = _mm256_maddubs_epi16(wu_lo, q4e_rp_bc4_256(qxp[t] + off));
+                __m256i p1 = _mm256_maddubs_epi16(wu_hi, q4e_rp_bc4_256(qxp[t] + off + 4));
+                dp[t] = _mm256_add_epi32(dp[t], _mm256_madd_epi16(_mm256_add_epi16(p0, p1), ones));
+            }
+        }
+        __m256 dvec = q4e_rp256_e8m0_half(gt + h * 8);
+        for (int t = 0; t < BN; t++) {
+            __m256i dot = _mm256_sub_epi32(dp[t], _mm256_set1_epi32(12 * s32p[t][g]));
+            __m256 ds = _mm256_mul_ps(dvec, _mm256_set1_ps(sxp[t][g]));
+            acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot), ds, acc[t]);
+        }
+    }
+    float tmp[8];
+    for (int t = 0; t < BN; t++) {
+        float *dst = out + (size_t)(t0 + t) * ldo + r + h * 8;
+        if (hr == 8) _mm256_storeu_ps(dst, acc[t]);
+        else { _mm256_storeu_ps(tmp, acc[t]); memcpy(dst, tmp, (size_t)hr * sizeof(float)); }
+    }
+}
+
+static void q4e_rp256_mxfp4_qx(const uint8_t *kp, int k, const Q4eQxView *V, float *out, int ldo,
+                               int nb, int i0, int i1) {
     const int ng = k >> 5;
     const size_t tb = (size_t)ng * Q4E_RP_TILE_MXFP4;
     for (int r = i0; r < i1; r += 16) {
@@ -3187,49 +3265,13 @@ static void q4e_rp256_mxfp4_qx(const uint8_t *kp, int k, const Q4eQxView *V, flo
         int nh = nrows > 8 ? 2 : 1;
         for (int t0 = 0; t0 < nb; t0 += 4) {
             int bn = nb - t0 < 4 ? nb - t0 : 4;
-            const int8_t *qxp[4];
-            const float *sxp[4];
-            const int32_t *s32p[4];
-            for (int t = 0; t < bn; t++) {
-                qxp[t] = V->qx + (size_t)(t0 + t) * V->qx_stride;
-                sxp[t] = V->sx + (size_t)(t0 + t) * V->sx_stride;
-                s32p[t] = V->sumx32 + (size_t)(t0 + t) * V->s32_stride;
-            }
             for (int h = 0; h < nh; h++) {
-                __m256 acc[4];
-                for (int t = 0; t < bn; t++) acc[t] = _mm256_setzero_ps();
-                for (int g = 0; g < ng; g++) {
-                    const uint8_t *gt = tile + (size_t)g * Q4E_RP_TILE_MXFP4;
-                    __m256 dvec = q4e_rp256_e8m0_half(gt + h * 8);
-                    const uint8_t *qs = gt + 16 + h * 32;
-                    __m256i dp[4];
-                    for (int t = 0; t < bn; t++) dp[t] = _mm256_setzero_si256();
-                    for (int c = 0; c < 4; c++) {
-                        __m256i raw = _mm256_loadu_si256((const __m256i *)(qs + (size_t)c * 64));
-                        __m256i wu_lo = _mm256_shuffle_epi8(lut, _mm256_and_si256(raw, m0f));
-                        __m256i wu_hi = _mm256_shuffle_epi8(lut, _mm256_and_si256(_mm256_srli_epi16(raw, 4), m0f));
-                        int off = g * 32 + c * 8;
-                        for (int t = 0; t < bn; t++) {
-                            __m256i p0 = _mm256_maddubs_epi16(wu_lo, q4e_rp_bc4_256(qxp[t] + off));
-                            __m256i p1 = _mm256_maddubs_epi16(wu_hi, q4e_rp_bc4_256(qxp[t] + off + 4));
-                            dp[t] = _mm256_add_epi32(dp[t], _mm256_madd_epi16(p0, ones));
-                            dp[t] = _mm256_add_epi32(dp[t], _mm256_madd_epi16(p1, ones));
-                        }
-                    }
-                    for (int t = 0; t < bn; t++) {
-                        __m256i dot = _mm256_sub_epi32(dp[t], _mm256_set1_epi32(12 * s32p[t][g]));
-                        __m256 ds = _mm256_mul_ps(dvec, _mm256_set1_ps(sxp[t][g]));
-                        acc[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot), ds, acc[t]);
-                    }
-                }
                 int hr = nrows - h * 8;
                 if (hr > 8) hr = 8;
-                float tmp[8];
-                for (int t = 0; t < bn; t++) {
-                    float *dst = out + (size_t)(t0 + t) * ldo + r + h * 8;
-                    if (hr == 8) _mm256_storeu_ps(dst, acc[t]);
-                    else { _mm256_storeu_ps(tmp, acc[t]); memcpy(dst, tmp, (size_t)hr * sizeof(float)); }
-                }
+                if (bn == 4)      q4e_rp256_mxfp4_half(tile, ng, h, hr, V, t0, 4, out, ldo, r);
+                else if (bn == 1) q4e_rp256_mxfp4_half(tile, ng, h, hr, V, t0, 1, out, ldo, r);
+                else if (bn == 2) q4e_rp256_mxfp4_half(tile, ng, h, hr, V, t0, 2, out, ldo, r);
+                else              q4e_rp256_mxfp4_half(tile, ng, h, hr, V, t0, 3, out, ldo, r);
             }
         }
     }

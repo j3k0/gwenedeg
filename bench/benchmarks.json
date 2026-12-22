@@ -1,10 +1,10 @@
 {
  "schema": 2,
- "updated_at": "2026-12-18",
- "release": "v0.9",
- "commit": "38788aa",
+ "updated_at": "2026-12-22",
+ "release": "v0.10",
+ "commit": "5d05515",
  "source_url": "https://raw.githubusercontent.com/j3k0/gwenedeg/main/bench/benchmarks.json",
- "notes": "Canonical current benchmark & recipe dataset for fovea.cc/gwenedeg (v0.9 + AVX2/Zen 2 overhaul at 38788aa). Snapshot of current performance; unmeasured CPU entries remain marked estimated: true.",
+ "notes": "Canonical current benchmark & recipe dataset for fovea.cc/gwenedeg (v0.10). Snapshot of current performance; unmeasured CPU entries remain marked estimated: true.",
  "hero": {
   "model": "Qwen4-35B-A3B",
   "quant": "Q4T-v1 / UD-IQ4_XS --repack",
@@ -60,6 +60,67 @@
     "note": "OOM-killed (Terminated) during load/repack on 30 GiB RAM."
    }
   ]
+ },
+ "nemochonk_zen2_avx2": {
+  "title": "Mistral 5 / NemoChonk-Nano MXFP4 on Zen 2 AVX2",
+  "date": "2026-12-21",
+  "commit": "5d05515",
+  "host": "AMD EPYC 7502P (Zen 2, 32 cores / 64 threads, AVX2 + FMA + F16C)",
+  "model": "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf (59,897,383,776 bytes)",
+  "settings": "64 threads, gcc 9.4.0 -Ofast -march=native, -b 512 --repack, F16 KV, greedy decoding, warm page cache; model load and repack excluded",
+  "rows": [
+   {
+    "mode": "PP1024",
+    "prefill_tok_s": 112.8,
+    "decode_tok_s": null,
+    "mtp_decode_tok_s": null
+   },
+   {
+    "mode": "PP2048",
+    "prefill_tok_s": 111.3,
+    "decode_tok_s": null,
+    "mtp_decode_tok_s": null
+   },
+   {
+    "mode": "PP4096",
+    "prefill_tok_s": 109.53,
+    "decode_tok_s": null,
+    "mtp_decode_tok_s": null
+   },
+   {
+    "mode": "PP8192",
+    "prefill_tok_s": 105.42,
+    "decode_tok_s": null,
+    "mtp_decode_tok_s": null
+   },
+   {
+    "mode": "PP16384",
+    "prefill_tok_s": 104.54,
+    "decode_tok_s": null,
+    "mtp_decode_tok_s": null
+   },
+   {
+    "mode": "PP32768",
+    "prefill_tok_s": 103.04,
+    "decode_tok_s": null,
+    "mtp_decode_tok_s": null
+   },
+   {
+    "mode": "TG128",
+    "prefill_tok_s": null,
+    "decode_tok_s": 9.0,
+    "mtp_decode_tok_s": 16.9
+   },
+   {
+    "mode": "TG32 @ 4K ctx",
+    "prefill_tok_s": null,
+    "decode_tok_s": 8.6,
+    "mtp_decode_tok_s": 15.6
+   }
+  ],
+  "note": "Best of two runs shown where repeated. Plain and MTP outputs are byte-identical. TG32 @ 4K ctx crosses the 2,048-token DSA sparse-attention boundary.",
+  "method_url": "https://github.com/j3k0/gwenedeg/blob/v0.10/BENCHMARKS.md#mistral-5--nemochonk-nano-mxfp4-on-zen-2-2026-12-21",
+  "source_url": "https://github.com/j3k0/gwenedeg/blob/v0.10/bench/nemochonk-nano-2026-12-21.txt"
  },
  "qwen4_haswell_avx2": {
   "title": "Qwen4-35B-A3B on Haswell AVX2 (same-box quants & engines compared)",

@@ -1,6 +1,6 @@
 # Gwenedeg
 
-A plain-C CPU inference engine for **Qwen4**, **Qwen3 / 3.5 / 3.8**, and **Inkling-2** models — no third-party libraries, just libc, libm, and pthreads.
+A plain-C CPU inference engine for **Mistral 5 (`nemochonk`)**, **Qwen4**, **Qwen3 / 3.5 / 3.8**, and **Inkling-2** models — no third-party libraries, just libc, libm, and pthreads.
 
 Ships as a C library (`src/gwenedeg.h`), a CLI, an OpenAI-compatible HTTP server, a multi-model supervisor (`gwenedeg-meta`), and a self-dispatching multi-ISA Docker image.
 
@@ -83,12 +83,21 @@ At long context on the same Haswell AVX2 box, `Q8_0` (`--repack -k q8-dot`) stay
 | Decode at 32–37K context | **14.0–14.8 tok/s** | 2.1–2.5 | 3.8–3.9 |
 | Prefill, 0.8–2.5K prompts | **113–130 tok/s** | 117–125 | 68–78 |
 
+### 4. Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview` `MXFP4`) on Zen 2 AVX2 (32C/64T EPYC 7502P, `--repack -b 512`, F16 KV)
+
+| Context / Workload | `--repack` plain | `--repack -D mtp -G 3` |
+|---|---:|---:|
+| Prefill `PP1024` / `PP2048` / `PP4096` | **112.8 / 111.3 / 109.5 tok/s** | — |
+| Prefill `PP8192` / `PP16384` / `PP32768` | **105.4 / 104.5 / 103.0 tok/s** | — |
+| Decode `TG128` (short ctx) | **9.0 tok/s** | **16.2–16.9 tok/s** *(byte-identical)* |
+| Decode `TG32` at 4K sparse ctx | **8.6 tok/s** | **15.6 tok/s** *(byte-identical)* |
+
 ---
 
 ## Models & Formats
 
-- **Architectures:** Qwen4 (`qwen4exp`: Qwen4-35B-A3B, Qwen3.8-Flash-Next), Qwen3 / Qwen3.5 / Qwen3.8 dense, Inkling-2 (`inkling2_loop`).
-- **GGUF formats:** experimental `Q4T` (`GGML_Q4T = 200`; may change before v1.1), `F16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`–`Q6_K`, `IQ1_S`–`IQ4_XS` / `IQ4_NL` / `Q2_0`, plus qwen3.c `.bin`.
+- **Architectures:** Mistral 5 (`nemochonk`: `NemoChonk-Nano-95B-A7B-Preview`), Qwen4 (`qwen4exp`: Qwen4-35B-A3B, Qwen3.8-Flash-Next), Qwen3 / Qwen3.5 / Qwen3.8 dense, Inkling-2 (`inkling2_loop`).
+- **GGUF formats:** `MXFP4`, `BF16`, `F16`, experimental `Q4T` (`GGML_Q4T = 200`; may change before v1.1), `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q2_K`–`Q6_K`, `IQ1_S`–`IQ4_XS` / `IQ4_NL` / `Q2_0`, plus qwen3.c `.bin`.
 - **Pre-built Q4T weights:** [fovea-cc/Qwen4-35B-A3B-Q4T-GGUF](https://huggingface.co/fovea-cc/Qwen4-35B-A3B-Q4T-GGUF) (20.23 GiB shard 1, Beagle Ch.1 PPL `9.187` / KL `0.2189` vs `Q8_0`), or convert your own with `make convert-q4t`.
 - **Scope:** CPU only (x86-64 AVX-512 / AVX2, Apple Silicon NEON, generic C fallback). No images, no RoPE scaling, no legacy `qwen3moe`/`qwen35moe`, no TLS (put behind nginx/Caddy if exposed).
 

@@ -7,6 +7,49 @@ and the README can be updated without re-measuring anything.
 Numbers live in [README.md](README.md#headline-numbers) (current, one set) and [BENCHMARKS.md](BENCHMARKS.md) (every
 table, labelled with its release). Measurements and setups behind a figure are linked from each.
 
+## v0.10 — 2026-12-22
+
+Full **Mistral 5 (`nemochonk`, `NemoChonk-Nano-95B-A7B-Preview`)** architecture support with native **MXFP4**,
+**Tekken** tokenization, embedded/standalone **MTP** speculative decoding, and **2× Zen 2 / AVX2** prefill &
+long-context speedups, plus the **AVX2 / Zen 2 Qwen4** kernel overhaul and exact Leviathan stochastic speculative
+sampling (`--spec-sample`).
+
+- **Mistral 5 (`nemochonk`) architecture, MXFP4 & 2× AVX2/Zen 2 optimizations (`src/m5.h`, `src/m5_model.h`, `src/chat_m5.c`, `src/q4e_kern.h`, `src/q4e_repack.h`, `src/q4e.h`, `src/model.c`, `src/tokenizer.c`):**
+  - Full architecture support: 3-stream wide residuals (`hc_*`), NoPE Sparse MQA (`KV=1`) + DSA Lightning Indexer
+    (2,048-token sparse attention), Gated DeltaProduct (`P=3` Householder recurrence), Shortcut Latent MoE with native
+    `MXFP4` (`GGML_MXFP4 = 39`, tiled `--repack`) experts and `BF16` backbone, Tekken (`num3`) tokenizer, Mistral 5
+    chat / tool-calling / thinking (`-e max`) template, and embedded/standalone MTP (`-D mtp`).
+  - **Shared-KV MQA & F16C KV dequant:** dequantizes `KV=1` once across all `H=16` query heads with contiguous-run
+    coalescing + F16C SIMD and deterministic 32-split Split-K for `nb <= 8` (`0-ULP` identical `nb=1` vs `nb=2..8`),
+    cutting `att_mqa` 11× in prefill (`2,900 → 254 ms`) and 15× in 4K decode (`25 → 1.6 ms`).
+  - **Parallel F16C DSA Lightning Indexer:** 4-head unrolled key scoring, 64-key block parallelism for decode, and
+    4-query key reuse for prefill (`att_idx` 2.6× faster in decode, 1.6× in prefill).
+  - **BLIS `6×16` outer-product AVX2 GEMM (`BF16` & `F32`):** `MC=64 / NC=48 / KC=256` kernel (`1.43 TFLOP/s` on Zen 2),
+    un-shadowing `q4e_k_dispatch` before `q4e_mat_bf16` and adding an `F32` fast path for MoE routers.
+  - **Zero-spill AVX2 repacked MXFP4 & vectorized clamped ReLU²:** compile-time `BN` specialization (`1..4`) + exact
+    INT16 fusion (`8 → 3 vpmaddwd`/block, `-31%` on `moe_up + moe_dn`), plus 1-ULP AVX2/AVX-512 SIMD `tanh` with
+    `x <= 0` fast skip (`-200 ms` on `moe_up`).
+  - **Fused L1D-local wide-residual write & fine-grained GDP recurrence:** removes 76 serial cross-CCX epilogues per
+    forward pass (cutting `nb=4` `gdp_o` `14.1 → 3.2 ms` and `moe_o` `20.0 → 8.4 ms`), fuses 3-pass Householder updates
+    across `h * 8 = 192` tasks, reduces MoE pre-quant rows 7×, and adds opt-in `GWENEDEG_M5_PROF`.
+  - **Measured on Zen 2 (`dexez-slave4`, 32C/64T EPYC 7502P, `NemoChonk-Nano-95B-A7B-Preview-MXFP4`, `--repack -b 512`, F16 KV, byte-identical across plain/MTP):**
+    - Prefill flat across 1K–32K: `PP1024` **111.6–112.8 tok/s** (1.70×), `PP2048` **110.6–111.3 tok/s** (1.84×),
+      `PP4096` **109.53 tok/s** (1.94×), `PP8192` **105.42 tok/s** (1.96×), `PP16384` **104.54 tok/s** (2.01×),
+      `PP32768` **103.04 tok/s** (2.06×, `656.7 s → 318.0 s`).
+    - Decode: `TG128` **9.0 tok/s** plain / **16.2–16.9 tok/s** MTP (`-D mtp -G 3`); `TG32 @ 4K ctx` **8.6 tok/s** plain
+      (1.25×) / **15.6 tok/s** MTP.
+- **AVX2 / Zen 2 Qwen4 kernel overhaul (`0f276b5`, `39ff8be`, `38788aa`, `2c4751c`):**
+  - Deferred `vpmaddwd`, zero-spill `Q8_0` / repacked / `Q4T` AVX2 kernels, `ATT256` multi-query attention, opt-in
+    `--fast-act` 6-bit activation quantization (`M=2`) for `IQ4_XS` / `Q8_0` / `Q4T`, and refreshed `bench/benchmarks.json`.
+- **Speculative decoding & AVX-512 repacker (`f1e1be7`, `b0a1864`):**
+  - Exact Leviathan stochastic speculative sampling (`--spec-sample`) for non-greedy temperatures (`-t > 0`).
+  - `NC=8` AVX-512 `Q8_0` repacker + L1 skew optimization.
+- **Technical paper (`abfa247`):** added LaTeX sources and vector figure generator for the v0.9 Qwen4 CPU inference
+  paper under `docs/papers/v0.9/`.
+- **Verified:** `make gwenedeg`, `make gwenedeg-generic`, `make portable` (all 4 ISA tiers, 0 warnings),
+  `make q4e-simd-test`, `make mxfp4-test`, `make m5-synth-test`, `make api-test`, `make meta-test`, and live
+  byte-identical `NemoChonk-Nano-95B` parity on `dexez-slave4`.
+
 ## v0.9 — 2026-12-17
 
 Major Qwen4-35B-A3B (`qwen4exp`) optimization release across both **AVX-512 VNNI+BF16** and **AVX2+FMA**, plus

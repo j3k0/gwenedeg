@@ -493,7 +493,7 @@
    "hf_repo": "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
    "weights_gib": 55.79,
    "runtime_overhead_gib": 1.2,
-   "kv_kib_per_tok": 6.4,
+   "kv_kib_per_tok": 10.24,
    "max_ctx": 262144,
    "min_ram_gib": 128,
    "disk_gib": 55.79,

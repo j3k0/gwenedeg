@@ -593,11 +593,16 @@ static inline __attribute__((always_inline)) void q4e_rp512_iq4_tile(
         sxp[t] = V->sx + (size_t)(t0 + ti) * V->sx_stride;
         sum32p[t] = V->sumx32 + (size_t)(t0 + ti) * V->s32_stride;
     }
+    // At NC==8, keep FP32 outer accumulator in L1d stack (touched once per 256 elements) to avoid ZMM spills!
+    float acc[8][16] __attribute__((aligned(64)));
     __m512 val[8];
-    for (int t = 0; t < NC; t++) val[t] = _mm512_setzero_ps();
+    if (NC >= 8) {
+        for (int t = 0; t < NC; t++) _mm512_store_ps(acc[t], _mm512_setzero_ps());
+    } else {
+        for (int t = 0; t < NC; t++) val[t] = _mm512_setzero_ps();
+    }
     for (int s = 0; s < nsb; s++) {
         const uint8_t *o = tile_base + (size_t)s * Q4E_RP_TILE_IQ4_XS;
-        __m512 D = _mm512_load_ps((const float *)o);
         __m512i I[8];
         for (int t = 0; t < NC; t++) I[t] = _mm512_setzero_si512();
         for (int g = 0; g < 8; g++) {
@@ -620,13 +625,21 @@ static inline __attribute__((always_inline)) void q4e_rp512_iq4_tile(
             for (int t = 0; t < NC; t++)
                 I[t] = _mm512_add_epi32(I[t], _mm512_mullo_epi32(p[t], S));
         }
-        for (int t = 0; t < NC; t++) {
-            __m512 ds = _mm512_mul_ps(D, _mm512_set1_ps(sxp[t][s]));
-            val[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(I[t]), ds, val[t]);
+        __m512 D = _mm512_load_ps((const float *)o);
+        if (NC >= 8) {
+            for (int t = 0; t < NC; t++) {
+                __m512 ds = _mm512_mul_ps(D, _mm512_set1_ps(sxp[t][s]));
+                _mm512_store_ps(acc[t], _mm512_fmadd_ps(_mm512_cvtepi32_ps(I[t]), ds, _mm512_load_ps(acc[t])));
+            }
+        } else {
+            for (int t = 0; t < NC; t++) {
+                __m512 ds = _mm512_mul_ps(D, _mm512_set1_ps(sxp[t][s]));
+                val[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(I[t]), ds, val[t]);
+            }
         }
     }
     for (int t = 0; t < NC; t++) {
-        if (t < bn) q4e_rp_store16_512(out_base + (size_t)(t0 + t) * ldo, val[t], nrows);
+        if (t < bn) q4e_rp_store16_512(out_base + (size_t)(t0 + t) * ldo, NC >= 8 ? _mm512_load_ps(acc[t]) : val[t], nrows);
     }
 }
 
@@ -685,11 +698,15 @@ static inline __attribute__((always_inline)) void q4e_rp512_iq16_tile(
         sxp[t] = V->sx + (size_t)(t0 + ti) * V->sx_stride;
         sum16p[t] = V->sumx16 + (size_t)(t0 + ti) * V->s16_stride;
     }
+    float acc[8][16] __attribute__((aligned(64)));
     __m512 val[8];
-    for (int t = 0; t < NC; t++) val[t] = _mm512_setzero_ps();
+    if (NC >= 8) {
+        for (int t = 0; t < NC; t++) _mm512_store_ps(acc[t], _mm512_setzero_ps());
+    } else {
+        for (int t = 0; t < NC; t++) val[t] = _mm512_setzero_ps();
+    }
     for (int s = 0; s < nsb; s++) {
         const uint8_t *o = tile_base + (size_t)s * Q4E_RP_TILE_IQ16;
-        __m512 D = _mm512_load_ps((const float *)o);
         __m512i I[8];
         for (int t = 0; t < NC; t++) I[t] = _mm512_setzero_si512();
         for (int g = 0; g < 8; g++) {
@@ -714,13 +731,21 @@ static inline __attribute__((always_inline)) void q4e_rp512_iq16_tile(
                     I[t] = _mm512_add_epi32(I[t], _mm512_mullo_epi32(p[t], S));
             }
         }
-        for (int t = 0; t < NC; t++) {
-            __m512 ds = _mm512_mul_ps(D, _mm512_set1_ps(sxp[t][s]));
-            val[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(I[t]), ds, val[t]);
+        __m512 D = _mm512_load_ps((const float *)o);
+        if (NC >= 8) {
+            for (int t = 0; t < NC; t++) {
+                __m512 ds = _mm512_mul_ps(D, _mm512_set1_ps(sxp[t][s]));
+                _mm512_store_ps(acc[t], _mm512_fmadd_ps(_mm512_cvtepi32_ps(I[t]), ds, _mm512_load_ps(acc[t])));
+            }
+        } else {
+            for (int t = 0; t < NC; t++) {
+                __m512 ds = _mm512_mul_ps(D, _mm512_set1_ps(sxp[t][s]));
+                val[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(I[t]), ds, val[t]);
+            }
         }
     }
     for (int t = 0; t < NC; t++) {
-        if (t < bn) q4e_rp_store16_512(out_base + (size_t)(t0 + t) * ldo, val[t], nrows);
+        if (t < bn) q4e_rp_store16_512(out_base + (size_t)(t0 + t) * ldo, NC >= 8 ? _mm512_load_ps(acc[t]) : val[t], nrows);
     }
 }
 
@@ -764,12 +789,15 @@ static inline __attribute__((always_inline)) void q4e_rp512_q4k_tile(
         sxp[t] = V->sx + (size_t)(t0 + ti) * V->sx_stride;
         sum32p[t] = V->sumx32 + (size_t)(t0 + ti) * V->s32_stride;
     }
+    float acc[8][16] __attribute__((aligned(64)));
     __m512 val[8];
-    for (int t = 0; t < NC; t++) val[t] = _mm512_setzero_ps();
+    if (NC >= 8) {
+        for (int t = 0; t < NC; t++) _mm512_store_ps(acc[t], _mm512_setzero_ps());
+    } else {
+        for (int t = 0; t < NC; t++) val[t] = _mm512_setzero_ps();
+    }
     for (int s = 0; s < nsb; s++) {
         const uint8_t *o = tile_base + (size_t)s * Q4E_RP_TILE_Q4_K;
-        __m512 D = _mm512_load_ps((const float *)o);
-        __m512 Dm = _mm512_load_ps((const float *)(o + 64));
         __m512i I[8];
         for (int t = 0; t < NC; t++) I[t] = _mm512_setzero_si512();
         for (int g = 0; g < 8; g++) {
@@ -799,14 +827,25 @@ static inline __attribute__((always_inline)) void q4e_rp512_q4k_tile(
             for (int t = 0; t < NC; t++)
                 M[t] = _mm512_add_epi32(M[t], _mm512_mullo_epi32(Mn, _mm512_set1_epi32(sum32p[t][gg])));
         }
-        for (int t = 0; t < NC; t++) {
-            __m512 xsv = _mm512_set1_ps(sxp[t][s]);
-            val[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(I[t]), _mm512_mul_ps(D, xsv), val[t]);
-            val[t] = _mm512_fnmadd_ps(_mm512_cvtepi32_ps(M[t]), _mm512_mul_ps(Dm, xsv), val[t]);
+        __m512 D = _mm512_load_ps((const float *)o);
+        __m512 Dm = _mm512_load_ps((const float *)(o + 64));
+        if (NC >= 8) {
+            for (int t = 0; t < NC; t++) {
+                __m512 xsv = _mm512_set1_ps(sxp[t][s]);
+                __m512 v = _mm512_fmadd_ps(_mm512_cvtepi32_ps(I[t]), _mm512_mul_ps(D, xsv), _mm512_load_ps(acc[t]));
+                v = _mm512_fnmadd_ps(_mm512_cvtepi32_ps(M[t]), _mm512_mul_ps(Dm, xsv), v);
+                _mm512_store_ps(acc[t], v);
+            }
+        } else {
+            for (int t = 0; t < NC; t++) {
+                __m512 xsv = _mm512_set1_ps(sxp[t][s]);
+                val[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(I[t]), _mm512_mul_ps(D, xsv), val[t]);
+                val[t] = _mm512_fnmadd_ps(_mm512_cvtepi32_ps(M[t]), _mm512_mul_ps(Dm, xsv), val[t]);
+            }
         }
     }
     for (int t = 0; t < NC; t++) {
-        if (t < bn) q4e_rp_store16_512(out_base + (size_t)(t0 + t) * ldo, val[t], nrows);
+        if (t < bn) q4e_rp_store16_512(out_base + (size_t)(t0 + t) * ldo, NC >= 8 ? _mm512_load_ps(acc[t]) : val[t], nrows);
     }
 }
 
@@ -847,12 +886,15 @@ static inline __attribute__((always_inline)) void q4e_rp512_q5k_tile(
         sxp[t] = V->sx + (size_t)(t0 + ti) * V->sx_stride;
         sum32p[t] = V->sumx32 + (size_t)(t0 + ti) * V->s32_stride;
     }
+    float acc[8][16] __attribute__((aligned(64)));
     __m512 val[8];
-    for (int t = 0; t < NC; t++) val[t] = _mm512_setzero_ps();
+    if (NC >= 8) {
+        for (int t = 0; t < NC; t++) _mm512_store_ps(acc[t], _mm512_setzero_ps());
+    } else {
+        for (int t = 0; t < NC; t++) val[t] = _mm512_setzero_ps();
+    }
     for (int s = 0; s < nsb; s++) {
         const uint8_t *o = tile_base + (size_t)s * Q4E_RP_TILE_Q5_K;
-        __m512 D = _mm512_load_ps((const float *)o);
-        __m512 Dm = _mm512_load_ps((const float *)(o + 64));
         const uint64_t *qhp = (const uint64_t *)(o + 2432);
         __m512i I[8];
         for (int t = 0; t < NC; t++) I[t] = _mm512_setzero_si512();
@@ -886,14 +928,25 @@ static inline __attribute__((always_inline)) void q4e_rp512_q5k_tile(
             for (int t = 0; t < NC; t++)
                 M[t] = _mm512_add_epi32(M[t], _mm512_mullo_epi32(Mn, _mm512_set1_epi32(sum32p[t][gg])));
         }
-        for (int t = 0; t < NC; t++) {
-            __m512 xsv = _mm512_set1_ps(sxp[t][s]);
-            val[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(I[t]), _mm512_mul_ps(D, xsv), val[t]);
-            val[t] = _mm512_fnmadd_ps(_mm512_cvtepi32_ps(M[t]), _mm512_mul_ps(Dm, xsv), val[t]);
+        __m512 D = _mm512_load_ps((const float *)o);
+        __m512 Dm = _mm512_load_ps((const float *)(o + 64));
+        if (NC >= 8) {
+            for (int t = 0; t < NC; t++) {
+                __m512 xsv = _mm512_set1_ps(sxp[t][s]);
+                __m512 v = _mm512_fmadd_ps(_mm512_cvtepi32_ps(I[t]), _mm512_mul_ps(D, xsv), _mm512_load_ps(acc[t]));
+                v = _mm512_fnmadd_ps(_mm512_cvtepi32_ps(M[t]), _mm512_mul_ps(Dm, xsv), v);
+                _mm512_store_ps(acc[t], v);
+            }
+        } else {
+            for (int t = 0; t < NC; t++) {
+                __m512 xsv = _mm512_set1_ps(sxp[t][s]);
+                val[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(I[t]), _mm512_mul_ps(D, xsv), val[t]);
+                val[t] = _mm512_fnmadd_ps(_mm512_cvtepi32_ps(M[t]), _mm512_mul_ps(Dm, xsv), val[t]);
+            }
         }
     }
     for (int t = 0; t < NC; t++) {
-        if (t < bn) q4e_rp_store16_512(out_base + (size_t)(t0 + t) * ldo, val[t], nrows);
+        if (t < bn) q4e_rp_store16_512(out_base + (size_t)(t0 + t) * ldo, NC >= 8 ? _mm512_load_ps(acc[t]) : val[t], nrows);
     }
 }
 
@@ -901,21 +954,26 @@ static void q4e_rp512_q5k_qx(const uint8_t *kp, int k, const Q4eQxView *V, float
                              int nb, int i0, int i1) {
     const int nsb = k >> 8;
     const size_t tb = (size_t)nsb * Q4E_RP_TILE_Q5_K;
-    for (int r = i0; r < i1; r += 16) {
-        int nrows = i1 - r < 16 ? i1 - r : 16;
-        const uint8_t *tile = kp + (size_t)(r >> 4) * tb;
-        float *ob = out + r;
-        int t0 = 0;
-        for (; t0 + 7 < nb; t0 += 8)
-            q4e_rp512_q5k_tile(tile, nsb, nrows, V, t0, 8, ob, ldo, 8);
-        int rem = nb - t0;
-        if (rem >= 4) {
-            q4e_rp512_q5k_tile(tile, nsb, nrows, V, t0, 4, ob, ldo, 4);
-            t0 += 4; rem -= 4;
+    // L2-tile tokens (TB=512 -> ~1 MiB activations stay hot across many weight tiles on large prefill!)
+    const int TB = (nb >= 768 && (i1 - i0) >= 256) ? 512 : nb;
+    for (int b0 = 0; b0 < nb; b0 += TB) {
+        int b1 = b0 + TB < nb ? b0 + TB : nb;
+        for (int r = i0; r < i1; r += 16) {
+            int nrows = i1 - r < 16 ? i1 - r : 16;
+            const uint8_t *tile = kp + (size_t)(r >> 4) * tb;
+            float *ob = out + r;
+            int t0 = b0;
+            for (; t0 + 7 < b1; t0 += 8)
+                q4e_rp512_q5k_tile(tile, nsb, nrows, V, t0, 8, ob, ldo, 8);
+            int rem = b1 - t0;
+            if (rem >= 4) {
+                q4e_rp512_q5k_tile(tile, nsb, nrows, V, t0, 4, ob, ldo, 4);
+                t0 += 4; rem -= 4;
+            }
+            if (rem == 1) q4e_rp512_q5k_tile(tile, nsb, nrows, V, t0, 1, ob, ldo, 1);
+            else if (rem == 2) q4e_rp512_q5k_tile(tile, nsb, nrows, V, t0, 2, ob, ldo, 2);
+            else if (rem == 3) q4e_rp512_q5k_tile(tile, nsb, nrows, V, t0, 3, ob, ldo, 3);
         }
-        if (rem == 1) q4e_rp512_q5k_tile(tile, nsb, nrows, V, t0, 1, ob, ldo, 1);
-        else if (rem == 2) q4e_rp512_q5k_tile(tile, nsb, nrows, V, t0, 2, ob, ldo, 2);
-        else if (rem == 3) q4e_rp512_q5k_tile(tile, nsb, nrows, V, t0, 3, ob, ldo, 3);
     }
 }
 
@@ -934,11 +992,15 @@ static inline __attribute__((always_inline)) void q4e_rp512_q6k_tile(
         sxp[t] = V->sx + (size_t)(t0 + ti) * V->sx_stride;
         sum16p[t] = V->sumx16 + (size_t)(t0 + ti) * V->s16_stride;
     }
+    float acc[8][16] __attribute__((aligned(64)));
     __m512 val[8];
-    for (int t = 0; t < NC; t++) val[t] = _mm512_setzero_ps();
+    if (NC >= 8) {
+        for (int t = 0; t < NC; t++) _mm512_store_ps(acc[t], _mm512_setzero_ps());
+    } else {
+        for (int t = 0; t < NC; t++) val[t] = _mm512_setzero_ps();
+    }
     for (int s = 0; s < nsb; s++) {
         const uint8_t *o = tile_base + (size_t)s * Q4E_RP_TILE_Q6_K;
-        __m512 D = _mm512_load_ps((const float *)o);
         __m512i I[8];
         for (int t = 0; t < NC; t++) I[t] = _mm512_setzero_si512();
         for (int g = 0; g < 8; g++) {
@@ -950,32 +1012,47 @@ static inline __attribute__((always_inline)) void q4e_rp512_q6k_tile(
                 for (int t = 0; t < NC; t++)
                     p[t] = _mm512_set1_epi32(-32 * sum16p[t][sg]);
                 __m512i h2 = _mm512_load_si512((const void *)(qhp + (size_t)h * 64));
-                __m512i q0 = _mm512_load_si512((const void *)(qlp + (size_t)h * 128));
-                __m512i q1 = _mm512_load_si512((const void *)(qlp + (size_t)h * 128 + 64));
-                __m512i w0 = _mm512_or_si512(_mm512_and_si512(q0, m0f), _mm512_and_si512(_mm512_slli_epi16(h2, 4), m30));
-                __m512i w1 = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(q0, 4), m0f), _mm512_and_si512(_mm512_slli_epi16(h2, 2), m30));
-                __m512i w2 = _mm512_or_si512(_mm512_and_si512(q1, m0f), _mm512_and_si512(h2, m30));
-                __m512i w3 = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(q1, 4), m0f), _mm512_and_si512(_mm512_srli_epi16(h2, 2), m30));
                 size_t xoff = (size_t)sg * 16;
-                for (int t = 0; t < NC; t++) {
-                    const int8_t *xt = qxp[t] + xoff;
-                    p[t] = _mm512_dpbusd_epi32(p[t], w0, q4e_rp_bc4_512(xt));
-                    p[t] = _mm512_dpbusd_epi32(p[t], w1, q4e_rp_bc4_512(xt + 4));
-                    p[t] = _mm512_dpbusd_epi32(p[t], w2, q4e_rp_bc4_512(xt + 8));
-                    p[t] = _mm512_dpbusd_epi32(p[t], w3, q4e_rp_bc4_512(xt + 12));
+                {
+                    __m512i q0 = _mm512_load_si512((const void *)(qlp + (size_t)h * 128));
+                    __m512i w0 = _mm512_or_si512(_mm512_and_si512(q0, m0f), _mm512_and_si512(_mm512_slli_epi16(h2, 4), m30));
+                    __m512i w1 = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(q0, 4), m0f), _mm512_and_si512(_mm512_slli_epi16(h2, 2), m30));
+                    for (int t = 0; t < NC; t++) {
+                        const int8_t *xt = qxp[t] + xoff;
+                        p[t] = _mm512_dpbusd_epi32(p[t], w0, q4e_rp_bc4_512(xt));
+                        p[t] = _mm512_dpbusd_epi32(p[t], w1, q4e_rp_bc4_512(xt + 4));
+                    }
+                }
+                {
+                    __m512i q1 = _mm512_load_si512((const void *)(qlp + (size_t)h * 128 + 64));
+                    __m512i w2 = _mm512_or_si512(_mm512_and_si512(q1, m0f), _mm512_and_si512(h2, m30));
+                    __m512i w3 = _mm512_or_si512(_mm512_and_si512(_mm512_srli_epi16(q1, 4), m0f), _mm512_and_si512(_mm512_srli_epi16(h2, 2), m30));
+                    for (int t = 0; t < NC; t++) {
+                        const int8_t *xt = qxp[t] + xoff + 8;
+                        p[t] = _mm512_dpbusd_epi32(p[t], w2, q4e_rp_bc4_512(xt));
+                        p[t] = _mm512_dpbusd_epi32(p[t], w3, q4e_rp_bc4_512(xt + 4));
+                    }
                 }
                 __m512i S = _mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(o + 64 + (size_t)((g << 1) + h) * 16)));
                 for (int t = 0; t < NC; t++)
                     I[t] = _mm512_add_epi32(I[t], _mm512_mullo_epi32(p[t], S));
             }
         }
-        for (int t = 0; t < NC; t++) {
-            __m512 ds = _mm512_mul_ps(D, _mm512_set1_ps(sxp[t][s]));
-            val[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(I[t]), ds, val[t]);
+        __m512 D = _mm512_load_ps((const float *)o);
+        if (NC >= 8) {
+            for (int t = 0; t < NC; t++) {
+                __m512 ds = _mm512_mul_ps(D, _mm512_set1_ps(sxp[t][s]));
+                _mm512_store_ps(acc[t], _mm512_fmadd_ps(_mm512_cvtepi32_ps(I[t]), ds, _mm512_load_ps(acc[t])));
+            }
+        } else {
+            for (int t = 0; t < NC; t++) {
+                __m512 ds = _mm512_mul_ps(D, _mm512_set1_ps(sxp[t][s]));
+                val[t] = _mm512_fmadd_ps(_mm512_cvtepi32_ps(I[t]), ds, val[t]);
+            }
         }
     }
     for (int t = 0; t < NC; t++) {
-        if (t < bn) q4e_rp_store16_512(out_base + (size_t)(t0 + t) * ldo, val[t], nrows);
+        if (t < bn) q4e_rp_store16_512(out_base + (size_t)(t0 + t) * ldo, NC >= 8 ? _mm512_load_ps(acc[t]) : val[t], nrows);
     }
 }
 
@@ -1075,6 +1152,33 @@ static inline __attribute__((always_inline)) void q4e_rp512_q8_0_kchunk(
     for (int t = 0; t < NC; t++) {
         if (t < bn) _mm512_storeu_ps(acc[a_off + t], val[t]);
     }
+}
+
+static int q4e_rp512_q8_0_kslice(const uint8_t *kp, int k, int tile_idx, int g0, int g1,
+                                 const Q4eQxView *V, int nb, int nrows, float *out, int ldo) {
+    if (!q4e_vnni_enabled()) return 0;
+    const int ng = k >> 5;
+    const size_t tb = (size_t)ng * Q4E_RP_TILE_Q8_0;
+    const uint8_t *tile = kp + (size_t)tile_idx * tb;
+    float acc[32][16] __attribute__((aligned(64)));
+    for (int tb0 = 0; tb0 < nb; tb0 += 32) {
+        int tbn = nb - tb0 < 32 ? nb - tb0 : 32;
+        memset(acc, 0, (size_t)tbn * 16 * sizeof(float));
+        int to = 0;
+        for (; to + 8 <= tbn; to += 8)
+            q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, 8, acc, to, 8);
+        int rem = tbn - to;
+        if (rem >= 4) {
+            q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, 4, acc, to, 4);
+            to += 4; rem -= 4;
+        }
+        if (rem == 1) q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, 1, acc, to, 1);
+        else if (rem == 2) q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, 2, acc, to, 2);
+        else if (rem == 3) q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, 3, acc, to, 3);
+        for (int t = 0; t < tbn; t++)
+            memcpy(out + (size_t)(tb0 + t) * ldo, acc[t], (size_t)nrows * sizeof(float));
+    }
+    return 1;
 }
 
 static void q4e_rp512_q8_0_qx(const uint8_t *kp, int k, const Q4eQxView *V, float *out, int ldo,
@@ -3297,11 +3401,22 @@ static int q4e_rp_dispatch_qx(int type, const uint8_t *kp, int k, const Q4eQxVie
     }
 }
 
+static inline int q4e_rp512_q8_0_kslice(const uint8_t *kp, int k, int tile_idx, int g0, int g1,
+                                        const Q4eQxView *V, int nb, int nrows, float *out, int ldo) {
+    (void)kp; (void)k; (void)tile_idx; (void)g0; (void)g1; (void)V; (void)nb; (void)nrows; (void)out; (void)ldo;
+    return 0;
+}
+
 #if defined(__GNUC__) && !defined(__clang__)
 #pragma GCC pop_options
 #endif
 
 #else
+static inline int q4e_rp512_q8_0_kslice(const uint8_t *kp, int k, int tile_idx, int g0, int g1,
+                                        const Q4eQxView *V, int nb, int nrows, float *out, int ldo) {
+    (void)kp; (void)k; (void)tile_idx; (void)g0; (void)g1; (void)V; (void)nb; (void)nrows; (void)out; (void)ldo;
+    return 0;
+}
 static inline int q4e_rp_dispatch_qx(int type, const uint8_t *kp, int k, const Q4eQxView *V,
                                      float *out, int ldo, int nb, int i0, int i1) {
     (void)type; (void)kp; (void)k; (void)V; (void)out; (void)ldo; (void)nb; (void)i0; (void)i1;

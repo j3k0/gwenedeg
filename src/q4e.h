@@ -59,8 +59,7 @@ typedef struct Q4eScratch {
     int       qsa_uniq_cap;
     int       qsa_n_uniq;
     int       qsa_pool_mode; // 0: ATT_T=16 tile cache (nb > 8), 1: kpool=4 pool cache (nb <= 8)
-    uint16_t *qsa_k_bf16;    // [KV, qsa_uniq_cap, ATT_T * hd]
-    uint16_t *qsa_v_bf16;    // [KV, qsa_uniq_cap, ATT_T * hd]
+    uint16_t *qsa_kv_bf16;   // [KV, qsa_uniq_cap * 4, 8 * hd] interleaved 4KB-page [K_pool(2KB), V_pool(2KB)]
     uint32_t *qsa_pk4;       // [qsa_pk4_cap, 256] 4-pool-packed BF16 indexer keys for linear-stream QSA scoring
     int       qsa_pk4_cap;
     float    *qsa_k_f32;     // [KV, qsa_uniq_cap, 4 * hd * 4] quarter-contiguous K tiles (AVX2)
@@ -124,7 +123,7 @@ static void q4e_scratch_free(Q4eScratch *S) {
     free(S->q_full); free(S->k_cur); free(S->v_cur); free(S->att_out);
     free(S->idx_q); free(S->idx_k_tmp); free(S->qsa_sel); free(S->qsa_nsel); free(S->qsa_sc);
     free(S->qsa_part_acc); free(S->qsa_part_ml);
-    free(S->qsa_tile_map); free(S->qsa_tile_list); free(S->qsa_k_bf16); free(S->qsa_v_bf16); free(S->qsa_pk4);
+    free(S->qsa_tile_map); free(S->qsa_tile_list); free(S->qsa_kv_bf16); free(S->qsa_pk4);
     free(S->qsa_k_f32); free(S->qsa_v_f32);
     free(S->router_lg); free(S->topk_id); free(S->topk_w); free(S->sh_gw);
     free(S->moe_h); free(S->sh_h);
@@ -2244,20 +2243,18 @@ static void q4e_kv_pool4_to_bf16(const RqSeq *s, int hd, int KV, uint64_t loff, 
     memcpy(vd, ((const uint32_t *)vs_ptr) + (size_t)(2 * q) * hd, (size_t)2 * hd * sizeof(uint32_t));
 }
 
-// AVX-512 BF16 sparse QSA micro-kernel over 4 selected kpool=4 quarters (up to 16 keys) shared across
-// hm query heads. Reads pre-converted bf16-dot K/V slots (slot_elems = ATT_T*hd for tile cache, 4*hd for pool cache)
-// and uses vdpbf16ps for both QK and PV with V reused across all hm query heads.
+// AVX-512 BF16 sparse QSA micro-kernel over 4 selected kpool=4 pools (up to 16 keys) shared across
+// hm query heads. Reads unified 4KB-page-contiguous [K_pool, V_pool] slots (stride 8*hd u16 = 4*hd u32).
 static void q4e_qsa_bf16_block16(
-    const uint32_t *qp, int hm, int hd, size_t slot_elems,
-    const uint16_t *k_tiles, const uint16_t *v_tiles,
-    const int tile_u[4], const int sub_q[4], int n_valid, float scale,
+    const uint32_t *qp, int hm, int hd, const uint16_t *kv_pools,
+    const int pool_u[4], int n_valid, float scale,
     float *acc_buf, float *m_buf, float *l_buf) {
     const int hd2 = hd >> 1;
-    const size_t qstride = (size_t)hd2 * 4; // 4-key quarter is contiguous [hd/2][4] uint32_t (2 KB at hd=256 -> 0 wasted cache lines!)
-    const uint32_t *kp0 = (const uint32_t *)(k_tiles + (size_t)tile_u[0] * slot_elems) + (size_t)sub_q[0] * qstride;
-    const uint32_t *kp1 = (const uint32_t *)(k_tiles + (size_t)tile_u[1] * slot_elems) + (size_t)sub_q[1] * qstride;
-    const uint32_t *kp2 = (const uint32_t *)(k_tiles + (size_t)tile_u[2] * slot_elems) + (size_t)sub_q[2] * qstride;
-    const uint32_t *kp3 = (const uint32_t *)(k_tiles + (size_t)tile_u[3] * slot_elems) + (size_t)sub_q[3] * qstride;
+    const size_t pstride = (size_t)4 * hd; // 4KB per kpool=4 pool at hd=256: [K(2*hd u32), V(2*hd u32)]
+    const uint32_t *kp0 = (const uint32_t *)kv_pools + (size_t)pool_u[0] * pstride;
+    const uint32_t *kp1 = (const uint32_t *)kv_pools + (size_t)pool_u[1] * pstride;
+    const uint32_t *kp2 = (const uint32_t *)kv_pools + (size_t)pool_u[2] * pstride;
+    const uint32_t *kp3 = (const uint32_t *)kv_pools + (size_t)pool_u[3] * pstride;
     __m512 sc_v[32];
     __m512 vscale = _mm512_set1_ps(scale);
     if (hm == 8) {
@@ -2344,11 +2341,10 @@ static void q4e_qsa_bf16_block16(
     }
 
     const uint32_t *vp[8];
-    for (int q = 0; q < 4; q++) {
-        const uint32_t *vt = (const uint32_t *)(v_tiles + (size_t)tile_u[q] * slot_elems);
-        vp[2 * q + 0] = vt + (size_t)(2 * sub_q[q] + 0) * hd;
-        vp[2 * q + 1] = vt + (size_t)(2 * sub_q[q] + 1) * hd;
-    }
+    vp[0] = kp0 + (size_t)2 * hd; vp[1] = kp0 + (size_t)3 * hd;
+    vp[2] = kp1 + (size_t)2 * hd; vp[3] = kp1 + (size_t)3 * hd;
+    vp[4] = kp2 + (size_t)2 * hd; vp[5] = kp2 + (size_t)3 * hd;
+    vp[6] = kp3 + (size_t)2 * hd; vp[7] = kp3 + (size_t)3 * hd;
     const int n_vp = (n_valid + 1) >> 1;
     const int odd_last = (n_valid & 1);
     const __m512i lo16_m = _mm512_set1_epi32(0x0000ffff);
@@ -2477,18 +2473,19 @@ static inline void q4e_qsa_prep_qp4(const uint32_t *qp, int hd, uint32_t qp4[][8
 }
 
 // 2-Pool Linear-Stream AVX-512 BF16 QSA micro-kernel for full 4-pool blocks (hm == 8, n_valid == 16):
-// 2.36x faster QK on Zen 4 vs vinserti32x4 gather, identical reduction tree across nb==1, nb==4, nb==2048!
+// Reads unified 4KB-page-contiguous [K_pool, V_pool], prefetches V during QK and next block's K during PV,
+// and hoists the rare rescale branch outside the d-loop (1.26x faster full QSA block on Zen 4!).
 static void q4e_qsa_bf16_block16_lin(
-    const uint32_t qp4[][8][16], int hd, size_t slot_elems,
-    const uint16_t *k_tiles, const uint16_t *v_tiles,
-    const int tile_u[4], const int sub_q[4], float scale,
+    const uint32_t qp4[][8][16], int hd, const uint16_t *kv_pools,
+    const int pool_u[4], const int pool_nx[4], float scale,
     float *acc_buf, float *m_buf, float *l_buf) {
     const int hd2 = hd >> 1, n_p4 = hd2 >> 2;
-    const size_t qstride = (size_t)hd2 * 4;
+    const size_t pstride = (size_t)4 * hd;
+    const size_t voff = (size_t)2 * hd;
     __m128 r[8][4];
     for (int q = 0; q < 4; q += 2) {
-        const uint32_t *kp0 = (const uint32_t *)(k_tiles + (size_t)tile_u[q + 0] * slot_elems) + (size_t)sub_q[q + 0] * qstride;
-        const uint32_t *kp1 = (const uint32_t *)(k_tiles + (size_t)tile_u[q + 1] * slot_elems) + (size_t)sub_q[q + 1] * qstride;
+        const uint32_t *kp0 = (const uint32_t *)kv_pools + (size_t)pool_u[q + 0] * pstride;
+        const uint32_t *kp1 = (const uint32_t *)kv_pools + (size_t)pool_u[q + 1] * pstride;
         __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps(), a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
         __m512 a4 = _mm512_setzero_ps(), a5 = _mm512_setzero_ps(), a6 = _mm512_setzero_ps(), a7 = _mm512_setzero_ps();
         __m512 b0 = _mm512_setzero_ps(), b1 = _mm512_setzero_ps(), b2 = _mm512_setzero_ps(), b3 = _mm512_setzero_ps();
@@ -2496,6 +2493,8 @@ static void q4e_qsa_bf16_block16_lin(
         for (int p4 = 0; p4 < n_p4; p4++) {
             __m512i k0 = _mm512_loadu_si512((const void *)(kp0 + (size_t)p4 * 16));
             __m512i k1 = _mm512_loadu_si512((const void *)(kp1 + (size_t)p4 * 16));
+            _mm_prefetch((const char *)(kp0 + voff + (size_t)p4 * 16), _MM_HINT_T0);
+            _mm_prefetch((const char *)(kp1 + voff + (size_t)p4 * 16), _MM_HINT_T0);
             __m512i qv;
             qv = _mm512_load_si512((const void *)qp4[p4][0]); a0 = att512_dp(a0, k0, qv); b0 = att512_dp(b0, k1, qv);
             qv = _mm512_load_si512((const void *)qp4[p4][1]); a1 = att512_dp(a1, k0, qv); b1 = att512_dp(b1, k1, qv);
@@ -2541,25 +2540,77 @@ static void q4e_qsa_bf16_block16_lin(
 
     const uint32_t *vp[8];
     for (int q = 0; q < 4; q++) {
-        const uint32_t *vt = (const uint32_t *)(v_tiles + (size_t)tile_u[q] * slot_elems);
-        vp[2 * q + 0] = vt + (size_t)(2 * sub_q[q] + 0) * hd;
-        vp[2 * q + 1] = vt + (size_t)(2 * sub_q[q] + 1) * hd;
+        const uint32_t *kp = (const uint32_t *)kv_pools + (size_t)pool_u[q] * pstride;
+        vp[2 * q + 0] = kp + voff;
+        vp[2 * q + 1] = kp + voff + (size_t)hd;
     }
+    const uint32_t *kn0 = (const uint32_t *)kv_pools + (size_t)pool_nx[0] * pstride;
+    const uint32_t *kn1 = (const uint32_t *)kv_pools + (size_t)pool_nx[1] * pstride;
     float *ac0 = acc_buf + (size_t)0 * hd, *ac1 = acc_buf + (size_t)1 * hd;
     float *ac2 = acc_buf + (size_t)2 * hd, *ac3 = acc_buf + (size_t)3 * hd;
     float *ac4 = acc_buf + (size_t)4 * hd, *ac5 = acc_buf + (size_t)5 * hd;
     float *ac6 = acc_buf + (size_t)6 * hd, *ac7 = acc_buf + (size_t)7 * hd;
     int any_resc = rescale[0] | rescale[1] | rescale[2] | rescale[3] | rescale[4] | rescale[5] | rescale[6] | rescale[7];
-    for (int d = 0; d < hd; d += 32) {
-        __m512 a00 = _mm512_loadu_ps(ac0 + d), a01 = _mm512_loadu_ps(ac0 + d + 16);
-        __m512 a10 = _mm512_loadu_ps(ac1 + d), a11 = _mm512_loadu_ps(ac1 + d + 16);
-        __m512 a20 = _mm512_loadu_ps(ac2 + d), a21 = _mm512_loadu_ps(ac2 + d + 16);
-        __m512 a30 = _mm512_loadu_ps(ac3 + d), a31 = _mm512_loadu_ps(ac3 + d + 16);
-        __m512 a40 = _mm512_loadu_ps(ac4 + d), a41 = _mm512_loadu_ps(ac4 + d + 16);
-        __m512 a50 = _mm512_loadu_ps(ac5 + d), a51 = _mm512_loadu_ps(ac5 + d + 16);
-        __m512 a60 = _mm512_loadu_ps(ac6 + d), a61 = _mm512_loadu_ps(ac6 + d + 16);
-        __m512 a70 = _mm512_loadu_ps(ac7 + d), a71 = _mm512_loadu_ps(ac7 + d + 16);
-        if (any_resc) {
+    if (!any_resc) {
+        for (int d = 0; d < hd; d += 32) {
+            size_t pfo = (size_t)d * 2;
+            _mm_prefetch((const char *)(kn0 + pfo), _MM_HINT_T0);
+            _mm_prefetch((const char *)(kn0 + pfo + 16), _MM_HINT_T0);
+            _mm_prefetch((const char *)(kn0 + pfo + 32), _MM_HINT_T0);
+            _mm_prefetch((const char *)(kn0 + pfo + 48), _MM_HINT_T0);
+            _mm_prefetch((const char *)(kn1 + pfo), _MM_HINT_T0);
+            _mm_prefetch((const char *)(kn1 + pfo + 16), _MM_HINT_T0);
+            _mm_prefetch((const char *)(kn1 + pfo + 32), _MM_HINT_T0);
+            _mm_prefetch((const char *)(kn1 + pfo + 48), _MM_HINT_T0);
+            __m512 a00 = _mm512_load_ps(ac0 + d), a01 = _mm512_load_ps(ac0 + d + 16);
+            __m512 a10 = _mm512_load_ps(ac1 + d), a11 = _mm512_load_ps(ac1 + d + 16);
+            __m512 a20 = _mm512_load_ps(ac2 + d), a21 = _mm512_load_ps(ac2 + d + 16);
+            __m512 a30 = _mm512_load_ps(ac3 + d), a31 = _mm512_load_ps(ac3 + d + 16);
+            __m512 a40 = _mm512_load_ps(ac4 + d), a41 = _mm512_load_ps(ac4 + d + 16);
+            __m512 a50 = _mm512_load_ps(ac5 + d), a51 = _mm512_load_ps(ac5 + d + 16);
+            __m512 a60 = _mm512_load_ps(ac6 + d), a61 = _mm512_load_ps(ac6 + d + 16);
+            __m512 a70 = _mm512_load_ps(ac7 + d), a71 = _mm512_load_ps(ac7 + d + 16);
+            for (int k = 0; k < 8; k++) {
+                __m512i vv0 = _mm512_loadu_si512((const void *)(vp[k] + d));
+                __m512i vv1 = _mm512_loadu_si512((const void *)(vp[k] + d + 16));
+                __m512i w;
+                w = _mm512_set1_epi32((int)wp[0][k]); a00 = att512_dp(a00, vv0, w); a01 = att512_dp(a01, vv1, w);
+                w = _mm512_set1_epi32((int)wp[1][k]); a10 = att512_dp(a10, vv0, w); a11 = att512_dp(a11, vv1, w);
+                w = _mm512_set1_epi32((int)wp[2][k]); a20 = att512_dp(a20, vv0, w); a21 = att512_dp(a21, vv1, w);
+                w = _mm512_set1_epi32((int)wp[3][k]); a30 = att512_dp(a30, vv0, w); a31 = att512_dp(a31, vv1, w);
+                w = _mm512_set1_epi32((int)wp[4][k]); a40 = att512_dp(a40, vv0, w); a41 = att512_dp(a41, vv1, w);
+                w = _mm512_set1_epi32((int)wp[5][k]); a50 = att512_dp(a50, vv0, w); a51 = att512_dp(a51, vv1, w);
+                w = _mm512_set1_epi32((int)wp[6][k]); a60 = att512_dp(a60, vv0, w); a61 = att512_dp(a61, vv1, w);
+                w = _mm512_set1_epi32((int)wp[7][k]); a70 = att512_dp(a70, vv0, w); a71 = att512_dp(a71, vv1, w);
+            }
+            _mm512_store_ps(ac0 + d, a00); _mm512_store_ps(ac0 + d + 16, a01);
+            _mm512_store_ps(ac1 + d, a10); _mm512_store_ps(ac1 + d + 16, a11);
+            _mm512_store_ps(ac2 + d, a20); _mm512_store_ps(ac2 + d + 16, a21);
+            _mm512_store_ps(ac3 + d, a30); _mm512_store_ps(ac3 + d + 16, a31);
+            _mm512_store_ps(ac4 + d, a40); _mm512_store_ps(ac4 + d + 16, a41);
+            _mm512_store_ps(ac5 + d, a50); _mm512_store_ps(ac5 + d + 16, a51);
+            _mm512_store_ps(ac6 + d, a60); _mm512_store_ps(ac6 + d + 16, a61);
+            _mm512_store_ps(ac7 + d, a70); _mm512_store_ps(ac7 + d + 16, a71);
+        }
+    } else {
+        for (int d = 0; d < hd; d += 32) {
+            size_t pfo = (size_t)d * 2;
+            _mm_prefetch((const char *)(kn0 + pfo), _MM_HINT_T0);
+            _mm_prefetch((const char *)(kn0 + pfo + 16), _MM_HINT_T0);
+            _mm_prefetch((const char *)(kn0 + pfo + 32), _MM_HINT_T0);
+            _mm_prefetch((const char *)(kn0 + pfo + 48), _MM_HINT_T0);
+            _mm_prefetch((const char *)(kn1 + pfo), _MM_HINT_T0);
+            _mm_prefetch((const char *)(kn1 + pfo + 16), _MM_HINT_T0);
+            _mm_prefetch((const char *)(kn1 + pfo + 32), _MM_HINT_T0);
+            _mm_prefetch((const char *)(kn1 + pfo + 48), _MM_HINT_T0);
+            __m512 a00 = _mm512_load_ps(ac0 + d), a01 = _mm512_load_ps(ac0 + d + 16);
+            __m512 a10 = _mm512_load_ps(ac1 + d), a11 = _mm512_load_ps(ac1 + d + 16);
+            __m512 a20 = _mm512_load_ps(ac2 + d), a21 = _mm512_load_ps(ac2 + d + 16);
+            __m512 a30 = _mm512_load_ps(ac3 + d), a31 = _mm512_load_ps(ac3 + d + 16);
+            __m512 a40 = _mm512_load_ps(ac4 + d), a41 = _mm512_load_ps(ac4 + d + 16);
+            __m512 a50 = _mm512_load_ps(ac5 + d), a51 = _mm512_load_ps(ac5 + d + 16);
+            __m512 a60 = _mm512_load_ps(ac6 + d), a61 = _mm512_load_ps(ac6 + d + 16);
+            __m512 a70 = _mm512_load_ps(ac7 + d), a71 = _mm512_load_ps(ac7 + d + 16);
             if (rescale[0]) { __m512 e = _mm512_set1_ps(e_old[0]); a00 = _mm512_mul_ps(a00, e); a01 = _mm512_mul_ps(a01, e); }
             if (rescale[1]) { __m512 e = _mm512_set1_ps(e_old[1]); a10 = _mm512_mul_ps(a10, e); a11 = _mm512_mul_ps(a11, e); }
             if (rescale[2]) { __m512 e = _mm512_set1_ps(e_old[2]); a20 = _mm512_mul_ps(a20, e); a21 = _mm512_mul_ps(a21, e); }
@@ -2568,28 +2619,28 @@ static void q4e_qsa_bf16_block16_lin(
             if (rescale[5]) { __m512 e = _mm512_set1_ps(e_old[5]); a50 = _mm512_mul_ps(a50, e); a51 = _mm512_mul_ps(a51, e); }
             if (rescale[6]) { __m512 e = _mm512_set1_ps(e_old[6]); a60 = _mm512_mul_ps(a60, e); a61 = _mm512_mul_ps(a61, e); }
             if (rescale[7]) { __m512 e = _mm512_set1_ps(e_old[7]); a70 = _mm512_mul_ps(a70, e); a71 = _mm512_mul_ps(a71, e); }
+            for (int k = 0; k < 8; k++) {
+                __m512i vv0 = _mm512_loadu_si512((const void *)(vp[k] + d));
+                __m512i vv1 = _mm512_loadu_si512((const void *)(vp[k] + d + 16));
+                __m512i w;
+                w = _mm512_set1_epi32((int)wp[0][k]); a00 = att512_dp(a00, vv0, w); a01 = att512_dp(a01, vv1, w);
+                w = _mm512_set1_epi32((int)wp[1][k]); a10 = att512_dp(a10, vv0, w); a11 = att512_dp(a11, vv1, w);
+                w = _mm512_set1_epi32((int)wp[2][k]); a20 = att512_dp(a20, vv0, w); a21 = att512_dp(a21, vv1, w);
+                w = _mm512_set1_epi32((int)wp[3][k]); a30 = att512_dp(a30, vv0, w); a31 = att512_dp(a31, vv1, w);
+                w = _mm512_set1_epi32((int)wp[4][k]); a40 = att512_dp(a40, vv0, w); a41 = att512_dp(a41, vv1, w);
+                w = _mm512_set1_epi32((int)wp[5][k]); a50 = att512_dp(a50, vv0, w); a51 = att512_dp(a51, vv1, w);
+                w = _mm512_set1_epi32((int)wp[6][k]); a60 = att512_dp(a60, vv0, w); a61 = att512_dp(a61, vv1, w);
+                w = _mm512_set1_epi32((int)wp[7][k]); a70 = att512_dp(a70, vv0, w); a71 = att512_dp(a71, vv1, w);
+            }
+            _mm512_store_ps(ac0 + d, a00); _mm512_store_ps(ac0 + d + 16, a01);
+            _mm512_store_ps(ac1 + d, a10); _mm512_store_ps(ac1 + d + 16, a11);
+            _mm512_store_ps(ac2 + d, a20); _mm512_store_ps(ac2 + d + 16, a21);
+            _mm512_store_ps(ac3 + d, a30); _mm512_store_ps(ac3 + d + 16, a31);
+            _mm512_store_ps(ac4 + d, a40); _mm512_store_ps(ac4 + d + 16, a41);
+            _mm512_store_ps(ac5 + d, a50); _mm512_store_ps(ac5 + d + 16, a51);
+            _mm512_store_ps(ac6 + d, a60); _mm512_store_ps(ac6 + d + 16, a61);
+            _mm512_store_ps(ac7 + d, a70); _mm512_store_ps(ac7 + d + 16, a71);
         }
-        for (int k = 0; k < 8; k++) {
-            __m512i vv0 = _mm512_loadu_si512((const void *)(vp[k] + d));
-            __m512i vv1 = _mm512_loadu_si512((const void *)(vp[k] + d + 16));
-            __m512i w;
-            w = _mm512_set1_epi32((int)wp[0][k]); a00 = att512_dp(a00, vv0, w); a01 = att512_dp(a01, vv1, w);
-            w = _mm512_set1_epi32((int)wp[1][k]); a10 = att512_dp(a10, vv0, w); a11 = att512_dp(a11, vv1, w);
-            w = _mm512_set1_epi32((int)wp[2][k]); a20 = att512_dp(a20, vv0, w); a21 = att512_dp(a21, vv1, w);
-            w = _mm512_set1_epi32((int)wp[3][k]); a30 = att512_dp(a30, vv0, w); a31 = att512_dp(a31, vv1, w);
-            w = _mm512_set1_epi32((int)wp[4][k]); a40 = att512_dp(a40, vv0, w); a41 = att512_dp(a41, vv1, w);
-            w = _mm512_set1_epi32((int)wp[5][k]); a50 = att512_dp(a50, vv0, w); a51 = att512_dp(a51, vv1, w);
-            w = _mm512_set1_epi32((int)wp[6][k]); a60 = att512_dp(a60, vv0, w); a61 = att512_dp(a61, vv1, w);
-            w = _mm512_set1_epi32((int)wp[7][k]); a70 = att512_dp(a70, vv0, w); a71 = att512_dp(a71, vv1, w);
-        }
-        _mm512_storeu_ps(ac0 + d, a00); _mm512_storeu_ps(ac0 + d + 16, a01);
-        _mm512_storeu_ps(ac1 + d, a10); _mm512_storeu_ps(ac1 + d + 16, a11);
-        _mm512_storeu_ps(ac2 + d, a20); _mm512_storeu_ps(ac2 + d + 16, a21);
-        _mm512_storeu_ps(ac3 + d, a30); _mm512_storeu_ps(ac3 + d + 16, a31);
-        _mm512_storeu_ps(ac4 + d, a40); _mm512_storeu_ps(ac4 + d + 16, a41);
-        _mm512_storeu_ps(ac5 + d, a50); _mm512_storeu_ps(ac5 + d + 16, a51);
-        _mm512_storeu_ps(ac6 + d, a60); _mm512_storeu_ps(ac6 + d + 16, a61);
-        _mm512_storeu_ps(ac7 + d, a70); _mm512_storeu_ps(ac7 + d + 16, a71);
     }
 }
 #elif defined(__AVX2__) && defined(__FMA__) && !defined(GWENEDEG_GENERIC)
@@ -4681,15 +4732,13 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                                 int need_tiles = (n_u + 3) / 4;
                                 if (n_u > 0 && need_tiles <= 8192) {
                                     if (Sc->qsa_uniq_cap < need_tiles) {
-                                        free(Sc->qsa_k_bf16);
-                                        free(Sc->qsa_v_bf16);
+                                        free(Sc->qsa_kv_bf16);
                                         int cap = need_tiles < 512 ? 512 : need_tiles + 128;
-                                        size_t bytes = (size_t)KV * cap * ATT_T * hd * sizeof(uint16_t);
-                                        Sc->qsa_k_bf16 = malloc(bytes);
-                                        Sc->qsa_v_bf16 = malloc(bytes);
-                                        Sc->qsa_uniq_cap = (Sc->qsa_k_bf16 && Sc->qsa_v_bf16) ? cap : 0;
+                                        size_t bytes = (size_t)KV * cap * ATT_T * 2 * hd * sizeof(uint16_t);
+                                        Sc->qsa_kv_bf16 = malloc(bytes);
+                                        Sc->qsa_uniq_cap = Sc->qsa_kv_bf16 ? cap : 0;
                                     }
-                                    if (Sc->qsa_k_bf16 && Sc->qsa_v_bf16) {
+                                    if (Sc->qsa_kv_bf16) {
                                         Sc->qsa_n_uniq = n_u;
                                         Sc->qsa_pool_mode = 1;
                                     }
@@ -4782,15 +4831,13 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                                 int need_tiles = (n_u + 3) / 4;
                                 if (n_u > 0 && need_tiles <= 8192) {
                                     if (Sc->qsa_uniq_cap < need_tiles) {
-                                        free(Sc->qsa_k_bf16);
-                                        free(Sc->qsa_v_bf16);
+                                        free(Sc->qsa_kv_bf16);
                                         int cap = need_tiles < 512 ? 512 : need_tiles + 128;
-                                        size_t bytes = (size_t)KV * cap * ATT_T * hd * sizeof(uint16_t);
-                                        Sc->qsa_k_bf16 = malloc(bytes);
-                                        Sc->qsa_v_bf16 = malloc(bytes);
-                                        Sc->qsa_uniq_cap = (Sc->qsa_k_bf16 && Sc->qsa_v_bf16) ? cap : 0;
+                                        size_t bytes = (size_t)KV * cap * ATT_T * 2 * hd * sizeof(uint16_t);
+                                        Sc->qsa_kv_bf16 = malloc(bytes);
+                                        Sc->qsa_uniq_cap = Sc->qsa_kv_bf16 ? cap : 0;
                                     }
-                                    if (Sc->qsa_k_bf16 && Sc->qsa_v_bf16) {
+                                    if (Sc->qsa_kv_bf16) {
                                         Sc->qsa_n_uniq = n_u;
                                         Sc->qsa_pool_mode = 1;
                                     }
@@ -4830,15 +4877,13 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                                 }
                                 if (n_u > 0 && n_u <= 8192) {
                                     if (Sc->qsa_uniq_cap < n_u) {
-                                        free(Sc->qsa_k_bf16);
-                                        free(Sc->qsa_v_bf16);
+                                        free(Sc->qsa_kv_bf16);
                                         int cap = n_u < 512 ? 512 : n_u + 128;
-                                        size_t bytes = (size_t)KV * cap * ATT_T * hd * sizeof(uint16_t);
-                                        Sc->qsa_k_bf16 = malloc(bytes);
-                                        Sc->qsa_v_bf16 = malloc(bytes);
-                                        Sc->qsa_uniq_cap = (Sc->qsa_k_bf16 && Sc->qsa_v_bf16) ? cap : 0;
+                                        size_t bytes = (size_t)KV * cap * ATT_T * 2 * hd * sizeof(uint16_t);
+                                        Sc->qsa_kv_bf16 = malloc(bytes);
+                                        Sc->qsa_uniq_cap = Sc->qsa_kv_bf16 ? cap : 0;
                                     }
-                                    if (Sc->qsa_k_bf16 && Sc->qsa_v_bf16) Sc->qsa_n_uniq = n_u;
+                                    if (Sc->qsa_kv_bf16) Sc->qsa_n_uniq = n_u;
                                 }
                             }
                         }
@@ -4949,15 +4994,13 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                             }
                             if (n_u > 0 && n_u <= 8192) {
                                 if (Sc->qsa_uniq_cap < n_u) {
-                                    free(Sc->qsa_k_bf16);
-                                    free(Sc->qsa_v_bf16);
+                                    free(Sc->qsa_kv_bf16);
                                     int cap = n_u < 512 ? 512 : n_u + 128;
-                                    size_t bytes = (size_t)KV * cap * ATT_T * hd * sizeof(uint16_t);
-                                    Sc->qsa_k_bf16 = malloc(bytes);
-                                    Sc->qsa_v_bf16 = malloc(bytes);
-                                    Sc->qsa_uniq_cap = (Sc->qsa_k_bf16 && Sc->qsa_v_bf16) ? cap : 0;
+                                    size_t bytes = (size_t)KV * cap * ATT_T * 2 * hd * sizeof(uint16_t);
+                                    Sc->qsa_kv_bf16 = malloc(bytes);
+                                    Sc->qsa_uniq_cap = Sc->qsa_kv_bf16 ? cap : 0;
                                 }
-                                if (Sc->qsa_k_bf16 && Sc->qsa_v_bf16) Sc->qsa_n_uniq = n_u;
+                                if (Sc->qsa_kv_bf16) Sc->qsa_n_uniq = n_u;
                             }
                         }
                     }
@@ -5162,14 +5205,15 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                 // Both run identical sequential vdpbf16ps math across nb==1, nb==4, nb==2048 -> 100% plain == MTP parity!
                 const int n_uniq = Sc->qsa_n_uniq;
                 const int pool_mode = Sc->qsa_pool_mode;
-                const size_t slot_elems = pool_mode ? (size_t)4 * hd : (size_t)ATT_T * hd;
+                const size_t n_pools_g = pool_mode ? (size_t)n_uniq : (size_t)n_uniq * 4;
+                const size_t pool_elems = (size_t)8 * hd; // 4KB per kpool=4 pool at hd=256: [K(4*hd u16), V(4*hd u16)]
                 if (pool_mode) {
                     PH_BEGIN(KV * n_uniq, 1)
                     for (int it = lo; it < hi; it++) {
                         int g = it / n_uniq, ui = it % n_uniq;
                         int pid = Sc->qsa_tile_list[ui];
-                        uint16_t *kd = Sc->qsa_k_bf16 + ((size_t)g * n_uniq + ui) * slot_elems;
-                        uint16_t *vd = Sc->qsa_v_bf16 + ((size_t)g * n_uniq + ui) * slot_elems;
+                        uint16_t *kd = Sc->qsa_kv_bf16 + ((size_t)g * n_pools_g + ui) * pool_elems;
+                        uint16_t *vd = kd + (size_t)4 * hd;
                         q4e_kv_pool4_to_bf16(s, hd, KV, loff, g, pid, kd, vd);
                     }
                     PH_END_NOEPI
@@ -5179,41 +5223,47 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                     const int hd2_ = hd >> 1;
                     PH_BEGIN(KV * n_uniq, 1)
                     uint16_t kt_tmp[ATT_T * 256] __attribute__((aligned(64)));
+                    uint16_t vt_tmp[ATT_T * 256] __attribute__((aligned(64)));
                     for (int it = lo; it < hi; it++) {
                         int g = it / n_uniq, ui = it % n_uniq;
                         int t = Sc->qsa_tile_list[ui];
                         int blk = t / att_pt, u = t % att_pt;
-                        uint16_t *kd = Sc->qsa_k_bf16 + ((size_t)g * n_uniq + ui) * ts;
-                        uint16_t *vd = Sc->qsa_v_bf16 + ((size_t)g * n_uniq + ui) * ts;
                         size_t o0 = kv_tile(0, g, KV, hd);
                         if (kv_quant(s->kvt)) {
                             size_t tk = kv_tile_bytes(s->kvt, hd, 0), tv = kv_tile_bytes(s->kvt, hd, 1);
                             size_t bsk = (size_t)KV * att_pt * tk, bsv = (size_t)KV * att_pt * tv;
                             const uint8_t *kq = (const uint8_t *)s->key_cache + seq_kvb(s, loff + o0, 0) + (size_t)blk * bsk + (size_t)u * tk;
                             const uint8_t *vq = (const uint8_t *)s->value_cache + seq_kvb(s, loff + o0, 1) + (size_t)blk * bsv + (size_t)u * tv;
-                            att512_q_dot(s->kvt, kt_tmp, vd, kq, vq, 1, 0, 0, hd);
+                            att512_q_dot(s->kvt, kt_tmp, vt_tmp, kq, vq, 1, 0, 0, hd);
                         } else if (s->kvt == KV_F16) {
                             size_t bs = (size_t)KV * ATT_P * hd;
                             const uint16_t *kt = (const uint16_t *)((const char *)s->key_cache + seq_kvb(s, loff + o0, 0)) + (size_t)blk * bs + (size_t)u * ts;
                             const uint16_t *vt = (const uint16_t *)((const char *)s->value_cache + seq_kvb(s, loff + o0, 1)) + (size_t)blk * bs + (size_t)u * ts;
-                            att512_dot_conv(kt_tmp, vd, kt, vt, 1, 0, hd);
+                            att512_dot_conv(kt_tmp, vt_tmp, kt, vt, 1, 0, hd);
                         } else {
                             size_t bs = (size_t)KV * ATT_P * hd;
                             const uint16_t *kt = (const uint16_t *)((const char *)s->key_cache + seq_kvb(s, loff + o0, 0)) + (size_t)blk * bs + (size_t)u * ts;
                             const uint16_t *vt = (const uint16_t *)((const char *)s->value_cache + seq_kvb(s, loff + o0, 1)) + (size_t)blk * bs + (size_t)u * ts;
                             memcpy(kt_tmp, kt, ts * sizeof(uint16_t));
-                            memcpy(vd, vt, ts * sizeof(uint16_t));
+                            memcpy(vt_tmp, vt, ts * sizeof(uint16_t));
                         }
                         const uint32_t *ks = (const uint32_t *)kt_tmp;
-                        uint32_t *kd32 = (uint32_t *)kd;
-                        const size_t qs = (size_t)hd2_ * 4;
+                        const uint32_t *vs = (const uint32_t *)vt_tmp;
+                        uint32_t *q0 = (uint32_t *)(Sc->qsa_kv_bf16 + ((size_t)g * n_pools_g + (size_t)ui * 4 + 0) * pool_elems);
+                        uint32_t *q1 = q0 + (size_t)4 * hd;
+                        uint32_t *q2 = q1 + (size_t)4 * hd;
+                        uint32_t *q3 = q2 + (size_t)4 * hd;
                         for (int p = 0; p < hd2_; p++) {
                             const uint32_t *sp = ks + (size_t)p * 16;
-                            _mm_storeu_si128((__m128i *)(kd32 + (size_t)0 * qs + (size_t)p * 4), _mm_loadu_si128((const __m128i *)(sp + 0)));
-                            _mm_storeu_si128((__m128i *)(kd32 + (size_t)1 * qs + (size_t)p * 4), _mm_loadu_si128((const __m128i *)(sp + 4)));
-                            _mm_storeu_si128((__m128i *)(kd32 + (size_t)2 * qs + (size_t)p * 4), _mm_loadu_si128((const __m128i *)(sp + 8)));
-                            _mm_storeu_si128((__m128i *)(kd32 + (size_t)3 * qs + (size_t)p * 4), _mm_loadu_si128((const __m128i *)(sp + 12)));
+                            _mm_storeu_si128((__m128i *)(q0 + (size_t)p * 4), _mm_loadu_si128((const __m128i *)(sp + 0)));
+                            _mm_storeu_si128((__m128i *)(q1 + (size_t)p * 4), _mm_loadu_si128((const __m128i *)(sp + 4)));
+                            _mm_storeu_si128((__m128i *)(q2 + (size_t)p * 4), _mm_loadu_si128((const __m128i *)(sp + 8)));
+                            _mm_storeu_si128((__m128i *)(q3 + (size_t)p * 4), _mm_loadu_si128((const __m128i *)(sp + 12)));
                         }
+                        memcpy(q0 + (size_t)2 * hd, vs + (size_t)0 * hd, (size_t)2 * hd * sizeof(uint32_t));
+                        memcpy(q1 + (size_t)2 * hd, vs + (size_t)2 * hd, (size_t)2 * hd * sizeof(uint32_t));
+                        memcpy(q2 + (size_t)2 * hd, vs + (size_t)4 * hd, (size_t)2 * hd * sizeof(uint32_t));
+                        memcpy(q3 + (size_t)2 * hd, vs + (size_t)6 * hd, (size_t)2 * hd * sizeof(uint32_t));
                     }
                     PH_END_NOEPI
                 }
@@ -5224,7 +5274,6 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                     const int n_sp = 8;
                     const int kv_mul_ = m->kv_mul;
                     const int max_sel_stride = max_full_pools + 4;
-                    const int sq_zero[4] = {0, 0, 0, 0};
                     PH_BEGIN(nb * KV * n_sp, 1)
                     const float scale = m->att_scale;
                     const int *tmap = Sc->qsa_tile_map;
@@ -5246,8 +5295,7 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                             }
                             continue;
                         }
-                        const uint16_t *kt_g = Sc->qsa_k_bf16 + (size_t)g * n_uniq * slot_elems;
-                        const uint16_t *vt_g = Sc->qsa_v_bf16 + (size_t)g * n_uniq * slot_elems;
+                        const uint16_t *kv_g = Sc->qsa_kv_bf16 + (size_t)g * n_pools_g * pool_elems;
                         for (int hi_ = 0; hi_ < kv_mul_; hi_++) {
                             const float *qh_raw = Sc->q_full + (size_t)b * Sc->q_dim + (size_t)(h0 + hi_) * 2 * hd;
                             float qd[256];
@@ -5270,42 +5318,50 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                             int nfull_p = (pos + 1) / 4;
                             int p_i = 0;
                             for (; p_i + 4 <= nfull_p; p_i += 4) {
-                                int tu[4] = { tmap[p_i + 0], tmap[p_i + 1], tmap[p_i + 2], tmap[p_i + 3] };
-                                if (kv_mul_ == 8) q4e_qsa_bf16_block16_lin(qp4, hd, slot_elems, kt_g, vt_g, tu, sq_zero, scale, acc_buf, m_buf, l_buf);
-                                else q4e_qsa_bf16_block16(qp, kv_mul_, hd, slot_elems, kt_g, vt_g, tu, sq_zero, 16, scale, acc_buf, m_buf, l_buf);
+                                int pu[4] = { tmap[p_i + 0], tmap[p_i + 1], tmap[p_i + 2], tmap[p_i + 3] };
+                                int pnx[4] = {
+                                    p_i + 4 < nfull_p ? tmap[p_i + 4] : pu[0],
+                                    p_i + 5 < nfull_p ? tmap[p_i + 5] : pu[1], pu[2], pu[3]
+                                };
+                                if (kv_mul_ == 8) q4e_qsa_bf16_block16_lin(qp4, hd, kv_g, pu, pnx, scale, acc_buf, m_buf, l_buf);
+                                else q4e_qsa_bf16_block16(qp, kv_mul_, hd, kv_g, pu, 16, scale, acc_buf, m_buf, l_buf);
                             }
                             if (p_i < nfull_p) {
                                 int rem_p = nfull_p - p_i;
-                                int tu[4] = { tmap[p_i], tmap[p_i], tmap[p_i], tmap[p_i] };
-                                for (int r = 1; r < rem_p; r++) tu[r] = tmap[p_i + r];
-                                q4e_qsa_bf16_block16(qp, kv_mul_, hd, slot_elems, kt_g, vt_g, tu, sq_zero, rem_p * 4, scale, acc_buf, m_buf, l_buf);
+                                int pu[4] = { tmap[p_i], tmap[p_i], tmap[p_i], tmap[p_i] };
+                                for (int r = 1; r < rem_p; r++) pu[r] = tmap[p_i + r];
+                                q4e_qsa_bf16_block16(qp, kv_mul_, hd, kv_g, pu, rem_p * 4, scale, acc_buf, m_buf, l_buf);
                             }
                             int rem_k = (pos + 1) & 3;
                             if (rem_k > 0) {
                                 int ui = tmap[nfull_p];
-                                int tu[4] = {ui, ui, ui, ui};
-                                q4e_qsa_bf16_block16(qp, kv_mul_, hd, slot_elems, kt_g, vt_g, tu, sq_zero, rem_k, scale, acc_buf, m_buf, l_buf);
+                                int pu[4] = {ui, ui, ui, ui};
+                                q4e_qsa_bf16_block16(qp, kv_mul_, hd, kv_g, pu, rem_k, scale, acc_buf, m_buf, l_buf);
                             }
                         } else if (nsel < 32) {
                             const int *sel = Sc->qsa_sel + (size_t)b * max_sel_stride;
                             int m_i = 0;
                             for (; m_i + 4 <= nsel; m_i += 4) {
-                                int tu[4] = { tmap[sel[m_i + 0]], tmap[sel[m_i + 1]], tmap[sel[m_i + 2]], tmap[sel[m_i + 3]] };
-                                if (kv_mul_ == 8) q4e_qsa_bf16_block16_lin(qp4, hd, slot_elems, kt_g, vt_g, tu, sq_zero, scale, acc_buf, m_buf, l_buf);
-                                else q4e_qsa_bf16_block16(qp, kv_mul_, hd, slot_elems, kt_g, vt_g, tu, sq_zero, 16, scale, acc_buf, m_buf, l_buf);
+                                int pu[4] = { tmap[sel[m_i + 0]], tmap[sel[m_i + 1]], tmap[sel[m_i + 2]], tmap[sel[m_i + 3]] };
+                                int pnx[4] = {
+                                    m_i + 4 < nsel ? tmap[sel[m_i + 4]] : pu[0],
+                                    m_i + 5 < nsel ? tmap[sel[m_i + 5]] : pu[1], pu[2], pu[3]
+                                };
+                                if (kv_mul_ == 8) q4e_qsa_bf16_block16_lin(qp4, hd, kv_g, pu, pnx, scale, acc_buf, m_buf, l_buf);
+                                else q4e_qsa_bf16_block16(qp, kv_mul_, hd, kv_g, pu, 16, scale, acc_buf, m_buf, l_buf);
                             }
                             if (m_i < nsel) {
                                 int rem_p = nsel - m_i;
-                                int tu[4] = { tmap[sel[m_i]], tmap[sel[m_i]], tmap[sel[m_i]], tmap[sel[m_i]] };
-                                for (int r = 1; r < rem_p; r++) tu[r] = tmap[sel[m_i + r]];
-                                q4e_qsa_bf16_block16(qp, kv_mul_, hd, slot_elems, kt_g, vt_g, tu, sq_zero, rem_p * 4, scale, acc_buf, m_buf, l_buf);
+                                int pu[4] = { tmap[sel[m_i]], tmap[sel[m_i]], tmap[sel[m_i]], tmap[sel[m_i]] };
+                                for (int r = 1; r < rem_p; r++) pu[r] = tmap[sel[m_i + r]];
+                                q4e_qsa_bf16_block16(qp, kv_mul_, hd, kv_g, pu, rem_p * 4, scale, acc_buf, m_buf, l_buf);
                             }
                             int tail_start = ((pos + 1) / 4) * 4;
                             int tail_n = pos + 1 - tail_start;
                             if (tail_n > 0) {
                                 int ui = tmap[tail_start >> 2];
-                                int tu[4] = {ui, ui, ui, ui};
-                                q4e_qsa_bf16_block16(qp, kv_mul_, hd, slot_elems, kt_g, vt_g, tu, sq_zero, tail_n, scale, acc_buf, m_buf, l_buf);
+                                int pu[4] = {ui, ui, ui, ui};
+                                q4e_qsa_bf16_block16(qp, kv_mul_, hd, kv_g, pu, tail_n, scale, acc_buf, m_buf, l_buf);
                             }
                         } else {
                             const int *sel = Sc->qsa_sel + (size_t)b * max_sel_stride;
@@ -5313,24 +5369,28 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                             int q0_ = (sp * n_q4) / n_sp, q1_ = ((sp + 1) * n_q4) / n_sp;
                             for (int qi = q0_; qi < q1_; qi++) {
                                 int m_i = qi * 4;
-                                int tu[4] = { tmap[sel[m_i + 0]], tmap[sel[m_i + 1]], tmap[sel[m_i + 2]], tmap[sel[m_i + 3]] };
-                                if (kv_mul_ == 8) q4e_qsa_bf16_block16_lin(qp4, hd, slot_elems, kt_g, vt_g, tu, sq_zero, scale, acc_buf, m_buf, l_buf);
-                                else q4e_qsa_bf16_block16(qp, kv_mul_, hd, slot_elems, kt_g, vt_g, tu, sq_zero, 16, scale, acc_buf, m_buf, l_buf);
+                                int pu[4] = { tmap[sel[m_i + 0]], tmap[sel[m_i + 1]], tmap[sel[m_i + 2]], tmap[sel[m_i + 3]] };
+                                int pnx[4] = {
+                                    qi + 1 < q1_ ? tmap[sel[m_i + 4]] : pu[0],
+                                    qi + 1 < q1_ ? tmap[sel[m_i + 5]] : pu[1], pu[2], pu[3]
+                                };
+                                if (kv_mul_ == 8) q4e_qsa_bf16_block16_lin(qp4, hd, kv_g, pu, pnx, scale, acc_buf, m_buf, l_buf);
+                                else q4e_qsa_bf16_block16(qp, kv_mul_, hd, kv_g, pu, 16, scale, acc_buf, m_buf, l_buf);
                             }
                             if (sp == n_sp - 1) {
                                 int m_i = n_q4 * 4;
                                 if (m_i < nsel) {
                                     int rem_p = nsel - m_i;
-                                    int tu[4] = { tmap[sel[m_i]], tmap[sel[m_i]], tmap[sel[m_i]], tmap[sel[m_i]] };
-                                    for (int r = 1; r < rem_p; r++) tu[r] = tmap[sel[m_i + r]];
-                                    q4e_qsa_bf16_block16(qp, kv_mul_, hd, slot_elems, kt_g, vt_g, tu, sq_zero, rem_p * 4, scale, acc_buf, m_buf, l_buf);
+                                    int pu[4] = { tmap[sel[m_i]], tmap[sel[m_i]], tmap[sel[m_i]], tmap[sel[m_i]] };
+                                    for (int r = 1; r < rem_p; r++) pu[r] = tmap[sel[m_i + r]];
+                                    q4e_qsa_bf16_block16(qp, kv_mul_, hd, kv_g, pu, rem_p * 4, scale, acc_buf, m_buf, l_buf);
                                 }
                                 int tail_start = ((pos + 1) / 4) * 4;
                                 int tail_n = pos + 1 - tail_start;
                                 if (tail_n > 0) {
                                     int ui = tmap[tail_start >> 2];
-                                    int tu[4] = {ui, ui, ui, ui};
-                                    q4e_qsa_bf16_block16(qp, kv_mul_, hd, slot_elems, kt_g, vt_g, tu, sq_zero, tail_n, scale, acc_buf, m_buf, l_buf);
+                                    int pu[4] = {ui, ui, ui, ui};
+                                    q4e_qsa_bf16_block16(qp, kv_mul_, hd, kv_g, pu, tail_n, scale, acc_buf, m_buf, l_buf);
                                 }
                             }
                         }
@@ -5395,8 +5455,7 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                     int g = rem_g / h_grp, hg = rem_g % h_grp;
                     int pos = pos0 + b;
                     int h0 = g * kv_mul_ + hg * hm;
-                    const uint16_t *kt_g = Sc->qsa_k_bf16 + (size_t)g * n_uniq * slot_elems;
-                    const uint16_t *vt_g = Sc->qsa_v_bf16 + (size_t)g * n_uniq * slot_elems;
+                    const uint16_t *kv_g = Sc->qsa_kv_bf16 + (size_t)g * n_pools_g * pool_elems;
                     for (int hi_ = 0; hi_ < hm; hi_++) {
                         const float *qh_raw = Sc->q_full + (size_t)b * Sc->q_dim + (size_t)(h0 + hi_) * 2 * hd;
                         float qd[256];
@@ -5416,42 +5475,46 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                     }
                     if (hm == 8) q4e_qsa_prep_qp4(qp, hd, qp4);
                     int nsel = Sc->qsa_nsel[b];
-                    const int sq_zero[4] = {0, 0, 0, 0};
                     if (nsel == 0) {
                         if (pool_mode) {
                             int nfull_p = (pos + 1) / 4;
                             int p_i = 0;
                             for (; p_i + 4 <= nfull_p; p_i += 4) {
-                                int tu[4] = { tmap[p_i + 0], tmap[p_i + 1], tmap[p_i + 2], tmap[p_i + 3] };
-                                if (hm == 8) q4e_qsa_bf16_block16_lin(qp4, hd, slot_elems, kt_g, vt_g, tu, sq_zero, scale, acc_buf, m_buf, l_buf);
-                                else q4e_qsa_bf16_block16(qp, hm, hd, slot_elems, kt_g, vt_g, tu, sq_zero, 16, scale, acc_buf, m_buf, l_buf);
+                                int pu[4] = { tmap[p_i + 0], tmap[p_i + 1], tmap[p_i + 2], tmap[p_i + 3] };
+                                int pnx[4] = {
+                                    p_i + 4 < nfull_p ? tmap[p_i + 4] : pu[0],
+                                    p_i + 5 < nfull_p ? tmap[p_i + 5] : pu[1], pu[2], pu[3]
+                                };
+                                if (hm == 8) q4e_qsa_bf16_block16_lin(qp4, hd, kv_g, pu, pnx, scale, acc_buf, m_buf, l_buf);
+                                else q4e_qsa_bf16_block16(qp, hm, hd, kv_g, pu, 16, scale, acc_buf, m_buf, l_buf);
                             }
                             if (p_i < nfull_p) {
                                 int rem_p = nfull_p - p_i;
-                                int tu[4] = { tmap[p_i], tmap[p_i], tmap[p_i], tmap[p_i] };
-                                for (int r = 1; r < rem_p; r++) tu[r] = tmap[p_i + r];
-                                q4e_qsa_bf16_block16(qp, hm, hd, slot_elems, kt_g, vt_g, tu, sq_zero, rem_p * 4, scale, acc_buf, m_buf, l_buf);
+                                int pu[4] = { tmap[p_i], tmap[p_i], tmap[p_i], tmap[p_i] };
+                                for (int r = 1; r < rem_p; r++) pu[r] = tmap[p_i + r];
+                                q4e_qsa_bf16_block16(qp, hm, hd, kv_g, pu, rem_p * 4, scale, acc_buf, m_buf, l_buf);
                             }
                             int rem_k = (pos + 1) & 3;
                             if (rem_k > 0) {
                                 int ui = tmap[nfull_p];
-                                int tu[4] = {ui, ui, ui, ui};
-                                q4e_qsa_bf16_block16(qp, hm, hd, slot_elems, kt_g, vt_g, tu, sq_zero, rem_k, scale, acc_buf, m_buf, l_buf);
+                                int pu[4] = {ui, ui, ui, ui};
+                                q4e_qsa_bf16_block16(qp, hm, hd, kv_g, pu, rem_k, scale, acc_buf, m_buf, l_buf);
                             }
                         } else {
                             int nfull_t = (pos + 1) / ATT_T;
-                            const int sq_full[4] = {0, 1, 2, 3};
                             for (int t = 0; t < nfull_t; t++) {
-                                int ui = tmap[t];
-                                int tu[4] = {ui, ui, ui, ui};
-                                if (hm == 8) q4e_qsa_bf16_block16_lin(qp4, hd, slot_elems, kt_g, vt_g, tu, sq_full, scale, acc_buf, m_buf, l_buf);
-                                else q4e_qsa_bf16_block16(qp, hm, hd, slot_elems, kt_g, vt_g, tu, sq_full, 16, scale, acc_buf, m_buf, l_buf);
+                                int b4 = tmap[t] << 2;
+                                int pu[4] = { b4, b4 + 1, b4 + 2, b4 + 3 };
+                                int b4n = (t + 1 < nfull_t) ? (tmap[t + 1] << 2) : b4;
+                                int pnx[4] = { b4n, b4n + 1, b4n + 2, b4n + 3 };
+                                if (hm == 8) q4e_qsa_bf16_block16_lin(qp4, hd, kv_g, pu, pnx, scale, acc_buf, m_buf, l_buf);
+                                else q4e_qsa_bf16_block16(qp, hm, hd, kv_g, pu, 16, scale, acc_buf, m_buf, l_buf);
                             }
                             int rem = (pos + 1) - nfull_t * ATT_T;
                             if (rem > 0) {
-                                int ui = tmap[nfull_t];
-                                int tu[4] = {ui, ui, ui, ui};
-                                q4e_qsa_bf16_block16(qp, hm, hd, slot_elems, kt_g, vt_g, tu, sq_full, rem, scale, acc_buf, m_buf, l_buf);
+                                int b4 = tmap[nfull_t] << 2;
+                                int pu[4] = { b4, b4 + 1, b4 + 2, b4 + 3 };
+                                q4e_qsa_bf16_block16(qp, hm, hd, kv_g, pu, rem, scale, acc_buf, m_buf, l_buf);
                             }
                         }
                     } else {
@@ -5459,51 +5522,63 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                         int m_i = 0;
                         if (pool_mode) {
                             for (; m_i + 4 <= nsel; m_i += 4) {
-                                int tu[4] = { tmap[sel[m_i + 0]], tmap[sel[m_i + 1]], tmap[sel[m_i + 2]], tmap[sel[m_i + 3]] };
-                                if (hm == 8) q4e_qsa_bf16_block16_lin(qp4, hd, slot_elems, kt_g, vt_g, tu, sq_zero, scale, acc_buf, m_buf, l_buf);
-                                else q4e_qsa_bf16_block16(qp, hm, hd, slot_elems, kt_g, vt_g, tu, sq_zero, 16, scale, acc_buf, m_buf, l_buf);
+                                int pu[4] = { tmap[sel[m_i + 0]], tmap[sel[m_i + 1]], tmap[sel[m_i + 2]], tmap[sel[m_i + 3]] };
+                                int pnx[4] = {
+                                    m_i + 4 < nsel ? tmap[sel[m_i + 4]] : pu[0],
+                                    m_i + 5 < nsel ? tmap[sel[m_i + 5]] : pu[1], pu[2], pu[3]
+                                };
+                                if (hm == 8) q4e_qsa_bf16_block16_lin(qp4, hd, kv_g, pu, pnx, scale, acc_buf, m_buf, l_buf);
+                                else q4e_qsa_bf16_block16(qp, hm, hd, kv_g, pu, 16, scale, acc_buf, m_buf, l_buf);
                             }
                             if (m_i < nsel) {
                                 int rem_p = nsel - m_i;
-                                int tu[4] = { tmap[sel[m_i]], tmap[sel[m_i]], tmap[sel[m_i]], tmap[sel[m_i]] };
-                                for (int r = 1; r < rem_p; r++) tu[r] = tmap[sel[m_i + r]];
-                                q4e_qsa_bf16_block16(qp, hm, hd, slot_elems, kt_g, vt_g, tu, sq_zero, rem_p * 4, scale, acc_buf, m_buf, l_buf);
+                                int pu[4] = { tmap[sel[m_i]], tmap[sel[m_i]], tmap[sel[m_i]], tmap[sel[m_i]] };
+                                for (int r = 1; r < rem_p; r++) pu[r] = tmap[sel[m_i + r]];
+                                q4e_qsa_bf16_block16(qp, hm, hd, kv_g, pu, rem_p * 4, scale, acc_buf, m_buf, l_buf);
                             }
                             int tail_start = ((pos + 1) / 4) * 4;
                             int tail_n = pos + 1 - tail_start;
                             if (tail_n > 0) {
                                 int ui = tmap[tail_start >> 2];
-                                int tu[4] = {ui, ui, ui, ui};
-                                q4e_qsa_bf16_block16(qp, hm, hd, slot_elems, kt_g, vt_g, tu, sq_zero, tail_n, scale, acc_buf, m_buf, l_buf);
+                                int pu[4] = {ui, ui, ui, ui};
+                                q4e_qsa_bf16_block16(qp, hm, hd, kv_g, pu, tail_n, scale, acc_buf, m_buf, l_buf);
                             }
                         } else {
                             for (; m_i + 4 <= nsel; m_i += 4) {
                                 int p0 = sel[m_i + 0], p1 = sel[m_i + 1], p2 = sel[m_i + 2], p3 = sel[m_i + 3];
-                                int tu[4] = { tmap[p0 >> 2], tmap[p1 >> 2], tmap[p2 >> 2], tmap[p3 >> 2] };
-                                int sq[4] = { p0 & 3, p1 & 3, p2 & 3, p3 & 3 };
-                                if (hm == 8) q4e_qsa_bf16_block16_lin(qp4, hd, slot_elems, kt_g, vt_g, tu, sq, scale, acc_buf, m_buf, l_buf);
-                                else q4e_qsa_bf16_block16(qp, hm, hd, slot_elems, kt_g, vt_g, tu, sq, 16, scale, acc_buf, m_buf, l_buf);
+                                int pu[4] = {
+                                    (tmap[p0 >> 2] << 2) | (p0 & 3), (tmap[p1 >> 2] << 2) | (p1 & 3),
+                                    (tmap[p2 >> 2] << 2) | (p2 & 3), (tmap[p3 >> 2] << 2) | (p3 & 3)
+                                };
+                                int pnx[4];
+                                if (m_i + 6 <= nsel) {
+                                    int n0 = sel[m_i + 4], n1 = sel[m_i + 5];
+                                    pnx[0] = (tmap[n0 >> 2] << 2) | (n0 & 3);
+                                    pnx[1] = (tmap[n1 >> 2] << 2) | (n1 & 3);
+                                    pnx[2] = pu[2]; pnx[3] = pu[3];
+                                } else {
+                                    pnx[0] = pu[0]; pnx[1] = pu[1]; pnx[2] = pu[2]; pnx[3] = pu[3];
+                                }
+                                if (hm == 8) q4e_qsa_bf16_block16_lin(qp4, hd, kv_g, pu, pnx, scale, acc_buf, m_buf, l_buf);
+                                else q4e_qsa_bf16_block16(qp, hm, hd, kv_g, pu, 16, scale, acc_buf, m_buf, l_buf);
                             }
                             if (m_i < nsel) {
                                 int rem_p = nsel - m_i;
                                 int p0 = sel[m_i];
-                                int tu[4] = { tmap[p0 >> 2], tmap[p0 >> 2], tmap[p0 >> 2], tmap[p0 >> 2] };
-                                int sq[4] = { p0 & 3, p0 & 3, p0 & 3, p0 & 3 };
+                                int pu0 = (tmap[p0 >> 2] << 2) | (p0 & 3);
+                                int pu[4] = { pu0, pu0, pu0, pu0 };
                                 for (int r = 1; r < rem_p; r++) {
                                     int pr = sel[m_i + r];
-                                    tu[r] = tmap[pr >> 2];
-                                    sq[r] = pr & 3;
+                                    pu[r] = (tmap[pr >> 2] << 2) | (pr & 3);
                                 }
-                                q4e_qsa_bf16_block16(qp, hm, hd, slot_elems, kt_g, vt_g, tu, sq, rem_p * 4, scale, acc_buf, m_buf, l_buf);
+                                q4e_qsa_bf16_block16(qp, hm, hd, kv_g, pu, rem_p * 4, scale, acc_buf, m_buf, l_buf);
                             }
                             int tail_start = ((pos + 1) / 4) * 4;
                             int tail_n = pos + 1 - tail_start;
                             if (tail_n > 0) {
-                                int ui = tmap[tail_start >> 4];
-                                int st_q = (tail_start >> 2) & 3;
-                                int tu[4] = {ui, ui, ui, ui};
-                                int sq[4] = {st_q, st_q, st_q, st_q};
-                                q4e_qsa_bf16_block16(qp, hm, hd, slot_elems, kt_g, vt_g, tu, sq, tail_n, scale, acc_buf, m_buf, l_buf);
+                                int pu0 = (tmap[tail_start >> 4] << 2) | ((tail_start >> 2) & 3);
+                                int pu[4] = { pu0, pu0, pu0, pu0 };
+                                q4e_qsa_bf16_block16(qp, hm, hd, kv_g, pu, tail_n, scale, acc_buf, m_buf, l_buf);
                             }
                         }
                     }
@@ -6480,6 +6555,95 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
             const float *rp = (const float *)L->router.p;
 #if defined(__AVX512F__) && !defined(GWENEDEG_GENERIC)
             if ((D & 15) == 0) {
+                if (nb >= 6 && (D & 255) == 0 && (i1 - i0) <= 32) {
+                    // L1d K-tiled (d0 += 256) FP32 Router GEMM + 4-way vectorized transpose-reduce:
+                    // keeps r0..r3 (4 KiB) + x0..x5 (6 KiB) 100% L1d-hot across prefill!
+                    const int ne = i1 - i0;
+                    float pacc[48 * 32] __attribute__((aligned(64)));
+                    for (int b0 = 0; b0 < nb; b0 += 48) {
+                        int b1 = b0 + 48 < nb ? b0 + 48 : nb;
+                        int bn = b1 - b0;
+                        memset(pacc, 0, (size_t)bn * 32 * sizeof(float));
+                        for (int d0 = 0; d0 < D; d0 += 256) {
+                            int eo = 0;
+                            for (; eo + 4 <= ne; eo += 4) {
+                                const float *r0 = rp + (size_t)(i0 + eo + 0) * D + d0;
+                                const float *r1 = rp + (size_t)(i0 + eo + 1) * D + d0;
+                                const float *r2 = rp + (size_t)(i0 + eo + 2) * D + d0;
+                                const float *r3 = rp + (size_t)(i0 + eo + 3) * D + d0;
+                                int b = 0;
+                                for (; b + 6 <= bn; b += 6) {
+                                    const float *x0 = Sc->cur + (size_t)(b0 + b + 0) * D + d0;
+                                    const float *x1 = Sc->cur + (size_t)(b0 + b + 1) * D + d0;
+                                    const float *x2 = Sc->cur + (size_t)(b0 + b + 2) * D + d0;
+                                    const float *x3 = Sc->cur + (size_t)(b0 + b + 3) * D + d0;
+                                    const float *x4 = Sc->cur + (size_t)(b0 + b + 4) * D + d0;
+                                    const float *x5 = Sc->cur + (size_t)(b0 + b + 5) * D + d0;
+                                    __m512 a00 = _mm512_setzero_ps(), a01 = _mm512_setzero_ps(), a02 = _mm512_setzero_ps();
+                                    __m512 a03 = _mm512_setzero_ps(), a04 = _mm512_setzero_ps(), a05 = _mm512_setzero_ps();
+                                    __m512 a10 = _mm512_setzero_ps(), a11 = _mm512_setzero_ps(), a12 = _mm512_setzero_ps();
+                                    __m512 a13 = _mm512_setzero_ps(), a14 = _mm512_setzero_ps(), a15 = _mm512_setzero_ps();
+                                    __m512 a20 = _mm512_setzero_ps(), a21 = _mm512_setzero_ps(), a22 = _mm512_setzero_ps();
+                                    __m512 a23 = _mm512_setzero_ps(), a24 = _mm512_setzero_ps(), a25 = _mm512_setzero_ps();
+                                    __m512 a30 = _mm512_setzero_ps(), a31 = _mm512_setzero_ps(), a32 = _mm512_setzero_ps();
+                                    __m512 a33 = _mm512_setzero_ps(), a34 = _mm512_setzero_ps(), a35 = _mm512_setzero_ps();
+                                    for (int d = 0; d < 256; d += 16) {
+                                        __m512 w0 = _mm512_loadu_ps(r0 + d);
+                                        __m512 w1 = _mm512_loadu_ps(r1 + d);
+                                        __m512 w2 = _mm512_loadu_ps(r2 + d);
+                                        __m512 w3 = _mm512_loadu_ps(r3 + d);
+                                        __m512 vx;
+                                        vx = _mm512_loadu_ps(x0 + d); a00 = _mm512_fmadd_ps(w0, vx, a00); a10 = _mm512_fmadd_ps(w1, vx, a10); a20 = _mm512_fmadd_ps(w2, vx, a20); a30 = _mm512_fmadd_ps(w3, vx, a30);
+                                        vx = _mm512_loadu_ps(x1 + d); a01 = _mm512_fmadd_ps(w0, vx, a01); a11 = _mm512_fmadd_ps(w1, vx, a11); a21 = _mm512_fmadd_ps(w2, vx, a21); a31 = _mm512_fmadd_ps(w3, vx, a31);
+                                        vx = _mm512_loadu_ps(x2 + d); a02 = _mm512_fmadd_ps(w0, vx, a02); a12 = _mm512_fmadd_ps(w1, vx, a12); a22 = _mm512_fmadd_ps(w2, vx, a22); a32 = _mm512_fmadd_ps(w3, vx, a32);
+                                        vx = _mm512_loadu_ps(x3 + d); a03 = _mm512_fmadd_ps(w0, vx, a03); a13 = _mm512_fmadd_ps(w1, vx, a13); a23 = _mm512_fmadd_ps(w2, vx, a23); a33 = _mm512_fmadd_ps(w3, vx, a33);
+                                        vx = _mm512_loadu_ps(x4 + d); a04 = _mm512_fmadd_ps(w0, vx, a04); a14 = _mm512_fmadd_ps(w1, vx, a14); a24 = _mm512_fmadd_ps(w2, vx, a24); a34 = _mm512_fmadd_ps(w3, vx, a34);
+                                        vx = _mm512_loadu_ps(x5 + d); a05 = _mm512_fmadd_ps(w0, vx, a05); a15 = _mm512_fmadd_ps(w1, vx, a15); a25 = _mm512_fmadd_ps(w2, vx, a25); a35 = _mm512_fmadd_ps(w3, vx, a35);
+                                    }
+                                    #define Q4E_RT_ADD4(dst, v0, v1, v2, v3) do { \
+                                        __m256 _b0 = _mm256_add_ps(_mm512_castps512_ps256(v0), _mm512_extractf32x8_ps(v0, 1)); \
+                                        __m256 _b1 = _mm256_add_ps(_mm512_castps512_ps256(v1), _mm512_extractf32x8_ps(v1, 1)); \
+                                        __m256 _b2 = _mm256_add_ps(_mm512_castps512_ps256(v2), _mm512_extractf32x8_ps(v2, 1)); \
+                                        __m256 _b3 = _mm256_add_ps(_mm512_castps512_ps256(v3), _mm512_extractf32x8_ps(v3, 1)); \
+                                        __m128 _c0 = _mm_add_ps(_mm256_castps256_ps128(_b0), _mm256_extractf128_ps(_b0, 1)); \
+                                        __m128 _c1 = _mm_add_ps(_mm256_castps256_ps128(_b1), _mm256_extractf128_ps(_b1, 1)); \
+                                        __m128 _c2 = _mm_add_ps(_mm256_castps256_ps128(_b2), _mm256_extractf128_ps(_b2, 1)); \
+                                        __m128 _c3 = _mm_add_ps(_mm256_castps256_ps128(_b3), _mm256_extractf128_ps(_b3, 1)); \
+                                        _MM_TRANSPOSE4_PS(_c0, _c1, _c2, _c3); \
+                                        __m128 _s = _mm_add_ps(_mm_add_ps(_c0, _c2), _mm_add_ps(_c1, _c3)); \
+                                        _mm_storeu_ps((dst), _mm_add_ps(_mm_loadu_ps(dst), _s)); \
+                                    } while (0)
+                                    Q4E_RT_ADD4(pacc + (size_t)(b + 0) * 32 + eo, a00, a10, a20, a30);
+                                    Q4E_RT_ADD4(pacc + (size_t)(b + 1) * 32 + eo, a01, a11, a21, a31);
+                                    Q4E_RT_ADD4(pacc + (size_t)(b + 2) * 32 + eo, a02, a12, a22, a32);
+                                    Q4E_RT_ADD4(pacc + (size_t)(b + 3) * 32 + eo, a03, a13, a23, a33);
+                                    Q4E_RT_ADD4(pacc + (size_t)(b + 4) * 32 + eo, a04, a14, a24, a34);
+                                    Q4E_RT_ADD4(pacc + (size_t)(b + 5) * 32 + eo, a05, a15, a25, a35);
+                                }
+                                for (; b < bn; b++) {
+                                    const float *xb = Sc->cur + (size_t)(b0 + b) * D + d0;
+                                    __m512 a0 = _mm512_setzero_ps(), a1 = _mm512_setzero_ps(), a2 = _mm512_setzero_ps(), a3 = _mm512_setzero_ps();
+                                    for (int d = 0; d < 256; d += 16) {
+                                        __m512 vx = _mm512_loadu_ps(xb + d);
+                                        a0 = _mm512_fmadd_ps(_mm512_loadu_ps(r0 + d), vx, a0);
+                                        a1 = _mm512_fmadd_ps(_mm512_loadu_ps(r1 + d), vx, a1);
+                                        a2 = _mm512_fmadd_ps(_mm512_loadu_ps(r2 + d), vx, a2);
+                                        a3 = _mm512_fmadd_ps(_mm512_loadu_ps(r3 + d), vx, a3);
+                                    }
+                                    Q4E_RT_ADD4(pacc + (size_t)b * 32 + eo, a0, a1, a2, a3);
+                                }
+                                #undef Q4E_RT_ADD4
+                            }
+                            for (; eo < ne; eo++) {
+                                const float *re = rp + (size_t)(i0 + eo) * D + d0;
+                                for (int b = 0; b < bn; b++)
+                                    pacc[(size_t)b * 32 + eo] += rq_dot16(re, Sc->cur + (size_t)(b0 + b) * D + d0, 256);
+                            }
+                        }
+                        for (int b = 0; b < bn; b++)
+                            memcpy(Sc->router_lg + (size_t)(b0 + b) * E + i0, pacc + (size_t)b * 32, (size_t)ne * sizeof(float));
+                    }
+                } else {
                 for (int b0 = 0; b0 < nb; b0 += 48) {
                     int b1 = b0 + 48 < nb ? b0 + 48 : nb;
                     int e = i0;
@@ -6563,6 +6727,7 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                         for (int b = b0; b < b1; b++)
                             Sc->router_lg[(size_t)b * E + e] = rq_dot16(re, Sc->cur + (size_t)b * D, D);
                     }
+                }
                 }
             } else
 #elif defined(__AVX2__) && defined(__FMA__) && !defined(GWENEDEG_GENERIC)
@@ -6733,6 +6898,38 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                 int *ids = Sc->topk_id + (size_t)b * K_u;
                 float *ws = Sc->topk_w + (size_t)b * K_u;
                 float wsum = 0.0f;
+#if defined(__AVX512F__) && !defined(GWENEDEG_GENERIC)
+                if (E >= 16) {
+                    const __m512i vbase = _mm512_setr_epi32(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15);
+                    for (int k = 0; k < K_u; k++) {
+                        __m512 vmx = _mm512_loadu_ps(lg);
+                        __m512i vidx = vbase;
+                        int ee = 16;
+                        for (; ee + 16 <= E; ee += 16) {
+                            __m512 v = _mm512_loadu_ps(lg + ee);
+                            __mmask16 gt = _mm512_cmp_ps_mask(v, vmx, _CMP_GT_OQ);
+                            vmx = _mm512_mask_mov_ps(vmx, gt, v);
+                            vidx = _mm512_mask_mov_epi32(vidx, gt, _mm512_add_epi32(vbase, _mm512_set1_epi32(ee)));
+                        }
+                        float mv[16] __attribute__((aligned(64)));
+                        int mi[16] __attribute__((aligned(64)));
+                        _mm512_store_ps(mv, vmx);
+                        _mm512_store_si512((void *)mi, vidx);
+                        int best = mi[0];
+                        float bv = mv[0];
+                        for (int j = 1; j < 16; j++) {
+                            if (mv[j] > bv || (mv[j] == bv && mi[j] < best)) { bv = mv[j]; best = mi[j]; }
+                        }
+                        for (; ee < E; ee++) {
+                            if (lg[ee] > bv) { bv = lg[ee]; best = ee; }
+                        }
+                        ids[k] = best;
+                        ws[k] = bv;
+                        lg[best] = -1.0f;
+                        wsum += bv;
+                    }
+                } else
+#endif
                 for (int k = 0; k < K_u; k++) {
                     int best = 0;
                     float bv = lg[0];
@@ -7116,6 +7313,43 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                 // Scatter-accumulate in exact top-k slot order (deterministic, bit-identical to nb == 1!)
                 Q4E_PT(9); // moe_dn
                 PH_BEGIN(nb, 1)
+#if defined(__AVX512F__) && !defined(GWENEDEG_GENERIC)
+                if (K_u == 8 && (D & 15) == 0) {
+                    // 8-slot register-fused AVX-512 scatter: 9x less blk_out traffic + prefetch scattered moe_yout rows!
+                    for (int b = lo; b < hi; b++) {
+                        float *out = Sc->blk_out + (size_t)b * D;
+                        __m512 vsgw = _mm512_set1_ps(Sc->sh_gw[b]);
+                        const float *yp[8];
+                        __m512 vw[8];
+                        for (int slot = 0; slot < 8; slot++) {
+                            yp[slot] = Sc->moe_yout + (size_t)Sc->bs_to_grp[(size_t)b * 8 + slot] * D;
+                            vw[slot] = _mm512_set1_ps(Sc->topk_w[(size_t)b * 8 + slot]);
+                        }
+                        for (int i = 0; i < D; i += 16) {
+                            if (i + 64 < D) {
+                                _mm_prefetch((const char *)(yp[0] + i + 64), _MM_HINT_T0);
+                                _mm_prefetch((const char *)(yp[1] + i + 64), _MM_HINT_T0);
+                                _mm_prefetch((const char *)(yp[2] + i + 64), _MM_HINT_T0);
+                                _mm_prefetch((const char *)(yp[3] + i + 64), _MM_HINT_T0);
+                                _mm_prefetch((const char *)(yp[4] + i + 64), _MM_HINT_T0);
+                                _mm_prefetch((const char *)(yp[5] + i + 64), _MM_HINT_T0);
+                                _mm_prefetch((const char *)(yp[6] + i + 64), _MM_HINT_T0);
+                                _mm_prefetch((const char *)(yp[7] + i + 64), _MM_HINT_T0);
+                            }
+                            __m512 a = _mm512_mul_ps(_mm512_loadu_ps(out + i), vsgw);
+                            a = _mm512_fmadd_ps(vw[0], _mm512_loadu_ps(yp[0] + i), a);
+                            a = _mm512_fmadd_ps(vw[1], _mm512_loadu_ps(yp[1] + i), a);
+                            a = _mm512_fmadd_ps(vw[2], _mm512_loadu_ps(yp[2] + i), a);
+                            a = _mm512_fmadd_ps(vw[3], _mm512_loadu_ps(yp[3] + i), a);
+                            a = _mm512_fmadd_ps(vw[4], _mm512_loadu_ps(yp[4] + i), a);
+                            a = _mm512_fmadd_ps(vw[5], _mm512_loadu_ps(yp[5] + i), a);
+                            a = _mm512_fmadd_ps(vw[6], _mm512_loadu_ps(yp[6] + i), a);
+                            a = _mm512_fmadd_ps(vw[7], _mm512_loadu_ps(yp[7] + i), a);
+                            _mm512_storeu_ps(out + i, a);
+                        }
+                    }
+                } else
+#endif
                 for (int b = lo; b < hi; b++) {
                     float *out = Sc->blk_out + (size_t)b * D;
                     float sgw = Sc->sh_gw[b];

@@ -64,10 +64,10 @@ Every table below holds the machine and workload fixed and varies one thing at a
 
 | Engine & Quant | Shard 1 | Beagle PPL / KL vs `Q8_0` | `pp504` | `pp2587` QSA | `tg128` plain | `tg128` MTP |
 |---|---:|---|---:|---:|---:|---:|
-| **Gwenedeg `Q8_0` (`--repack`, 12T)** | 35.6 GiB | `9.474` / `0.000` *(ref)* | **67.0 tok/s** | **55.6 tok/s** | 9.0 tok/s | 10.0 tok/s *(up to 14.4 @ 32K)* |
-| **Gwenedeg `Q4T-v1` (`--repack`, 12T)** | **20.2 GiB** | **`9.187` / `0.219`** | **64.1 tok/s** | **54.7 tok/s** | 10.2 tok/s | **12.0 tok/s** |
-| **Gwenedeg `Q4T` (`--all`, 0 ms repack, 12T)** | 19.8 GiB | — | **60.9 tok/s** | **54.0 tok/s** | **13.8 tok/s** | 11.4 tok/s |
-| **Gwenedeg `ISTA IQ3_XXS` (`--repack`, 12T)** | 14.5 GiB | `10.149` / `0.429` | 58.4 tok/s | 52.6 tok/s | **12.1 tok/s** | **12.7 tok/s** |
+| **Gwenedeg `Q8_0` (`--repack`, 12T)** | 35.6 GiB | `9.474` / `0.000` *(ref)* | **66.7 tok/s** | **61.5 tok/s** | 8.8 tok/s | **10.3 tok/s** *(63.6 pp @ 9.6K)* |
+| **Gwenedeg `Q4T-v1` (`--repack`, 12T)** | **20.2 GiB** | **`9.187` / `0.219`** | **63.8 tok/s** | **58.1 tok/s** | 9.6 tok/s | **11.2 tok/s** |
+| **Gwenedeg `Q4T` (`--all`, 0 ms repack, 12T)** | 19.8 GiB | — | 56.1 tok/s | 52.5 tok/s | **12.6 tok/s** | **13.0 tok/s** |
+| **Gwenedeg `ISTA IQ3_XXS` (`--repack`, 12T)** | 14.5 GiB | `10.149` / `0.429` | **63.3 tok/s** | **57.2 tok/s** | 11.0 tok/s | **11.6 tok/s** |
 | `ik_llama.cpp` `ISTA IQ3_XXS` (`-rtr 1`, 6T) | 14.5 GiB | `10.149` / `0.429` | 59.7 tok/s | 53.9 tok/s | 11.1 tok/s | — |
 
 At long context on the same Haswell AVX2 box, `Q8_0` (`--repack -k q8-dot`) stays flat from 4K to 32K: **64.2 / 63.8 / 62.8 / 57.9 tok/s** prefill and **8.9 / 9.3 / 9.1 tok/s** plain decode (**13.4–14.4 tok/s** with MTP at 8K–32K).

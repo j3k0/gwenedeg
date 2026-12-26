@@ -126,8 +126,8 @@
  },
  "qwen4_haswell_avx2": {
   "title": "Qwen4-35B-A3B on Haswell AVX2 (same-box quants & engines compared)",
-  "date": "2026-12-18",
-  "commit": "38788aa",
+  "date": "2026-12-26",
+  "commit": "cf273d5",
   "host": "Intel Xeon E5-1650 v3 (Haswell, 6 cores / 12 threads, AVX2 + FMA + F16C, 251 GiB RAM)",
   "rows": [
    {
@@ -135,15 +135,15 @@
     "variant": "Q8_0 + --repack",
     "shard1_gib": 35.61,
     "threads": 12,
-    "pp504_tok_s": 67.0,
-    "pp681_tok_s": 69.7,
-    "pp681_fast_act_tok_s": 71.6,
-    "pp2587_qsa_tok_s": 55.6,
-    "tg128_plain_tok_s": 9.0,
-    "tg128_mtp_tok_s": 10.0,
+    "pp504_tok_s": 66.7,
+    "pp681_tok_s": 66.6,
+    "pp681_fast_act_tok_s": 70.7,
+    "pp2587_qsa_tok_s": 61.5,
+    "tg128_plain_tok_s": 8.8,
+    "tg128_mtp_tok_s": 10.3,
     "ppl_beagle": 9.474,
     "kl_vs_q8": 0.0,
-    "note": "Beats ik_llama.cpp IQ3_XXS on prefill (69.7 tok/s bit-exact, 71.6 tok/s with --fast-act on 681 tok; 55.6 vs 53.9 on 2587-tok QSA) at full 8-bit precision. Stays flat at 62.8 pp / 9.1 tg at 16K and 57.9 pp / 14.4 tg MTP at 32K."
+    "note": "Beats ik_llama.cpp IQ3_XXS on prefill (66.7 pp504, 70.7 --fast-act; 59.8 -b 512 / 61.5 -b 2048 vs 53.9 on 2587-tok QSA; 63.6 tok/s at 9.6K QSA) at full 8-bit precision. 100% exact plain == MTP parity."
    },
    {
     "engine": "Gwenedeg",
@@ -151,41 +151,43 @@
     "hf_repo": "fovea-cc/Qwen4-35B-A3B-Q4T-GGUF",
     "shard1_gib": 20.23,
     "threads": 12,
-    "pp504_tok_s": 64.1,
-    "pp681_tok_s": 61.6,
-    "pp681_fast_act_tok_s": 72.4,
-    "pp2587_qsa_tok_s": 54.7,
-    "tg128_plain_tok_s": 10.2,
-    "tg128_mtp_tok_s": 12.0,
+    "pp504_tok_s": 63.8,
+    "pp681_tok_s": 64.5,
+    "pp681_fast_act_tok_s": 68.8,
+    "pp2587_qsa_tok_s": 58.1,
+    "tg128_plain_tok_s": 9.6,
+    "tg128_mtp_tok_s": 11.2,
     "ppl_beagle": 9.187,
     "kl_vs_q8": 0.2189,
-    "note": "Beats ik_llama.cpp IQ3_XXS on prefill (64.1 pp504; 72.4 tok/s on 681 tok with --fast-act), pp2587 QSA (54.7 vs 53.9), and MTP decode (12.0 vs 11.1) at half the KL."
+    "note": "Beats ik_llama.cpp IQ3_XXS on prefill (63.8 pp504, 68.8 --fast-act), pp2587 QSA (58.1 vs 53.9), and MTP decode (11.2 vs 11.1) at half the KL. 100% exact plain == MTP parity."
    },
    {
     "engine": "Gwenedeg",
     "variant": "Native Q4T (--all, 0 ms repack)",
     "shard1_gib": 19.79,
     "threads": 12,
-    "pp504_tok_s": 60.9,
-    "pp2587_qsa_tok_s": 54.0,
-    "tg128_plain_tok_s": 13.8,
-    "tg128_mtp_tok_s": 11.4,
-    "note": "Beats ik_llama.cpp IQ3_XXS on every metric (60.9 pp504, 54.0 pp2587 QSA, 13.8 tg128 plain vs 59.7 / 53.9 / 11.1) with 0 ms load-time repack."
+    "pp504_tok_s": 56.1,
+    "pp681_tok_s": 59.0,
+    "pp681_fast_act_tok_s": 66.7,
+    "pp2587_qsa_tok_s": 52.5,
+    "tg128_plain_tok_s": 12.6,
+    "tg128_mtp_tok_s": 13.0,
+    "note": "0 ms load-time repack; fastest Haswell decode (12.6 plain / 13.0 MTP, 15.3 at QSA) with 100% exact plain == MTP parity."
    },
    {
     "engine": "Gwenedeg",
     "variant": "ISTA-DASLab IQ3_XXS + --repack",
     "shard1_gib": 14.47,
     "threads": 12,
-    "pp504_tok_s": 58.4,
-    "pp681_tok_s": 64.8,
-    "pp681_fast_act_tok_s": 67.4,
-    "pp2587_qsa_tok_s": 52.6,
-    "tg128_plain_tok_s": 12.1,
-    "tg128_mtp_tok_s": 12.7,
+    "pp504_tok_s": 63.3,
+    "pp681_tok_s": 60.8,
+    "pp681_fast_act_tok_s": 63.4,
+    "pp2587_qsa_tok_s": 57.2,
+    "tg128_plain_tok_s": 11.0,
+    "tg128_mtp_tok_s": 11.6,
     "ppl_beagle": 10.149,
     "kl_vs_q8": 0.4291,
-    "note": "Beats ik_llama.cpp on the exact same file across prefill (64.8 tok/s bit-exact, 67.4 tok/s with --fast-act on 681 tok vs 59.7), plain decode (12.1 vs 11.1), and MTP decode (12.7 vs 11.1)."
+    "note": "Beats ik_llama.cpp on the exact same file across pp504 (63.3 vs 59.7), pp2587 QSA (56.3 -b 512 / 57.2 -b 2048 vs 53.9), and MTP decode (11.6 vs 11.1). 100% exact plain == MTP parity."
    },
    {
     "engine": "ik_llama.cpp",
@@ -565,12 +567,12 @@
     "intel_avx2": {
      "estimated": false,
      "host": "Xeon E5-1650 v3 (12T)",
-     "prefill_tok_s": 69.7,
-     "prefill_fast_act_tok_s": 71.6,
-     "qsa_prefill_tok_s": 55.6,
-     "decode_tok_s": 9.0,
-     "mtp_decode_tok_s": 10.0,
-     "date": "2026-12-18"
+     "prefill_tok_s": 66.7,
+     "prefill_fast_act_tok_s": 70.7,
+     "qsa_prefill_tok_s": 61.5,
+     "decode_tok_s": 8.8,
+     "mtp_decode_tok_s": 10.3,
+     "date": "2026-12-26"
     },
     "amd_zen2": {
      "estimated": false,
@@ -633,12 +635,12 @@
     "intel_avx2": {
      "estimated": false,
      "host": "Xeon E5-1650 v3 (12T)",
-     "prefill_tok_s": 64.1,
-     "prefill_fast_act_tok_s": 72.4,
-     "qsa_prefill_tok_s": 54.7,
-     "decode_tok_s": 10.2,
-     "mtp_decode_tok_s": 12.0,
-     "date": "2026-12-18"
+     "prefill_tok_s": 64.5,
+     "prefill_fast_act_tok_s": 68.8,
+     "qsa_prefill_tok_s": 58.1,
+     "decode_tok_s": 9.6,
+     "mtp_decode_tok_s": 11.2,
+     "date": "2026-12-26"
     },
     "amd_zen2": {
      "estimated": true,
@@ -701,12 +703,12 @@
     "intel_avx2": {
      "estimated": false,
      "host": "Xeon E5-1650 v3 (12T)",
-     "prefill_tok_s": 64.8,
-     "prefill_fast_act_tok_s": 67.4,
-     "qsa_prefill_tok_s": 52.6,
-     "decode_tok_s": 12.1,
-     "mtp_decode_tok_s": 12.7,
-     "date": "2026-12-18"
+     "prefill_tok_s": 63.3,
+     "prefill_fast_act_tok_s": 63.4,
+     "qsa_prefill_tok_s": 57.2,
+     "decode_tok_s": 11.0,
+     "mtp_decode_tok_s": 11.6,
+     "date": "2026-12-26"
     },
     "amd_zen2": {
      "estimated": true,
@@ -885,10 +887,10 @@
    "speeds": {
     "amd_zen4": {
      "estimated": false,
-     "host": "Ryzen 7 7700 (8T)",
-     "prefill_tok_s": 2826,
-     "decode_tok_s": 72.4,
-     "date": "2026-12-06"
+     "host": "EPYC Genoa VM (14T)",
+     "prefill_tok_s": 4676,
+     "decode_tok_s": 199.3,
+     "date": "2026-12-26"
     },
     "amd_zen5": {
      "estimated": true,

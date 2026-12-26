@@ -226,18 +226,18 @@ Host: **AMD EPYC 7502P** (Zen 2, 32 cores / 64 threads, AVX2 + FMA + F16C, 377 G
 | `2,589 tok` QSA (`-b 2048`) | Bit-exact / `--fast-act` | **223.9** / **235.1 tok/s** | **18.1 tok/s** | **20.6 tok/s** *(43.7% acc)* |
 | `10,005 tok` QSA (`-b 2048`) | Bit-exact / `--fast-act` | **218.9** / **250.7 tok/s** | **17.6–18.1 tok/s** | **20.1 tok/s** *(50.0% acc)* |
 
-### 2. Haswell AVX2 — `Qwen4-35B-A3B` across quants vs `ik_llama.cpp` (`tripster-2`, `v0.7`)
+### 2. Haswell AVX2 — `Qwen4-35B-A3B` across quants vs `ik_llama.cpp` (`tripster-2`, `v0.11`)
 
 Host: **Intel Xeon E5-1650 v3** (Haswell, 6 cores / 12 threads, AVX2 + FMA + F16C, 251 GiB RAM). Sequential head-to-head
-on the exact same files (warm page cache, `-k q8-dot -b 512 -t 0 -r 0`, MTP `-D mtp -G 6 --tau 0.5`); `ik_llama.cpp`
-`acb18b1` (`-DGGML_NATIVE=ON`, `llama-bench -fa on -rtr 1`).
+on the exact same files (warm page cache, `-k q8-dot -b 512 / -b 2048 -t 0 -r 0`, MTP `-D mtp -G 6 --tau 0.5`, 100% exact
+`plain == MTP` parity across all 4 quants); `ik_llama.cpp` `acb18b1` (`-DGGML_NATIVE=ON`, `llama-bench -fa on -rtr 1`).
 
 | Engine / Format | Threads | `pp504` / `pp512` | `pp2587` QSA | `tg128` plain | `tg128` MTP 4K |
 |---|---:|---:|---:|---:|---:|
-| **`gwenedeg` `Q8_0` (`--repack`)** | 12 | **67.0** | **55.6** | 9.0 | 10.0 *(45% acc; 13.4–14.4 @ 8K–32K)* |
-| **`gwenedeg` `Q4T-v1` (`--repack`)** | 12 | **64.1** | **54.7** | 10.2 | **12.0** *(46% acc)* |
-| **`gwenedeg` native `Q4T` (`--all`, 0 ms repack)** | 12 | **60.9** | **54.0** | **13.8** | 11.4 *(35% acc)* |
-| **`gwenedeg` `ISTA IQ3_XXS` (`--repack`)** | 12 | 58.4 | 52.6 | **12.1** | **12.7** *(46% acc)* |
+| **`gwenedeg` `Q8_0` (`--repack`)** | 12 | **66.7** *(70.7 `--fast-act`)* | **61.5** *(59.8 `-b 512`; 63.6 @ 9.6K)* | 8.8 | **10.3** *(48.1% acc)* |
+| **`gwenedeg` `Q4T-v1` (`--repack`)** | 12 | **63.8** *(68.8 `--fast-act`)* | **58.1** *(58.0 `-b 512`)* | 9.6 | **11.2** *(45.5% acc)* |
+| **`gwenedeg` native `Q4T` (`--all`, 0 ms repack)** | 12 | 56.1 *(66.7 `--fast-act`)* | 52.5 | **12.6** *(15.3 @ QSA)* | **13.0** *(59.6% acc)* |
+| **`gwenedeg` `ISTA IQ3_XXS` (`--repack`)** | 12 | **63.3** | **57.2** *(56.3 `-b 512`)* | 11.0 | **11.6** *(49.6% acc)* |
 | `ik_llama.cpp` `ISTA IQ3_XXS` (`acb18b1 -rtr 1`) | 6 / 12 | 59.7 / 51.7 | 53.9 *(6T)* | 11.1 / 5.3 | — |
 
 #### Long-context `Q8_0` scaling on Haswell AVX2 (`v0.7`, 12T, `--repack -k q8-dot`)

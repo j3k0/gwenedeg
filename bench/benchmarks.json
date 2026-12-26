@@ -533,7 +533,7 @@
    "min_ram_gib": 128,
    "disk_gib": 55.79,
    "kv_type": "f16",
-   "docker_cmd": "docker run --rm -p 8080:8080 -v /path/to/models:/models:ro jeko/gwenedeg:v0.10 serve /models/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --repack --ctx {ctx} -k f16 --draft mtp -G 3 -b 512 --host 0.0.0.0 --port 8080",
+   "docker_cmd": "docker run --rm -p 8080:8080 -v /path/to/models:/models:ro jeko/gwenedeg serve /models/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --repack --ctx {ctx} -k f16 --draft mtp -G 3 -b 512 --host 0.0.0.0 --port 8080",
    "cli_cmd": "./gwenedeg models/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --repack -c {ctx} -k f16 -D mtp -G 3 -b 512",
    "speeds": {
     "amd_zen2": {
@@ -600,16 +600,16 @@
     "amd_zen5": {
      "estimated": true,
      "basis": "Native 512-bit AVX-512 (~1.4x Zen 4 prefill)",
-     "prefill_tok_s": 620,
-     "decode_tok_s": 26.5,
-     "mtp_decode_tok_s": 35.5
+     "prefill_tok_s": 670,
+     "decode_tok_s": 27.0,
+     "mtp_decode_tok_s": 36.0
     },
     "intel_avx512": {
      "estimated": true,
      "basis": "Scaled from Zen 4 AVX-512 VNNI (~0.9x)",
-     "prefill_tok_s": 400,
-     "decode_tok_s": 21.0,
-     "mtp_decode_tok_s": 28.5
+     "prefill_tok_s": 430,
+     "decode_tok_s": 21.5,
+     "mtp_decode_tok_s": 29.0
     }
    }
   },
@@ -667,16 +667,18 @@
     "amd_zen5": {
      "estimated": true,
      "basis": "Native 512-bit AVX-512 (~1.4x Zen 4 prefill)",
-     "prefill_tok_s": 615,
-     "decode_tok_s": 45.0,
+     "prefill_tok_s": 670,
+     "qsa_prefill_tok_s": 770,
+     "decode_tok_s": 46.0,
      "mtp_decode_tok_s": 60.0
     },
     "intel_avx512": {
      "estimated": true,
      "basis": "Scaled from Zen 4 AVX-512 VNNI (~0.9x)",
-     "prefill_tok_s": 395,
-     "decode_tok_s": 36.0,
-     "mtp_decode_tok_s": 48.5
+     "prefill_tok_s": 430,
+     "qsa_prefill_tok_s": 495,
+     "decode_tok_s": 37.0,
+     "mtp_decode_tok_s": 48.0
     }
    }
   },
@@ -723,24 +725,25 @@
     },
     "amd_zen4": {
      "estimated": true,
-     "basis": "Same 16-row VNNI --repack kernel as UD-IQ4_XS",
-     "prefill_tok_s": 300,
-     "decode_tok_s": 33.0,
-     "mtp_decode_tok_s": 35.0
+     "basis": "Anchored to Zen 4 UD-IQ4_XS --repack v0.11 (478.0 pp / 549.1 QSA / 41.3 tg / 53.4 MTP, same 16-row VNNI kernel with lighter 3.25-bit decode)",
+     "prefill_tok_s": 455,
+     "qsa_prefill_tok_s": 525,
+     "decode_tok_s": 45.0,
+     "mtp_decode_tok_s": 56.0
     },
     "amd_zen5": {
      "estimated": true,
      "basis": "Native 512-bit AVX-512 (~1.4x Zen 4)",
-     "prefill_tok_s": 420,
-     "decode_tok_s": 37.0,
-     "mtp_decode_tok_s": 41.0
+     "prefill_tok_s": 635,
+     "decode_tok_s": 50.0,
+     "mtp_decode_tok_s": 62.0
     },
     "intel_avx512": {
      "estimated": true,
      "basis": "Scaled from Zen 4 AVX-512 VNNI (~0.9x)",
-     "prefill_tok_s": 270,
-     "decode_tok_s": 30.0,
-     "mtp_decode_tok_s": 32.0
+     "prefill_tok_s": 410,
+     "decode_tok_s": 40.5,
+     "mtp_decode_tok_s": 50.5
     }
    }
   },

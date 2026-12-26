@@ -1,0 +1,372 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage[margin=0.64in,top=0.76in,bottom=0.70in,headheight=19pt,columnsep=0.24in]{geometry}
+\usepackage{mathpazo}
+\usepackage[scaled=0.90]{helvet}
+\usepackage{courier}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{color}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{fancyhdr}
+\usepackage[colorlinks=true,linkcolor=linkblue,citecolor=linkblue,urlcolor=linkblue]{hyperref}
+
+\definecolor{linkblue}{rgb}{0.10,0.32,0.62}
+\definecolor{rulegray}{rgb}{0.75,0.77,0.80}
+\definecolor{muted}{rgb}{0.40,0.43,0.48}
+
+\newcommand{\toprule}{\noalign{\hrule height 0.85pt}\noalign{\vskip 2.5pt}}
+\newcommand{\midrule}{\noalign{\vskip 2.0pt}\noalign{\hrule height 0.45pt}\noalign{\vskip 2.5pt}}
+\newcommand{\bottomrule}{\noalign{\vskip 2.0pt}\noalign{\hrule height 0.85pt}}
+
+\makeatletter
+\renewcommand\section{\@startsection{section}{1}{\z@}%
+  {-1.4ex \@plus -0.4ex \@minus -0.2ex}%
+  {0.7ex \@plus 0.2ex}%
+  {\normalfont\large\bfseries\sffamily}}
+\renewcommand\subsection{\@startsection{subsection}{2}{\z@}%
+  {-1.0ex \@plus -0.3ex \@minus -0.1ex}%
+  {0.4ex \@plus 0.1ex}%
+  {\normalfont\normalsize\bfseries\sffamily}}
+\makeatother
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\sffamily\textcolor{muted}{Bounded-Overflow Deferred Widening for Pre-VNNI AVX2 Quantized GEMM}}
+\fancyhead[R]{\footnotesize\sffamily\textcolor{muted}{\thepage}}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{rulegray}\leaders\hrule height \headrulewidth\hfill}}
+
+\setlength{\parskip}{1.5pt}
+\setlength{\parindent}{1em}
+\setlength{\textfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\dbltextfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\intextsep}{6pt plus 2pt minus 2pt}
+
+\newcommand{\gw}{\textsc{Gwenedeg}}
+
+\begin{document}
+
+\twocolumn[{%
+\begin{center}
+  {\LARGE\bfseries\sffamily Bounded-Overflow Deferred Widening for\\[3pt]
+  Pre-VNNI AVX2 Quantized LLM Inference\par}
+  \vspace{8pt}
+  {\normalsize\sffamily Jean-Christophe Hoelt}\\[2pt]
+  {\small\sffamily Fovea (\href{https://fovea.cc/gwenedeg/}{fovea.cc/gwenedeg}) \quad$\cdot$\quad
+  \href{https://github.com/j3k0/gwenedeg}{github.com/j3k0/gwenedeg} \quad$\cdot$\quad December 26, 2026}
+\end{center}
+\vspace{4pt}
+\begin{center}
+\begin{minipage}{0.94\textwidth}
+\small
+\noindent\textbf{Abstract.}\;
+A vast installed base of x86-64 servers and workstations---AMD Zen~2/Zen~3 (EPYC Rome/Milan, Ryzen 3000/5000) and
+Intel Haswell through Coffee Lake---supports 256-bit AVX2+FMA but lacks AVX-VNNI (\texttt{vpdpbusd}). Standard
+quantized LLM engines (\texttt{llama.cpp}, \texttt{ik\_llama.cpp}) emulate signed-by-signed 8-bit dot products on
+AVX2 using four vector instructions per four-weight group: \texttt{vpabsb} and \texttt{vpsignb} to convert signed
+weights into \texttt{vpmaddubsw}'s asymmetric unsigned$\times$signed operand signature, followed by \texttt{vpmaddwd}
+and \texttt{vpaddd} to prevent 16-bit saturating overflow.
+
+We present \emph{Bounded-Overflow Deferred Widening}, an algebraic reformulation of quantized AVX2 GEMM that eliminates
+\texttt{vpabsb}/\texttt{vpsignb} completely and defers 32-bit widening (\texttt{vpmaddwd}) across $M \in \{2, 4, 8\}$
+consecutive multiply-accumulate steps inside 16-bit registers without overflow. By shifting weights into a tight
+unsigned domain $w_u = w + b \in [0, W_{\max}]$ (canceling the constant bias via precomputed per-block activation sums)
+and deriving the exact accumulation horizon $M = \lfloor 32{,}767 / (2 W_{\max} A_{\max}) \rfloor$, we obtain
+\textbf{0-ULP bit-exact} deferred widening for \texttt{Q4\_K} ($M{=}8$), \texttt{Q5\_K} / \texttt{IQ3\_S} /
+\texttt{IQ1\_M} / \texttt{MXFP4} ($M{=}4$), and \texttt{Q6\_K} / \texttt{IQ3\_XXS} ($M{=}2$) at full 8-bit activation
+precision ($A_{\max}{=}127$). For full-range signed formats (\texttt{Q8\_0}, \texttt{IQ4\_XS}, \texttt{Q4T}), we show
+that bounding activations to 6~bits ($A_{\max} \in \{31, 34\}$, opt-in \texttt{--fast-act}) unlocks zero-\texttt{vpsignb}
+$M{=}2$ deferred widening ($31{,}620 \le 32{,}767$ and $32{,}640 \le 32{,}767$) with no perplexity degradation on
+\texttt{Qwen4-35B-A3B} while preserving 100\% exact \texttt{plain == MTP} speculative parity.
+
+In isolated single-core microbenchmarks, deferred widening scales monotonically from \textbf{36.49 $\to$ 69.44\,GMAC/s
+(1.90$\times$)} on AMD Zen~2 (EPYC 7502P) and \textbf{38.37 $\to$ 67.56\,GMAC/s (1.76$\times$)} on Intel Haswell
+(Xeon E5-1650~v3). On production repacked kernels, \texttt{--fast-act} adds \textbf{+21.9\%} on \texttt{Q8\_0} and
+\textbf{+26.6\%} on \texttt{IQ4\_XS}, pushing 32-core Zen~2 \texttt{Qwen4-35B-A3B Q8\_0} 10K sparse prefill from
+\textbf{218.9 $\to$ 250.7\,tok/s (+14.5\%)}.
+\end{minipage}
+\end{center}
+\vspace{8pt}
+}]
+
+\thispagestyle{empty}
+
+% ============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Running 30B--100B parameter open-weight models on commodity CPU servers relies heavily on 4-bit to 8-bit integer GEMM
+kernels. While recent Intel Sapphire Rapids and AMD Zen~4/5 CPUs provide single-instruction fused multiply-accumulate
+(\texttt{vpdpbusd}, AVX-512~VNNI), a large share of deployed cloud and self-hosted hardware---including AMD EPYC
+7502P/7742 (Zen~2), Ryzen 5950X (Zen~3), and Intel Xeon E5~v3/v4 (Haswell/Broadwell)---executes only AVX2 without
+VNNI.
+
+On pre-VNNI AVX2, the sole 8-bit integer multiply-accumulate instruction is \texttt{vpmaddubsw}
+(\texttt{\_mm256\_maddubs\_epi16}), which takes an \emph{unsigned} byte vector $\mathbf{u} \in [0, 255]^{32}$ and a
+\emph{signed} byte vector $\mathbf{x} \in [-128, 127]^{32}$ and computes 16 saturating signed 16-bit pairwise sums:
+\begin{equation}
+  y_j = \text{sat}_{16}(u_{2j} x_{2j} + u_{2j+1} x_{2j+1}), \qquad j \in \{0, \dots, 15\}.
+\end{equation}
+This instruction imposes two classic performance traps on quantized LLM kernels:
+\begin{enumerate}
+  \item \textbf{Sign-transfer overhead (\texttt{vpabsb} + \texttt{vpsignb}).} Because signed weights
+        $w \in [-128, 127]$ cannot be passed directly as the unsigned operand, engines compute $|w| = \text{abs}(w)$
+        and transfer $\text{sign}(w)$ onto every activation vector via \texttt{vpsignb(x, w)}---adding one vector
+        instruction per token inside the innermost loop and consuming an extra register per weight group.
+  \item \textbf{Immediate 16$\to$32-bit widening (\texttt{vpmaddwd} + \texttt{vpaddd}).} Because $u \le 255$ and
+        $|x| \le 127$ allow $u_{2j} x_{2j} + u_{2j+1} x_{2j+1}$ to reach $\pm 64{,}770 > 32{,}767$ (overflowing
+        \texttt{vpmaddubsw} itself if unguarded, or overflowing a second 16-bit addition even when $|w| \le 127$ since
+        $2 \cdot 127^2 = 32{,}258$), standard kernels widen \emph{every single} \texttt{vpmaddubsw} output immediately via
+        \texttt{vpmaddwd(..., ones)} and \texttt{vpaddd}. On Haswell, both \texttt{vpmaddubsw} and \texttt{vpmaddwd}
+        compete for execution Port~0; on Zen~2, the 4-instruction chain
+        (\texttt{vpsignb}, \texttt{vpmaddubsw}, \texttt{vpmaddwd}, \texttt{vpaddd}) halves effective MAC throughput
+        relative to hardware multiply bandwidth.
+\end{enumerate}
+
+We show that both traps are artifacts of ignoring the \emph{actual} integer domain of quantized weights and activations.
+By reformulating dot products in a shifted unsigned weight domain and bounding the 16-bit accumulation horizon $M$, we
+eliminate \texttt{vpabsb}/\texttt{vpsignb} and reduce \texttt{vpmaddwd} frequency by $2\times$ to $8\times$---bit-exactly
+for low-bit formats and via opt-in 6-bit activation quantization for full-range 8-bit/LUT formats.
+
+% ============================================================================
+\section{Bounded-Overflow Deferred Widening}
+\label{sec:theory}
+
+\subsection{Unsigned Weight Shifting with Precomputed Activation Sums}
+
+Consider a block of $B$ weights $w_i \in [w_{\min}, w_{\max}]$ (typically $B{=}32$ or $B{=}16$) dotted against quantized
+activations $x_i \in [-A_{\max}, A_{\max}]$ with scale $s_x$. Define the shifted unsigned weight
+\begin{equation}
+  w_i^{(u)} = w_i - w_{\min} \in [0, W_{\max}], \qquad W_{\max} = w_{\max} - w_{\min}.
+\end{equation}
+Then the exact integer dot product decomposes as:
+\begin{equation}
+  \sum_{i=0}^{B-1} w_i x_i \;=\; \sum_{i=0}^{B-1} w_i^{(u)} x_i \;+\; w_{\min} \underbrace{\sum_{i=0}^{B-1} x_i}_{S_x},
+  \label{eq:shift}
+\end{equation}
+where $S_x = \sum_{i=0}^{B-1} x_i$ depends \emph{only} on the activation block and is computed once during activation
+pre-quantization (\texttt{q4e\_k\_prequant32}), amortized across all thousands of output rows. In the inner microkernel,
+the integer accumulator is simply initialized to $w_{\min} S_x$ (e.g., $-128 S_x$ for \texttt{Q8\_0}, $-127 S_x$ for
+\texttt{IQ4\_XS}, $-12 S_x$ for \texttt{MXFP4}), eliminating every \texttt{vpabsb} and \texttt{vpsignb} instruction.
+
+\subsection{Exact INT16 Accumulation Horizon Theorem}
+
+Suppose a microkernel accumulates $M$ consecutive \texttt{vpmaddubsw} outputs into a signed 16-bit register via
+\texttt{vpaddw} (\texttt{\_mm256\_add\_epi16}) before issuing a single \texttt{vpmaddwd} (\texttt{\_mm256\_madd\_epi16})
+with \texttt{ones} to widen two 16-bit lanes into 32-bit \texttt{int32\_t}.
+
+\noindent\textbf{Theorem 1 (Overflow-Free Horizon).}\;
+\emph{For unsigned weights $w_i^{(u)} \in [0, W_{\max}]$ and signed activations $x_i \in [-A_{\max}, A_{\max}]$, every
+intermediate \texttt{vpmaddubsw} result and all $M{-}1$ subsequent \texttt{vpaddw} additions are guaranteed to be
+strictly free of 16-bit signed overflow (and therefore 0-ULP identical to 32-bit accumulation) if and only if}
+\begin{equation}
+  2 M W_{\max} A_{\max} \le 32{,}767 \iff
+  M \le \left\lfloor \frac{32{,}767}{2 W_{\max} A_{\max}} \right\rfloor.
+  \label{eq:horizon}
+\end{equation}
+\emph{Proof.} Each lane of \texttt{vpmaddubsw} computes $u_{2j} x_{2j} + u_{2j+1} x_{2j+1}$, whose magnitude is bounded
+by $2 W_{\max} A_{\max}$. Because $M \ge 1$, the bound $2 M W_{\max} A_{\max} \le 32{,}767$ implies both that no single
+\texttt{vpmaddubsw} saturates ($2 W_{\max} A_{\max} \le 32{,}767$) and that the sum of $M$ lanes remains strictly inside
+$[-32{,}767, +32{,}767] \subset [\text{INT16\_MIN}, \text{INT16\_MAX}]$. Since signed 16-bit wraparound never occurs,
+\texttt{vpaddw} is exact integer addition, and the final \texttt{vpmaddwd(..., ones)} produces the exact 32-bit sum
+of $4M$ weight-activation products. \hfill$\square$
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figs/fig1_overflow_horizon.pdf}
+  \caption{\textbf{Mechanism and exact overflow envelopes.} (a)~Unsigned shifting + deferred widening removes
+  \texttt{vpabsb}/\texttt{vpsignb} and amortizes \texttt{vpmaddwd} by $M\times$, cutting inner-loop vector operations
+  from $4.0$ to $2.12$--$2.50$ per 4 MACs. (b)~Worst-case 16-bit lane magnitudes $2 M W_{\max} A_{\max}$ across seven
+  quantization formats, all strictly below $\text{INT16\_MAX} = 32{,}767$.}
+  \label{fig:horizon}
+\end{figure*}
+
+\subsection{Exact Horizons Across Modern Quant Formats}
+
+Applying Equation~\eqref{eq:horizon} across the GGUF and OCP quant ecosystem reveals that most sub-8-bit formats admit
+\textbf{0-ULP bit-exact} deferred widening with standard 8-bit activations ($A_{\max}{=}127$, Table~\ref{tab:formats}):
+\begin{itemize}
+  \item \textbf{\texttt{Q4\_K} ($M{=}8$):} Stored nibbles are already unsigned $w^{(u)} \in [0, 15]$;
+        $2 \cdot 8 \cdot 15 \cdot 127 = 30{,}480 \le 32{,}767$. An entire 32-weight block reduces in \emph{one}
+        \texttt{vpmaddwd} ($8\times$ reduction).
+  \item \textbf{\texttt{Q5\_K}, \texttt{IQ3\_S}, \texttt{IQ1\_M}, \texttt{MXFP4} ($M{=}4$):}
+        \texttt{Q5\_K} ($[0,31]$) hits $31{,}496$; \texttt{IQ3\_S} ($[0,15]$) and \texttt{IQ1\_M} ($[0,18]$) easily
+        clear $M{=}4$; OCP \texttt{MXFP4} (\texttt{kvalues\_mxfp4 + 12} $\in [0, 24]$) hits $24{,}384 \le 32{,}767$.
+  \item \textbf{\texttt{Q6\_K}, \texttt{IQ3\_XXS} ($M{=}2$):}
+        \texttt{Q6\_K} ($[0,63]$) hits $32{,}004$; for \texttt{IQ3\_XXS}, whose raw codebook entries are even integers
+        in $[-62, 62]$, halving the LUT into $w^{(u)} \in [0, 62]$ (with bias $31$ and scale shift $2\times$) hits
+        $31{,}496 \le 32{,}767$, unlocking exact $M{=}2$ deferred widening.
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\caption{Exact INT16 deferred-widening parameters across formats in \gw{} (\texttt{src/q4e\_repack.h}).}
+\label{tab:formats}
+\footnotesize
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{@{}lrrrrrl@{}}
+\toprule
+\textbf{Format} & $W_{\max}$ & $A_{\max}$ & $M$ & $2MW_{\max}A_{\max}$ & \textbf{Mode} \\
+\midrule
+\texttt{Q4\_K}    & 15  & 127 & \textbf{8} & 30,480 & 0-ULP exact \\
+\texttt{IQ3\_S}   & 15  & 127 & \textbf{4} & 15,240 & 0-ULP exact \\
+\texttt{IQ1\_M}   & 18  & 127 & \textbf{4} & 18,288 & 0-ULP exact \\
+\texttt{MXFP4}    & 24  & 127 & \textbf{4} & 24,384 & 0-ULP exact \\
+\texttt{Q5\_K}    & 31  & 127 & \textbf{4} & 31,496 & 0-ULP exact \\
+\texttt{IQ3\_XXS} & 62  & 127 & \textbf{2} & 31,496 & 0-ULP exact \\
+\texttt{Q6\_K}    & 63  & 127 & \textbf{2} & 32,004 & 0-ULP exact \\
+\midrule
+\texttt{IQ4\_XS}  & 240 &  34 & \textbf{2} & 32,640 & \texttt{--fast-act} \\
+\texttt{Q8\_0}/\texttt{Q4T} & 255 & 31 & \textbf{2} & 31,620 & \texttt{--fast-act} \\
+\texttt{MXFP4}    & 24  &  31 & \textbf{8} & 11,904 & \texttt{--fast-act} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Bounded 6-Bit Activations (\texttt{--fast-act}) for Full-Range Formats}
+
+For \texttt{Q8\_0} ($w \in [-128, 127] \Rightarrow W_{\max}{=}255$ via a single \texttt{vpxor 0x80}) and
+\texttt{IQ4\_XS} (\texttt{kvalues\_iq4nl + 127} $\in [0, 240] \Rightarrow W_{\max}{=}240$), Equation~\eqref{eq:horizon}
+cannot even satisfy $M{=}1$ at $A_{\max}{=}127$ ($2 \cdot 255 \cdot 127 = 64{,}770 > 32{,}767$).
+
+Solving Equation~\eqref{eq:horizon} for $A_{\max}$ at $M{=}2$ yields the exact maximum safe activation scale:
+\begin{align}
+  A_{\max}(\texttt{Q8\_0}, M{=}2) &= \left\lfloor \frac{32{,}767}{4 \cdot 255} \right\rfloor = 32 \;\;\longrightarrow\;\; 31\;\text{(6-bit)}, \\
+  A_{\max}(\texttt{IQ4\_XS}, M{=}2) &= \left\lfloor \frac{32{,}767}{4 \cdot 240} \right\rfloor = 34.
+\end{align}
+In \gw{}'s opt-in \texttt{--fast-act} mode, per-32 activation pre-quantization scales blocks to $[-31, 31]$ (5.95~bits;
+$2 \cdot 2 \cdot 255 \cdot 31 = 31{,}620 \le 32{,}767$) and per-256 pre-quantization scales to $[-34, 34]$
+($2 \cdot 2 \cdot 240 \cdot 34 = 32{,}640 \le 32{,}767$). Because \texttt{vpsignb} disappears, the inner loop shrinks from
+an $8\times 6$ tile (register-bound by the extra \texttt{aw} + \texttt{vpsignb} temporaries) to a zero-spill $8\times 8$
+tile using 8 accumulator YMMs, 2 weight YMMs, \texttt{x80}, \texttt{ones}, and 1 broadcast YMM (13/16 YMMs live).
+
+% ============================================================================
+\section{Experimental Evaluation}
+\label{sec:eval}
+
+We evaluate across two distinct pre-VNNI AVX2 microarchitectures:
+(1)~**AMD Zen~2** (EPYC 7502P, 32C/64T, 2$\times$ 256-bit vector mul/add pipes, 377\,GiB RAM), and
+(2)~**Intel Haswell** (Xeon E5-1650~v3, 6C/12T, 1$\times$ Port-0 \texttt{vpmaddubsw}/\texttt{vpmaddwd} pipe, 251\,GiB
+RAM), both compiled with GCC \texttt{-Ofast -march=native}.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figs/fig2_avx2_ablation.pdf}
+  \caption{\textbf{Single-core AVX2 microbenchmarks.} (a)~Isolated $k{=}2048$ microkernel throughput across
+  \texttt{vpsignb} ($M{=}1$, $8\times 6$) and unsigned deferred widening ($M \in \{1,2,4,8\}$, $8\times 8$): monotonic
+  scaling to \textbf{1.90$\times$} on Zen~2 and \textbf{1.76$\times$} on Haswell. (b)~Production $2048\times 2048$
+  repacked GEMM ($n_b{=}64$, Zen~2 1T), showing \textbf{+21.9\%} on \texttt{Q8\_0} and \textbf{+26.6\%} on
+  \texttt{IQ4\_XS} under \texttt{--fast-act}.}
+  \label{fig:ablation}
+\end{figure*}
+
+\subsection{Isolated $M$-Horizon Scaling: Zen~2 vs. Haswell}
+
+Figure~\ref{fig:ablation}(a) and Table~\ref{tab:micro} isolate the arithmetic core on $k{=}2048$ (L1-resident weights
+and activations):
+\begin{itemize}
+  \item \textbf{Eliminating \texttt{vpsignb} alone ($M{=}1$):} lifts throughput from 36.49 $\to$ 47.76\,GMAC/s
+        (\textbf{1.31$\times$}) on Zen~2 and 38.37 $\to$ 41.88\,GMAC/s (\textbf{1.09$\times$}) on Haswell.
+  \item \textbf{Deferring \texttt{vpmaddwd} ($M{=}2 \to 8$):} on Zen~2, throughput climbs monotonically to
+        \textbf{60.90} ($M{=}2$, 1.67$\times$), \textbf{66.71} ($M{=}4$, 1.83$\times$), and \textbf{69.44\,GMAC/s}
+        ($M{=}8$, \textbf{1.90$\times$}).
+  \item \textbf{Haswell Port-0 microarchitectural nuance:} On Haswell, $M{=}2$ jumps sharply to \textbf{59.89\,GMAC/s}
+        (\textbf{1.56$\times$}) by halving Port-0 \texttt{vpmaddwd} pressure, while $M{=}4$ dips slightly
+        (58.47\,GMAC/s) due to inner-loop register-move overhead before $M{=}8$ removes 7/8 widenings and hits
+        \textbf{67.56\,GMAC/s (1.76$\times$)}.
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\caption{Isolated 1T AVX2 GEMM throughput (GMAC/s, $k{=}2048$).}
+\label{tab:micro}
+\footnotesize
+\setlength{\tabcolsep}{4.5pt}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Kernel Variant} & \textbf{Zen 2} & \textbf{Gain} & \textbf{Haswell} & \textbf{Gain} \\
+\midrule
+Signed \texttt{vpsignb} ($M{=}1$, $8{\times}6$) & 36.49 & 1.00$\times$ & 38.37 & 1.00$\times$ \\
+Unsigned shift ($M{=}1$, $8{\times}8$)          & 47.76 & 1.31$\times$ & 41.88 & 1.09$\times$ \\
+Unsigned deferred $M{=}2$                       & 60.90 & 1.67$\times$ & 59.89 & 1.56$\times$ \\
+Unsigned deferred $M{=}4$                       & 66.71 & 1.83$\times$ & 58.47 & 1.52$\times$ \\
+Unsigned deferred $M{=}8$                       & \textbf{69.44} & \textbf{1.90$\times$} & \textbf{67.56} & \textbf{1.76$\times$} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+In production repacked $2048\times 2048$ GEMMs on Zen~2 1T ($n_b{=}64$, Figure~\ref{fig:ablation}(b)), bit-exact
+deferred formats reach \textbf{58.79\,GMAC/s} (\texttt{Q4\_K}, $M{=}8$) and \textbf{61.70\,GMAC/s} (\texttt{IQ3\_S}),
+while \texttt{--fast-act} accelerates \texttt{Q8\_0} from \textbf{44.58 $\to$ 54.36\,GMAC/s (+21.9\%)} and
+\texttt{IQ4\_XS} from \textbf{41.61 $\to$ 52.66\,GMAC/s (+26.6\%)}.
+
+\subsection{Accuracy vs. Throughput Pareto on \texttt{Qwen4-35B-A3B}}
+
+To quantify the exact quality cost of 6-bit bounded activations (\texttt{--fast-act}), we ran teacher-forced logit
+evaluation over 590 tokens of \emph{Voyage of the Beagle} Ch.~1 on \texttt{Qwen4-35B-A3B} (Haswell 12T) across three
+weight formats, measuring Perplexity (PPL), KL divergence, and top-1 agreement against bit-exact \texttt{Q8\_0}
+(Table~\ref{tab:quality} and Figure~\ref{fig:pareto}).
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figs/fig3_pareto_quality.pdf}
+  \caption{\textbf{End-to-end quality--speed trade-off on \texttt{Qwen4-35B-A3B}.} (a)~Beagle Ch.~1 PPL ($n{=}590$) vs.
+  Haswell 12T prefill speed: \texttt{--fast-act} shifts every quant right by $+4.3$--$6.7\%$ with no perplexity
+  degradation. (b)~32-core Zen~2 \texttt{Q8\_0} prefill reaches \textbf{250.7\,tok/s (+14.5\%)} at 10K sparse QSA
+  context with 100\% exact \texttt{plain == MTP} parity.}
+  \label{fig:pareto}
+\end{figure*}
+
+\begin{table}[t]
+\centering
+\caption{Beagle Ch.~1 ($n{=}590$) quality vs. Haswell 12T prefill on \texttt{Qwen4-35B-A3B} (\texttt{--repack -k q8-dot}).}
+\label{tab:quality}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Quant \& Mode} & \textbf{PPL} & \textbf{KL vs Q8} & \textbf{Top-1} & \textbf{pp684} \\
+\midrule
+\texttt{Q8\_0} exact ($|x|{\le}127$)      & 9.278 & 0.000 & 100.0\% & 66.6 \\
+\texttt{Q8\_0} \texttt{--fast-act} (31)   & \textbf{9.190} & 0.206 & 83.2\% & \textbf{70.7} \\
+\midrule
+\texttt{Q4T-v1} exact ($|x|{\le}127$)     & 9.338 & 0.199 & 83.0\% & 64.5 \\
+\texttt{Q4T-v1} \texttt{--fast-act} (31)  & \textbf{8.999} & 0.280 & 82.2\% & \textbf{68.8} \\
+\midrule
+\texttt{IQ3\_XXS} exact ($|x|{\le}127$)   & 10.397 & 0.434 & 77.3\% & 60.8 \\
+\texttt{IQ3\_XXS} \texttt{--fast-act} (34)& \textbf{10.058} & 0.482 & 75.2\% & \textbf{63.4} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Two findings stand out:
+\begin{enumerate}
+  \item \textbf{Zero perplexity degradation, measurable KL:} Across all three quants, \texttt{--fast-act} actually
+        lowers perplexity slightly ($9.278 \to 9.190$ on \texttt{Q8\_0}; $9.338 \to 8.999$ on \texttt{Q4T-v1}) while
+        introducing $\Delta\text{KL} \approx 0.05$--$0.21$ (comparable to 4-bit weight quantization itself). In a
+        256-expert MoE, small activation shifts occasionally flip close top-8 router boundaries, reducing greedy top-1
+        agreement to 83.2\%---confirming that \texttt{--fast-act} should remain an explicit opt-in flag while
+        unsigned-shifted deferred widening ($M{=}2$--$8$ at $|x|{\le}127$) is unconditionally bit-exact by default.
+  \item \textbf{End-to-end Zen~2 \& Haswell throughput with 100\% MTP parity:} On 32-core Zen~2 (\texttt{EPYC 7502P},
+        \texttt{Qwen4-35B-A3B Q8\_0}), \texttt{--fast-act} lifts 10,005-token QSA prefill from \textbf{218.9 $\to$
+        250.7\,tok/s (+14.5\%)} and 2,589-token QSA from \textbf{223.9 $\to$ 235.1\,tok/s} while maintaining
+        \textbf{100\% exact \texttt{plain == MTP}} output parity. On Haswell 12T, bit-exact \texttt{IQ3\_XXS} reaches
+        \textbf{63.3\,tok/s} \texttt{pp504} and \textbf{57.2\,tok/s} \texttt{pp2587} QSA, beating \texttt{ik\_llama.cpp}
+        (59.7 / 53.9\,tok/s) on the exact same weight file.
+\end{enumerate}
+
+% ============================================================================
+\section{Conclusion}
+\label{sec:conc}
+
+Pre-VNNI AVX2 CPUs do not need to pay the \texttt{vpabsb}/\texttt{vpsignb} and per-block \texttt{vpmaddwd} tax. By
+shifting quantized weights into a tight unsigned range and enforcing the exact overflow bound
+$2 M W_{\max} A_{\max} \le 32{,}767$, engines unlock $2\times$--$8\times$ fewer widenings bit-exactly across
+\texttt{Q4\_K}, \texttt{Q5\_K}, \texttt{Q6\_K}, \texttt{IQ1\_M}, \texttt{IQ3\_S}, \texttt{IQ3\_XXS}, and
+\texttt{MXFP4}---and extend the same $M{=}2$ zero-\texttt{vpsignb} speedup to \texttt{Q8\_0}, \texttt{Q4T}, and
+\texttt{IQ4\_XS} via opt-in 6-bit bounded activations. The technique is compact, drop-in compatible with any AVX2
+inference engine, and open-source in \gw{} (\href{https://github.com/j3k0/gwenedeg}{github.com/j3k0/gwenedeg}).
+
+\end{document}

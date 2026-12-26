@@ -1,0 +1,421 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage[margin=0.64in,top=0.76in,bottom=0.70in,headheight=19pt,columnsep=0.24in]{geometry}
+\usepackage{mathpazo}
+\usepackage[scaled=0.90]{helvet}
+\usepackage{courier}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{color}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{fancyhdr}
+\usepackage[colorlinks=true,linkcolor=linkblue,citecolor=linkblue,urlcolor=linkblue]{hyperref}
+
+\definecolor{linkblue}{rgb}{0.10,0.32,0.62}
+\definecolor{rulegray}{rgb}{0.75,0.77,0.80}
+\definecolor{muted}{rgb}{0.40,0.43,0.48}
+
+\newcommand{\toprule}{\noalign{\hrule height 0.85pt}\noalign{\vskip 2.5pt}}
+\newcommand{\midrule}{\noalign{\vskip 2.0pt}\noalign{\hrule height 0.45pt}\noalign{\vskip 2.5pt}}
+\newcommand{\bottomrule}{\noalign{\vskip 2.0pt}\noalign{\hrule height 0.85pt}}
+
+\makeatletter
+\renewcommand\section{\@startsection{section}{1}{\z@}%
+  {-1.4ex \@plus -0.4ex \@minus -0.2ex}%
+  {0.7ex \@plus 0.2ex}%
+  {\normalfont\large\bfseries\sffamily}}
+\renewcommand\subsection{\@startsection{subsection}{2}{\z@}%
+  {-1.0ex \@plus -0.3ex \@minus -0.1ex}%
+  {0.4ex \@plus 0.1ex}%
+  {\normalfont\normalsize\bfseries\sffamily}}
+\makeatother
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\sffamily\textcolor{muted}{Page-Coalesced Linear-Stream Sparse Attention \& Exact O(n) Radix Top-K on CPUs}}
+\fancyhead[R]{\footnotesize\sffamily\textcolor{muted}{\thepage}}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{rulegray}\leaders\hrule height \headrulewidth\hfill}}
+
+\setlength{\parskip}{1.5pt}
+\setlength{\parindent}{1em}
+\setlength{\textfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\dbltextfloatsep}{8pt plus 2pt minus 2pt}
+\setlength{\intextsep}{6pt plus 2pt minus 2pt}
+
+\newcommand{\gw}{\textsc{Gwenedeg}}
+
+\begin{document}
+
+\twocolumn[{%
+\begin{center}
+  {\LARGE\bfseries\sffamily Page-Coalesced Linear-Stream Sparse Attention and\\[3pt]
+  Exact $O(n)$ Radix Top-K Selection on Modern CPUs\par}
+  \vspace{8pt}
+  {\normalsize\sffamily Jean-Christophe Hoelt}\\[2pt]
+  {\small\sffamily Fovea (\href{https://fovea.cc/gwenedeg/}{fovea.cc/gwenedeg}) \quad$\cdot$\quad
+  \href{https://github.com/j3k0/gwenedeg}{github.com/j3k0/gwenedeg} \quad$\cdot$\quad December 26, 2026}
+\end{center}
+\vspace{4pt}
+\begin{center}
+\begin{minipage}{0.94\textwidth}
+\small
+\noindent\textbf{Abstract.}\;
+Native sparse-attention transformers---such as Qwen4's Query-Sparse Attention (QSA) and DeepSeek/Mistral~5's Dynamic
+Sparse Attention (DSA)---replace quadratic $O(L^2)$ attention with a lightweight per-query indexer that selects a fixed
+budget of $k$ key--value pools (e.g., $k{=}512$ four-token pools or $k{=}2048$ tokens) per query. While this bounds
+arithmetic complexity at long contexts, it transforms CPU attention from a dense streaming GEMM into an irregular,
+shuffle-, TLB-, and sorting-bound workload: random pool indices break hardware prefetching, split $K$/$V$ buffers double
+dTLB/sTLB pressure, cross-pool \texttt{vinserti32x4} gathers saturate SIMD shuffle ports, and min-heap + \texttt{qsort}
+top-$k$ selection grows as $O(n \log k + k \log k)$.
+
+We present a co-designed sparse-attention pipeline for x86-64 AVX-512~BF16 CPUs built around three tightly coupled
+mechanisms:
+(1)~\emph{4\,KB page-coalesced \texttt{[K\_pool, V\_pool]} caching with cross-phase software prefetching}, placing each
+four-token pool's $K$ (2\,KB) and $V$ (2\,KB) in a single OS page to halve TLB pressure while prefetching $V$ during
+$QK^\top$ and the next pool's $K$ during $PV$;
+(2)~\emph{gather-free linear-stream \texttt{vdpbf16ps} microkernels} for both $QK^\top$ (2-pool streaming with
+pre-broadcast queries, eliminating all \texttt{vinserti32x4} gathers) and the sparse indexer (4-pool packed \texttt{pk4}
+layout with 4-way SIMD transpose-reduce ReLU); and
+(3)~\emph{exact $O(n)$ 11-bit order-preserving IEEE-754 radix histogram + bitset top-$k$ selection}, exploiting the
+non-negativity of ReLU-summed indexer scores to produce exact, tie-broken, ascending-sorted indices without comparison
+sorting. Critically, every reduction tree is \textbf{0-ULP invariant across batch sizes} ($n_b \in \{1, 4, 2048\}$),
+guaranteeing exact \texttt{plain == MTP} speculative decoding parity.
+
+On a 16-vCPU AMD EPYC Genoa (Zen~4) host, our isolated ablations show \textbf{1.42$\times$} faster L1 $QK^\top$,
+\textbf{1.79$\times$} faster 16-thread multi-token sparse attention once the working set crosses Zen~4's 32\,MiB L3
+cache (64K context: 46.6 $\to$ 26.0\,ms), \textbf{2.66--3.05$\times$} faster sparse indexer scoring across 4K--64K, and
+\textbf{5.8--23.7$\times$} faster exact top-$k$ selection (up to \textbf{23.7$\times$} at $k{=}2048$, 32K context).
+End-to-end on \texttt{Qwen4-35B-A3B UD-IQ4\_XS} at 8K context, sparse prefill reaches \textbf{687.3\,tok/s} ($+36\%$)
+and exact MTP speculative decode reaches \textbf{52.4\,tok/s} ($+45\%$) with 100\% exact output parity.
+\end{minipage}
+\end{center}
+\vspace{8pt}
+}]
+
+\thispagestyle{empty}
+
+% ============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Long-context LLM inference has undergone an architectural shift in 2026: rather than attending densely over every
+past token, frontier models such as \textbf{Qwen4-35B-A3B} (Query-Sparse Attention, QSA) and \textbf{Mistral~5 /
+DeepSeek} (Dynamic Sparse Attention, DSA) attach a small per-layer \emph{indexer} that scores compressed key pools and
+selects only the top-$k$ pools for full-precision attention. In Qwen4-35B-A3B, each of the 10 QSA layers groups $P{=}4$
+consecutive keys into a pool (\texttt{kpool=4}), scores all past pools via $H_{\text{idx}}{=}4$ low-dimensional
+($d_{\text{idx}}{=}128$) ReLU-summed dot products, and runs full $G{=}2$ grouped-query attention ($H{=}16$,
+$h_m{=}8$ query heads per KV head, $d{=}256$) exclusively over the top $k{=}512$ pools ($2{,}048$ tokens).
+
+On GPUs with high-bandwidth HBM and massive thread-level latency hiding, irregular gather attention over $k$ selected
+pools is largely absorbed by warp scheduling. On CPUs, however, sparse attention exposes four distinct bottlenecks that
+do not exist in dense FlashAttention:
+\begin{enumerate}
+  \item \textbf{Gather-port saturation in $QK^\top$.} Packing four non-contiguous pools into a single 512-bit vector
+        requires four 128-bit loads and three \texttt{vinserti32x4} cross-lane shuffles per BF16 pair---saturating
+        Zen~4's vector shuffle units before the \texttt{vdpbf16ps} FMA pipes are fed.
+  \item \textbf{Doubled TLB footprint and unhidden random-access latency.} Storing pre-dequantized $K$ and $V$ in
+        separate arrays forces every randomly indexed pool to consume \emph{two} 4\,KB TLB entries. Once context
+        exceeds 16K--32K tokens, 16 concurrent threads thrash the 64-entry L1 dTLB and 2,048-entry L2 sTLB, and hardware
+        stream prefetchers cannot predict sparse index jumps.
+  \item \textbf{Unpacked indexer scoring.} Evaluating $H_{\text{idx}}{=}4$ heads against $n{=}L/4$ FP32 pool keys per
+        query repeats $L$ conversions and scalar horizontal reductions across thousands of queries.
+  \item \textbf{Comparison-based top-$k$ overhead.} Selecting $k \in \{512, 2048\}$ pools per query via a binary
+        min-heap followed by \texttt{qsort} (to restore ascending index order for deterministic softmax accumulation)
+        costs $O(n \log k + k \log k)$ branch-heavy scalar work---reaching 341--660\,$\mu$s per query at $k{=}2048$.
+\end{enumerate}
+
+A fifth constraint is unique to exact speculative decoding (Multi-Token Prediction, MTP): the attention reduction tree
+must be \textbf{0-ULP bit-identical} across single-token decode ($n_b{=}1$), speculative verification ($n_b{=}4$), and
+batched prefill ($n_b{=}2048$). Any reassociation of floating-point sums or nondeterministic tie-breaking in top-$k$
+causes verification divergences that destroy speculative acceptance.
+
+This paper solves all four bottlenecks while strictly preserving 0-ULP batch invariance. Our implementation is live in
+\gw{} (\texttt{src/q4e.h}, MIT-licensed plain C) and evaluated through both isolated microarchitectural ablations and
+end-to-end \texttt{Qwen4-35B-A3B} inference on Zen~4.
+
+% ============================================================================
+\section{4\,KB Page-Coalesced \texttt{[K, V]} Layout \& Cross-Phase Prefetching}
+\label{sec:layout}
+
+In Qwen4 QSA, each active KV head has dimension $d{=}256$ and pool width $P{=}4$ tokens. Storing a pool's keys and
+values in BF16-pair layout (\texttt{uint16\_t}) occupies:
+\begin{align}
+  \text{Size}(K_{\text{pool}}) &= P \cdot d \cdot 2\text{\,B} = 2{,}048\text{\,B}, \nonumber \\
+  \text{Size}(V_{\text{pool}}) &= 2{,}048\text{\,B}.
+\end{align}
+Notice the exact hardware alignment:
+\begin{equation}
+  \text{Size}(K_{\text{pool}}) + \text{Size}(V_{\text{pool}}) = 4{,}096\text{\,B} = 1\text{ x86-64 OS page}.
+\end{equation}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figs/fig1_page_layout.pdf}
+  \caption{\textbf{Memory layout and execution pipeline.} Left: conventional split $K$/$V$ caches require two 4\,KB pages
+  per pool and cross-lane \texttt{vinserti32x4} gathers during $QK^\top$. Right: our unified 4\,KB page-coalesced
+  \texttt{[K\_pool, V\_pool]} layout places each pool's $K$ and $V$ in one page, feeds 2-pool linear-stream
+  \texttt{vdpbf16ps} with zero gathers, and hides L3/DRAM latency via cross-phase prefetching.}
+  \label{fig:layout}
+\end{figure*}
+
+\subsection{Chunk-Level Tile Deduplication into Page-Coalesced Slots}
+
+During batched prefill ($n_b \le 2048$), adjacent queries select heavily overlapping pools. Before executing attention,
+we mark all unique touched pools (or $16$-token KV tiles) in a bitset and dequantize each unique pool \emph{once} in
+parallel from the quantized KV cache (\texttt{q8-dot} or \texttt{f16}) into a unified contiguous array
+\texttt{qsa\_kv\_bf16[KV][n\_pools][8*d]} aligned to 4\,KB boundaries. Within slot $u$:
+\begin{itemize}
+  \item Bytes $[0, 2048)$ store $K_{\text{pool}}$ transposed as $[d/2][4]$ \texttt{uint32\_t} BF16 pairs: four
+        consecutive dimension pairs for all 4 keys occupy exactly one 64-byte cache line ($16$ \texttt{uint32\_t}).
+  \item Bytes $[2048, 4096)$ store $V_{\text{pool}}$ as two $[2, d]$ interleaved BF16-pair halves ($1{,}024$\,B each),
+        matching \texttt{vdpbf16ps}'s pairwise weight-value product over 2 keys at a time.
+\end{itemize}
+
+Because $K_{\text{pool}}$ and $V_{\text{pool}}$ share a single 4\,KB virtual page, translating \texttt{kp0} during
+$QK^\top$ guarantees that \texttt{vp = kp0 + 2*d} hits in the L1 dTLB during $PV$ with zero additional page-table walks
+and half the total sTLB footprint.
+
+\subsection{Cross-Phase Software Prefetching \& Hoisted Rescaling}
+
+Because sparse pool indices \texttt{sel[m]} jump unpredictably across up to 64\,MB per KV head, Zen~4's L1/L2 stride
+prefetcher cannot anticipate the next pool. We exploit the two-phase structure of each 4-pool (16-key) FlashAttention
+block (Figure~\ref{fig:layout}):
+\begin{enumerate}
+  \item \textbf{During $QK^\top$ (32 iterations of 64\,B):} for each active pool pair $(\text{kp}_0, \text{kp}_1)$, we
+        issue \texttt{\_mm\_prefetch(kp + 2*d + p4*16, T0)} targeting the pool's own $V_{\text{pool}}$ in the upper half
+        of the same 4\,KB page. By the time softmax finishes, all 8 $V$ halves (8\,KB) are resident in L1d/L2.
+  \item \textbf{During $PV$ (8 iterations of $d{=}32$):} knowing the next block's selected indices
+        \texttt{pool\_nx[0..1]}, we issue eight 64\,B prefetches per iteration covering the entire 2\,KB $K_{\text{pool}}$
+        of the next two pools before the next $QK^\top$ begins.
+  \item \textbf{Hoisted online-softmax rescaling:} in online FlashAttention over 128 blocks ($k{=}512$ pools), the
+        running maximum $m_h$ updates only $O(\ln 128) \approx 5$ times per head. Hoisting \texttt{if (!any\_resc)}
+        outside the $d$-loop eliminates 8 branch checks per 32-element tile on $>95\%$ of blocks and enables aligned
+        \texttt{\_mm512\_load\_ps}/\texttt{store\_ps} on the 8-head accumulator buffer.
+\end{enumerate}
+
+% ============================================================================
+\section{Gather-Free Linear-Stream \texttt{vdpbf16ps} Microkernels}
+\label{sec:linear}
+
+\subsection{2-Pool Linear-Stream $QK^\top$ (\texttt{q4e\_qsa\_bf16\_block16\_lin})}
+
+A conventional AVX-512 BF16 $QK^\top$ kernel evaluates 16 keys (4 pools) simultaneously across the 16 FP32 lanes of a
+ZMM register: at each dimension pair $p \in [0, d/2)$, it loads four 128-bit lanes from four separate pool pointers and
+stitches them with three \texttt{vinserti32x4} instructions, followed by 8 broadcasts of $Q$ and 8 \texttt{vdpbf16ps}.
+This executes 128 loop iterations with 384 cross-lane shuffles per 16-key block.
+
+Instead, we observe that within one pool, 4 consecutive BF16 dimension pairs across the pool's 4 keys already occupy
+one contiguous 64-byte cache line:
+\begin{equation}
+  \mathbf{k}_{p_4} = \big[\underbrace{k_{0..3}^{(4p_4)}}_{\text{lane }0},\;
+                          \underbrace{k_{0..3}^{(4p_4+1)}}_{\text{lane }1},\;
+                          \underbrace{k_{0..3}^{(4p_4+2)}}_{\text{lane }2},\;
+                          \underbrace{k_{0..3}^{(4p_4+3)}}_{\text{lane }3}\big] \in \mathbb{Z}_{32}^{16}.
+\end{equation}
+Once per query token, \texttt{q4e\_qsa\_prep\_qp4} pre-expands each head's $Q$ vector into
+\texttt{qp4[32][8][16]} (16\,KB, L1d-resident) by replicating each of the 4 consecutive BF16 pairs across 4 adjacent
+lanes via a single \texttt{vpermd}. The inner $QK^\top$ loop then processes **two pools simultaneously**
+($\mathbf{a}_{0..7}, \mathbf{b}_{0..7}$, 16 ZMM accumulators, zero spills) in just $d/8 = 32$ iterations:
+\begin{itemize}
+  \item Two contiguous 64-byte loads (\texttt{k0}, \texttt{k1}), \textbf{zero \texttt{vinserti32x4} gathers},
+        \textbf{zero \texttt{vpbroadcastd}}.
+  \item Eight aligned \texttt{qp4} loads amortized across 16 \texttt{vdpbf16ps} instructions ($2\times$ $Q$ reuse).
+  \item A single 4-lane horizontal fold (\texttt{sum4\_lanes}) collapses the 4 partial dimension-pair sums into a
+        4-float \texttt{\_\_m128} of exact scores for the pool's 4 keys.
+\end{itemize}
+Because every 4-pool block executes the exact same 32-step \texttt{vdpbf16ps} accumulation and 4-lane fold regardless of
+whether the caller is single-token decode ($n_b{=}1$, Split-K), MTP verify ($n_b{=}4$), or prefill ($n_b{=}2048$), the
+resulting logits are \textbf{0-ULP identical across batch sizes}.
+
+\subsection{4-Pool Linear-Stream BF16 Indexer (\texttt{pk4})}
+
+The identical principle accelerates QSA's sparse indexer ($H_{\text{idx}}{=}4$, $d_{\text{idx}}{=}128$). Rather than
+converting and scoring one FP32 pool key at a time, we pack groups of 4 consecutive pools once per chunk into a
+64-byte-aligned \texttt{pk4[n\_pools/4][64][4]} BF16-pair array (1\,KB per 4-pool group). Scoring 4 queries simultaneously
+(\texttt{q4e\_qsa\_score\_batch4\_pk4}) holds all $4\times 4 = 16$ ZMM accumulators in registers over 16 iterations of
+one contiguous 64\,B key load + 16 \texttt{vdpbf16ps} instructions, followed by branchless 4-way SIMD transpose-reduce
+ReLU (\texttt{Q4E\_FOLD4\_RELU}).
+
+% ============================================================================
+\section{Exact $O(n)$ 11-Bit IEEE-754 Radix + Bitset Top-$k$}
+\label{sec:radix}
+
+After scoring $n$ pools, sparse attention must select the top-$k$ pools with deterministic tie-breaking (smaller pool
+index wins) and return them in \emph{strictly ascending index order} so that online FlashAttention accumulates blocks in
+a canonical order. Standard implementations use a size-$k$ binary min-heap ($O(n \log k)$) followed by \texttt{qsort}
+($O(k \log k)$), which suffers high branch misprediction and $O(k \log k)$ sorting latency when $k \in \{512, 2048\}$.
+
+\subsection{Order-Preserving IEEE-754 Bucketing Theorem}
+
+In both Qwen4 QSA and DeepSeek/Mistral~5 DSA, every indexer score is a sum of ReLU-activated head dot products:
+\begin{equation}
+  s_b = \frac{1}{\sqrt{d_{\text{idx}}}} \sum_{h=0}^{H_{\text{idx}}-1} \max\!\big(0,\; \langle q_h^{\text{idx}},\, k_b^{\text{idx}} \rangle\big) \ge 0.
+\end{equation}
+For any two finite non-negative IEEE-754 binary32 floats $x, y \ge 0$ with bit-patterns $u(x), u(y) \in [0, 2^{31}{-}1]$
+(clamping $-0.0$ to $+0.0$), unsigned integer ordering is strictly monotonic with real ordering:
+\begin{align}
+  x < y &\iff u(x) < u(y), \\
+  \lfloor u(x) / 2^{20} \rfloor < \lfloor u(y) / 2^{20} \rfloor &\implies x < y.
+\end{align}
+Extracting the top 11 bits $\text{bin}(b) = u(s_b) \gg 20 \in [0, 2047]$ partitions the entire non-negative float32 range
+into 2,048 monotonic buckets (8 exponent bits + 3 leading mantissa bits) whose histogram \texttt{hist[2048]} fits in
+8\,KB of L1d cache.
+
+\subsection{Algorithm: Exact Selection with Zero Sorting}
+
+Our selector (\texttt{q4e\_qsa\_select\_topk}) runs in three linear passes:
+\begin{enumerate}
+  \item \textbf{Pass 1 (Histogram, $O(n)$):} Compute \texttt{bin[b] = u(sc[b]) >> 20} and increment \texttt{hist[bin[b]]}.
+  \item \textbf{Threshold scan ($O(2048)$):} Walk \texttt{bin = 2047} down to $0$, accumulating \texttt{above += hist[bin]}
+        until \texttt{above + hist[tbin] >= k\_top}. Set \texttt{need = k\_top - above}.
+  \item \textbf{Pass 2 (Bitset + Boundary Tie-Break, $O(n)$):} For every $b \in [0, n)$:
+        if \texttt{bin[b] > tbin}, set bit $b$ in a packed \texttt{uint64\_t} bitset \texttt{bits[n/64]}. Only elements
+        falling in the single boundary bucket \texttt{bin[b] == tbin} (typically $< 0.5\%$ of $n$) are pushed into a
+        small min-heap keyed by the 64-bit packed tie-break key
+        \begin{equation}
+          \text{key}(b) = \big(\text{uint64\_t}(u(s_b)) \ll 32\big) \;\big|\; \text{uint32\_t}(\sim b),
+        \end{equation}
+        which makes larger score win and, on exact equality $u(s_a) = u(s_b)$, smaller index $a < b$ yield larger
+        $\sim a > \sim b$. After inserting the \texttt{need} boundary winners into \texttt{bits}, Pass~3 extracts all
+        $k$ indices in \textbf{strictly ascending order} via \texttt{\_\_builtin\_ctzll} and \texttt{wm \&= wm - 1}
+        with \textbf{zero sorting}.
+\end{enumerate}
+
+% ============================================================================
+\section{Experimental Evaluation}
+\label{sec:eval}
+
+All measurements were collected on a 16-vCPU AMD EPYC Genoa (Zen~4) host (\texttt{avx512f}, \texttt{avx512\_vnni},
+\texttt{avx512\_bf16}, 32\,KiB L1d, 1\,MiB L2/core, 32\,MiB shared L3, 30\,GiB RAM), compiled with GCC
+\texttt{-Ofast -march=native}.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figs/fig2_qsa_scaling.pdf}
+  \caption{\textbf{Isolated Zen~4 ablations.} (a)~16-thread multi-token QSA kernel latency ($n_b{=}2048$, 512 random
+  pools/query, 1 KV head) across 8K--64K context: once the working set crosses Zen~4's 32\,MiB L3 cache, 4\,KB
+  page-coalesced \texttt{[K, V]} + cross-phase prefetching reaches \textbf{1.79$\times$} over split gather.
+  (b)~4-pool linear-stream BF16 indexer (\texttt{pk4}) achieves \textbf{2.66--3.05$\times$} over FP32 and
+  \textbf{2.19--2.32$\times$} over 1-pool BF16 across 4K--64K.}
+  \label{fig:scaling}
+\end{figure*}
+
+\subsection{QK, Page-Coalesced Layout \& Prefetch Ablations}
+
+In L1-resident isolation (8 heads $\times$ 16 keys $\times$ $d{=}256$), replacing \texttt{vinserti32x4} gathers with our
+2-pool linear-stream $QK^\top$ reduces per-block latency from \textbf{282.7\,ns $\to$ 199.7\,ns (1.42$\times$)}.
+
+Table~\ref{tab:qsa_mt} and Figure~\ref{fig:scaling}(a) evaluate realistic 16-thread multi-token sparse attention
+($n_b{=}2048$ distinct random sparse queries, 512 pools/query) as context scales from 8K to 64K:
+\begin{itemize}
+  \item Within Zen~4's 32\,MiB L3 (8K--16K), gains are modest ($1.06$--$1.10\times$) because random pools hit in L3.
+  \item At \textbf{32K context} (32\,MB/head, L3 boundary), cross-phase prefetching unlocks \textbf{1.53$\times$}
+        (24.6 $\to$ 16.1\,ms).
+  \item At \textbf{64K context} (64\,MB/head, exceeding both L3 and the 2,048-entry L2 sTLB), each optimization compounds
+        cleanly: linear-stream QK yields \textbf{1.26$\times$}, 4\,KB page-coalescing pushes to \textbf{1.45$\times$},
+        and cross-phase prefetching reaches \textbf{1.79$\times$} (46.6 $\to$ 26.0\,ms).
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\caption{16-thread multi-token QSA kernel latency (ms, $n_b{=}2048$, 512 random pools/query, 1 KV head) on Zen~4.}
+\label{tab:qsa_mt}
+\footnotesize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+\textbf{Context (KV/hd)} & \textbf{Gather} & \textbf{Lin} & \textbf{+4KB} & \textbf{+PF} & \textbf{Gain} \\
+\midrule
+8K (8\,MB)   & 22.3 & 21.8 & 20.9 & 23.1 & $1.06\times^*$ \\
+16K (16\,MB) & 23.8 & 23.0 & 21.6 & 22.0 & $1.10\times^*$ \\
+32K (32\,MB) & 24.6 & 24.4 & 22.3 & \textbf{16.1} & \textbf{1.53$\times$} \\
+64K (64\,MB) & 46.6 & 37.1 & 32.1 & \textbf{26.0} & \textbf{1.79$\times$} \\
+\bottomrule
+\end{tabular}
+\\[2pt]{\scriptsize $^*$Best at L3-fit is \texttt{lin+4KB}; prefetch activates full latency hiding at $\ge$32K.}
+\end{table}
+
+\subsection{4-Pool Linear-Stream Indexer \& $O(n)$ Radix Top-$k$}
+
+Figure~\ref{fig:scaling}(b) shows the sparse indexer scorer across 4K--64K context (4 queries, 1T): \texttt{pk4}
+achieves \textbf{2.66--3.05$\times$} over FP32 and \textbf{2.19--2.32$\times$} over 1-pool BF16 (e.g., 162.8 $\to$
+53.3\,$\mu$s at 16K; 591.9 $\to$ 212.6\,$\mu$s at 64K).
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figs/fig3_radix_topk.pdf}
+  \caption{\textbf{Exact top-$k$ selection scaling} on skewed non-negative ReLU-sum scores (100\% bit-identical indices
+  including tie-breaking at every point). (a)~$k{=}512$ (Qwen4 QSA): \textbf{2.8--7.1$\times$} faster across 4K--32K.
+  (b)~$k{=}2048$ (DSA/DeepSeek): \textbf{13.6--23.7$\times$} faster across 16K--128K (341.1 $\to$ 14.4\,$\mu$s at 32K).}
+  \label{fig:radix}
+\end{figure*}
+
+Figure~\ref{fig:radix} and Table~\ref{tab:topk} benchmark exact top-$k$ selection on realistic skewed non-negative
+ReLU-sum score distributions (with 25\% zeros and exact ties). Output indices match the reference min-heap +
+\texttt{qsort} bit-for-bit on every tested size. At $k{=}512$, radix + bitset is \textbf{5.81$\times$} faster at 8K and
+\textbf{7.12$\times$} faster at 4K; at $k{=}2048$ (Mistral~5 / DeepSeek DSA budget), eliminating the 2,048-element heap
+and \texttt{qsort} yields \textbf{13.6--23.7$\times$} speedup (341.1 $\to$ 14.4\,$\mu$s at 32K; 660.5 $\to$ 47.4\,$\mu$s
+at 128K).
+
+\begin{table}[t]
+\centering
+\caption{Exact top-$k$ latency ($\mu$s/query, Zen~4 1T) with 100\% bit-exact tie-breaking (\texttt{exact=1} on all rows).}
+\label{tab:topk}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+\textbf{$k$} & \textbf{Pools $n$ (Ctx)} & \textbf{Heap+qsort} & \textbf{Radix+Bitset} & \textbf{Speedup} \\
+\midrule
+512  & 1,024 (4K)    & 15.65 &  2.20 & \textbf{7.12$\times$} \\
+512  & 2,048 (8K)    & 18.78 &  3.23 & \textbf{5.81$\times$} \\
+512  & 4,096 (16K)   & 23.04 &  5.68 & \textbf{4.05$\times$} \\
+512  & 8,192 (32K)   & 29.22 & 10.49 & \textbf{2.79$\times$} \\
+\midrule
+2048 & 4,096 (16K)   & 113.01 &  8.31 & \textbf{13.59$\times$} \\
+2048 & 8,192 (32K)   & 341.05 & 14.38 & \textbf{23.72$\times$} \\
+2048 & 16,384 (64K)  & 517.47 & 26.29 & \textbf{19.69$\times$} \\
+2048 & 32,768 (128K) & 660.47 & 47.40 & \textbf{13.94$\times$} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{End-to-End \texttt{Qwen4-35B-A3B} Verification}
+
+Integrated into \gw{} \texttt{v0.11} on \texttt{Qwen4-35B-A3B UD-IQ4\_XS} (16 vCPUs, \texttt{--repack -k q8-dot -b 2048},
+8,286-token sparse prompt):
+\begin{itemize}
+  \item Sparse-attention phase \texttt{qsa\_att} drops from $\sim$305\,ms (linear split) to \textbf{247--262\,ms} per
+        2,048-token sparse chunk ($-17\%$ from 4\,KB coalescing + cross-phase prefetching + hoisted rescaling alone),
+        while \texttt{qsa\_idx} drops to \textbf{45--65\,ms} across 8K context.
+  \item End-to-end 8K sparse prefill reaches \textbf{687.3\,tok/s} plain (\textbf{662.6\,tok/s} with MTP, $+34$--$36\%$
+        over pre-\texttt{v0.11} baseline), and 8K MTP speculative decode reaches \textbf{52.4\,tok/s} ($+45\%$ over
+        36.2\,tok/s baseline; 12T \texttt{pp504} reaches \textbf{478.0\,tok/s}, \textbf{2.02$\times$} \texttt{ik\_llama.cpp}).
+  \item \textbf{100\% exact \texttt{plain == MTP} parity} is verified across 2K and 8K prompts on both \texttt{q8-dot}
+        and \texttt{f16} KV caches.
+\end{itemize}
+
+% ============================================================================
+\section{Discussion \& Generalizability}
+\label{sec:disc}
+
+Our three mechanisms apply directly beyond Qwen4 to any sparse-attention transformer on CPUs, including DeepSeek-V3.2
+DSA and Mistral~5 (\texttt{nemochonk}), where $k{=}2048$ amplifies the $O(n)$ radix + bitset win to \textbf{23.7$\times$}.
+Notice one nuance in Table~\ref{tab:qsa_mt}: at very small working sets ($\le 8$\,MB, fully L3-resident), aggressive
+software prefetching can add minor issue overhead ($20.9 \to 23.1$\,ms), suggesting that prefetch emission can be gated
+on \texttt{n\_uniq > 2048} (or active working set exceeding half of L3) for optimal performance across all regimes.
+
+% ============================================================================
+\section{Conclusion}
+\label{sec:conc}
+
+Sparse attention on CPUs need not be bottlenecked by irregular gathers, TLB thrashing, or $O(n \log k)$ selection.
+Coalescing each pool's $K$ and $V$ into a single 4\,KB page, streaming 64-byte aligned pool pairs directly into
+\texttt{vdpbf16ps} with cross-phase prefetching, and exploiting IEEE-754 non-negative ordering for $O(n)$ radix + bitset
+top-$k$ selection delivers up to \textbf{1.79$\times$} faster sparse attention, \textbf{3.05$\times$} faster indexing,
+and \textbf{23.7$\times$} faster top-$k$ selection while preserving strict 0-ULP batch invariance for exact speculative
+decoding. All code and benchmarks are open-source at \href{https://github.com/j3k0/gwenedeg}{github.com/j3k0/gwenedeg}.
+
+\end{document}

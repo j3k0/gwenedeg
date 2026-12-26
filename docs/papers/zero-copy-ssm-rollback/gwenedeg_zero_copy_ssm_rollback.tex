@@ -1,0 +1,633 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage[margin=0.60in,top=0.68in,bottom=0.62in,headheight=19pt,columnsep=0.22in]{geometry}
+\usepackage{mathpazo}
+\usepackage[scaled=0.90]{helvet}
+\usepackage{courier}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{color}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{fancyhdr}
+\usepackage[colorlinks=true,linkcolor=linkblue,citecolor=linkblue,urlcolor=linkblue]{hyperref}
+
+\definecolor{linkblue}{rgb}{0.10,0.32,0.62}
+\definecolor{rulegray}{rgb}{0.75,0.77,0.80}
+\definecolor{muted}{rgb}{0.40,0.43,0.48}
+
+\newcommand{\toprule}{\noalign{\hrule height 0.85pt}\noalign{\vskip 2.5pt}}
+\newcommand{\midrule}{\noalign{\vskip 2.0pt}\noalign{\hrule height 0.45pt}\noalign{\vskip 2.5pt}}
+\newcommand{\bottomrule}{\noalign{\vskip 2.0pt}\noalign{\hrule height 0.85pt}}
+
+\makeatletter
+\renewcommand\section{\@startsection{section}{1}{\z@}%
+  {-1.4ex \@plus -0.4ex \@minus -0.2ex}%
+  {0.7ex \@plus 0.2ex}%
+  {\normalfont\large\bfseries\sffamily}}
+\renewcommand\subsection{\@startsection{subsection}{2}{\z@}%
+  {-1.0ex \@plus -0.3ex \@minus -0.1ex}%
+  {0.4ex \@plus 0.1ex}%
+  {\normalfont\normalsize\bfseries\sffamily}}
+\makeatother
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\sffamily\textcolor{muted}{Zero-Copy Speculative Rollback \& Bit-Exact DeltaNet Verification on CPUs}}
+\fancyhead[R]{\footnotesize\sffamily\textcolor{muted}{\thepage}}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{rulegray}\leaders\hrule height \headrulewidth\hfill}}
+
+\setlength{\parskip}{1.0pt}
+\setlength{\parindent}{1em}
+\setlength{\textfloatsep}{6pt plus 2pt minus 2pt}
+\setlength{\dbltextfloatsep}{6pt plus 2pt minus 2pt}
+\setlength{\intextsep}{5pt plus 2pt minus 2pt}
+
+\newcommand{\gw}{\textsc{Gwenedeg}}
+
+\begin{document}
+
+\twocolumn[{%
+\begin{center}
+  {\LARGE\bfseries\sffamily Zero-Copy Speculative Rollback and 0-ULP Bit-Exact\\[3pt]
+  Recurrence Verification for Gated DeltaNet Transformers on CPUs\par}
+  \vspace{8pt}
+  {\normalsize\sffamily Jean-Christophe Hoelt}\\[2pt]
+  {\small\sffamily Fovea (\href{https://fovea.cc/gwenedeg/}{fovea.cc/gwenedeg}) \quad$\cdot$\quad
+  \href{https://github.com/j3k0/gwenedeg}{github.com/j3k0/gwenedeg} \quad$\cdot$\quad December 26, 2026}
+\end{center}
+\vspace{4pt}
+\begin{center}
+\begin{minipage}{0.94\textwidth}
+\small
+\noindent\textbf{Abstract.}\;
+Speculative decoding and Multi-Token Prediction (MTP) rely on inexpensive rollback of rejected draft tokens. In pure
+key--value attention transformers, rollback is a trivial $O(1)$ sequence-length decrement. In hybrid linear-attention
+and state-space models---such as \texttt{Qwen4-35B-A3B}, which combines 30 Gated DeltaNet layers with 10 sparse
+attention layers and 256-expert MoEs---every verified token mutates a non-invertible recurrent matrix state
+($S \in \mathbb{R}^{128\times 128} \times 32\text{ heads} \times 30\text{ layers} = 60.00\text{\,MiB}$, plus
+$3.11\text{\,MiB}$ of causal convolution history, totaling \textbf{63.11\,MiB}). Naive verify-pass checkpointing
+writes $k \times 63.11$\,MiB to DRAM during verification plus a $63.11$\,MiB \texttt{memcpy} on rejection, erasing
+CPU speculative speedups.
+
+We present \texttt{q4e\_rb}, a zero-copy speculative rollback and bit-exact selective replay protocol co-designed with
+L1d-tiled Gated DeltaNet recurrence kernels for x86-64 CPUs. Exploiting the \textbf{84.5$\times$ state-to-input
+asymmetry} between DeltaNet's matrix state (60.00\,MiB) and its per-row post-convolution update inputs
+$(k_t, v_t, \alpha_t, \beta_t)$ (0.71\,MiB; 3.82\,MiB including convolution tails, 16.5$\times$ smaller overall),
+\texttt{q4e\_rb} snapshots $S_{P+1}$ \emph{once}, records compact row inputs for $b \in [1, k{-}1]$, rolls back via an
+$O(1)$ pointer swap (\textbf{0\,B copied}), and replays only the $j$ accepted steps in parallel across all 960 heads
+using the exact SIMD FMA schedule of the forward pass. We further formalize a three-level taxonomy of numerical drift
+showing why even 0.5--1\,ULP discrepancies---from chunkwise WY re-association ($\mathrm{KL} = 1.39{\times}10^{-2}$ via
+MoE router flips), decay factoring mismatches (31.8\% state entries altered in $j{=}3$ steps), or implicit compiler
+FMA contraction (\texttt{-ffp-contract=fast}, 12.2\% entries altered)---break exact \texttt{plain == MTP} parity, and
+how matching un-decayed \texttt{pred\_carry} and L1-resident \texttt{stripe32} kernels eliminate all three at zero
+speed penalty.
+
+On a 16-vCPU AMD EPYC Genoa (Zen~4) host, \texttt{q4e\_rb} cuts total verify-checkpoint and rollback latency by
+\textbf{2.66--5.04$\times$} at $k{=}3$ (5.55 $\to$ 1.10--2.09\,ms on AVX-512; 6.42 $\to$ 1.51--2.47\,ms on AVX2) and
+\textbf{3.41--6.03$\times$} at $k{=}7$ (9.04 $\to$ 1.50--2.65\,ms) with \textbf{0 bits difference} across all
+503.3\,Mbits of matrix state. Paired with L1-tiled DeltaNet kernels (up to \textbf{2.03$\times$} AVX-512 /
+\textbf{1.74$\times$} AVX2) and L3-resident MTP drafting with \textbf{22.7$\times$} faster SIMD masked-logit selection
+(\texttt{rq\_spec\_pick}: 1,697 $\to$ 75\,$\mu$s), end-to-end exact MTP decode reaches \textbf{52.4--53.4\,tok/s} on
+Zen~4 and \textbf{14.4\,tok/s} at 32K context on Haswell AVX2 with 100\% \texttt{plain == MTP} output identity.
+\end{minipage}
+\end{center}
+\vspace{8pt}
+}]
+
+\thispagestyle{empty}
+
+% ============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Speculative decoding~\cite{leviathan2023} and embedded Multi-Token Prediction (MTP)~\cite{gloeckle2024,deepseekv3}
+are among the highest-leverage latency optimizations for CPU LLM inference: verifying $k{+}1$ tokens in one pass
+amortizes DRAM weight streaming across $k{+}1$ rows, lifting arithmetic intensity without changing the target model's
+output distribution. In standard transformer architectures, rolling back rejected drafts is free: the KV cache is
+append-only, so discarding $k{-}j$ rejected tokens merely decrements the sequence-length pointer.
+
+Hybrid linear-attention and state-space transformers break this assumption. Architectures such as Gated
+DeltaNet~\cite{deltanet}, Mamba-2~\cite{mamba2}, and \textbf{Qwen4-35B-A3B} interleave recurrent matrix-state layers
+with sparse attention layers (3:1 ratio in Qwen4: 30 Gated DeltaNet layers and 10 Query-Sparse Attention layers, plus
+256-expert top-8 MoEs and an embedded \texttt{blk.40} MTP head). Every verified token overwrites a fixed-size
+recurrent matrix state $S_t = d_t S_{t-1} + k_t \delta_t^\top$ in place. Because the decay gate $d_t = e^{g_t} \in
+(0, 1]$ can approach zero and floating-point arithmetic is non-invertible, a sequence cannot algebraically unwind
+$S_{P+k+1}$ back to $S_{P+1+j}$ after rejecting draft $j{+}1$.
+
+On a CPU with $\sim$45--100\,GB/s DRAM bandwidth and a 32\,MiB L3 cache, the naive solution---snapshotting every
+intermediate state $S_{P+1}, \dots, S_{P+k}$ during verification and calling \texttt{memcpy} on rejection---is
+catastrophically expensive. In Qwen4-35B-A3B, one full recurrent state occupies \textbf{63.11\,MiB} ($2\times$ Zen~4's
+L3 cache). Verifying $k{=}3$ drafts writes $189.3$\,MiB of checkpoints and copies another $63.11$\,MiB on rejection
+(\textbf{5.55\,ms} on Zen~4 16T)---more time than drafting three tokens itself once MTP drafting fits in L3
+($3 \times 1.24 = 3.72$\,ms)!
+
+Furthermore, hybrid MoE--DeltaNet models expose an acute numerical-stability hazard under speculative verification.
+Sparse top-8/256 MoE routers sit immediately downstream of the DeltaNet layers: even a $10^{-8}$ (1\,ULP) discrepancy
+between plain single-token recurrence and speculative verification or rollback replay can cross a router tie boundary,
+selecting a different expert and causing exact \texttt{plain == MTP} decoding to diverge.
+
+This paper makes four concrete contributions, all implemented in plain C in \gw{} (\texttt{src/forward.c},
+\texttt{src/q4e.h}, \texttt{src/spec.c}) and verified with isolated micro-ablations on AVX-512 and AVX2:
+\begin{enumerate}
+  \setlength{\itemsep}{2pt}
+  \item \textbf{Zero-copy \texttt{q4e\_rb} rollback and parallel SIMD replay (\S\ref{sec:rollback}):} Exploiting the
+        $84.5\times$ asymmetry between DeltaNet's matrix state (60.00\,MiB) and its per-row update inputs
+        (0.71\,MiB; 3.82\,MiB with conv tails), we snapshot $S_{P+1}$ once, swap pointers in $O(1)$ on rejection, and
+        replay only the $j$ accepted steps across all 960 heads in parallel (\textbf{2.66--6.03$\times$} faster than
+        naive checkpointing + \texttt{memcpy}, with \textbf{0 bits diff}).
+  \item \textbf{Three-level 0-ULP equivalence taxonomy (\S\ref{sec:exactness}):} We isolate and quantify three
+        distinct sources of recurrent verification drift---chunkwise WY re-association ($\mathrm{KL} = 1.39{\times}
+        10^{-2}$), decay-factoring mismatch ($31.8\%$ state entries altered in $j{=}3$ steps), and implicit compiler
+        FMA contraction (\texttt{-ffp-contract=fast}, $12.2\%$ entries altered)---establishing the exact invariants
+        required for 0-ULP \texttt{plain == MTP} identity.
+  \item \textbf{L1-tiled 0-ULP DeltaNet recurrence kernels (\S\ref{sec:kernels}):} Un-decayed \texttt{pred\_carry}
+        fusion (verify-checkpoint compatible, $1.18$--$1.26\times$) and L1d-pinned \texttt{stripe32}/\texttt{stripe16}
+        outer tiling ($16$/$8$\,KiB stripes, \textbf{2.03$\times$} AVX-512 / \textbf{1.74$\times$} AVX2 at $n_b{=}512$),
+        bit-identical to single-token decode.
+  \item \textbf{L3-resident MTP drafting \& \texttt{rq\_spec\_pick} (\S\ref{sec:mtp}):} Showing how shrinking the
+        draft classifier into L3 (\texttt{--mtp-vocab 16384}, 27.8\,MB) and accelerating masked-logit selection by
+        \textbf{22.7$\times$} (AVX-512) / \textbf{18.0$\times$} (AVX2) brings drafting down to 1.24\,ms/step, making
+        zero-copy SSM rollback essential for end-to-end speculative speedups.
+\end{enumerate}
+
+% ============================================================================
+\section{Recurrent State Geometry \& Rollback Bottleneck}
+\label{sec:problem}
+
+We ground our analysis in the exact architecture parameters extracted from the \texttt{Qwen4-35B-A3B} GGUF metadata:
+$L_{\text{ssm}} = 30$ Gated DeltaNet layers, $n_k = 16$ key heads, $n_v = 32$ value heads ($960$ recurrent head states
+in total, key head $h_k = h \bmod n_k$), state dimensions $d_k = d_v = 128$, and depthwise causal convolution kernel
+width $K_{\text{conv}} = 4$ over $d_{\text{conv}} = 2 n_k d_k + n_v d_v = 8{,}192$ channels.
+
+At token step $t$, each value head $h \in \{0, \dots, n_v{-}1\}$ receives L2-normalized query and key vectors
+$q_t, k_t \in \mathbb{R}^{128}$ (post-convolution), value vector $v_t \in \mathbb{R}^{128}$, update gate
+$\beta_t = \sigma(\tilde{\beta}_t)$, and log-decay $g_t = a_h \cdot \mathrm{softplus}(\tilde{\alpha}_t + \Delta t_h)
+\le 0$ with $d_t = e^{g_t}$ (clamped to $0$ for $g_t < -80$). The matrix state $S^{(l,h)} \in \mathbb{R}^{128\times
+128}$ (FP32) updates via the gated delta rule~\cite{deltanet}:
+\begin{align}
+  \hat{v}_t &= (d_t S_{t-1})^\top k_t, \qquad \delta_t = \beta_t (v_t - \hat{v}_t), \label{eq:dn_pred}\\
+  S_t &= d_t S_{t-1} + k_t \delta_t^\top, \qquad o_t = S_t^\top q_t. \label{eq:dn_upd}
+\end{align}
+
+\begin{table}[t]
+\centering
+\caption{Exact recurrent state vs.\ \texttt{q4e\_rb} per-row rollback record sizes for \texttt{Qwen4-35B-A3B}
+($L_{\text{ssm}}{=}30$, $n_k{=}16$, $n_v{=}32$, $d_k{=}d_v{=}128$, $K_{\text{conv}}{=}4$, FP32).}
+\label{tab:sizes}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+\textbf{State Component} & \textbf{FP32 Floats} & \textbf{Size (MiB)} & \textbf{Ratio} \\
+\midrule
+DeltaNet matrices $S$ ($30{\times}32{\times}128^2$) & 15,728,640 & 60.000 & $1.0\times$ \\
+DeltaNet conv ring ($30{\times}3{\times}8192$) & 737,280 & 2.813 & --- \\
+PLE conv ($3{\times}3{\times}4{\times}2048$) + QSA pool & 78,848 & 0.301 & --- \\
+\textbf{Total full state (\texttt{s->ssm})} & \textbf{16,544,768} & \textbf{63.113} & \textbf{1.0$\times$} \\
+\midrule
+\texttt{q4e\_rb\_dn}: $(k, v, \alpha, \beta)$ per row & 186,240 & \textbf{0.710} & \textbf{84.5$\times$ vs.\ $S$} \\
+\texttt{q4e\_rb\_conv}: conv + PLE + QSA tail & 816,128 & 3.113 & --- \\
+\textbf{Total \texttt{q4e\_rb} row ($b \ge 1$)} & \textbf{1,002,368} & \textbf{3.824} & \textbf{16.5$\times$ vs.\ full} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:sizes} breaks down the exact memory footprint of one full recurrent state in \gw{}. Each head state
+$S^{(l,h)}$ is $64$\,KiB---already $2\times$ Zen~4's 32\,KiB L1d cache---and across 30 layers the complete state
+(\texttt{s->ssm}) is \textbf{63.11\,MiB} ($1.97\times$ Zen~4's 32\,MiB L3 cache).
+
+\paragraph{The Verify-Pass Bandwidth Tax.}
+Suppose the target sequence is at length $P$ with last accepted token $t$, and the draft model proposes $k$ candidate
+tokens $[d_1, \dots, d_k]$. Verification runs a batched forward pass of $n_b = k{+}1$ rows producing states
+$S_{P+1}, \dots, S_{P+k+1}$. If the target accepts $j \in \{0, \dots, k\}$ drafts, the engine must discard drafts
+$j{+}1 \dots k$ and leave the sequence at state $S_{P+1+j}$:
+\begin{itemize}
+  \setlength{\itemsep}{1pt}
+  \item If $j = k$ (all drafts accepted), \texttt{s->ssm} already holds $S_{P+k+1}$; no rollback is needed.
+  \item If $0 \le j < k$ (rejection at draft $j{+}1$), a naive checkpointing engine must have saved all $k$ states
+        $S_{P+1}, \dots, S_{P+k}$ during verification---writing $k \times 63.11$\,MiB to DRAM---and then execute a
+        $63.11$\,MiB \texttt{memcpy} to restore \texttt{s->ssm} from \texttt{ck[$j$]} (Fig.~\ref{fig:protocol}a).
+\end{itemize}
+At $k{=}3$, naive checkpointing plus \texttt{memcpy} moves $315.6$\,MiB across DRAM ($252.4$\,MiB writes $+$
+$63.11$\,MiB reads), taking \textbf{5.55\,ms} on our 16-vCPU Zen~4 host; at $k{=}7$, it reaches \textbf{9.04\,ms}.
+
+% ============================================================================
+\section{Zero-Copy \texttt{q4e\_rb} Rollback \& Selective Replay}
+\label{sec:rollback}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.93\textwidth]{figs/fig1_rollback_protocol.pdf}
+\caption{Speculative verification and rollback for Gated DeltaNet (\texttt{Qwen4-35B-A3B}, 63.11\,MiB state).
+(a)~Naive checkpointing writes $k \times 63.11$\,MiB during verify plus a 63.11\,MiB \texttt{memcpy} on rejection
+(5.55\,ms at $k{=}3$). (b)~\gw{}'s \texttt{q4e\_rb} snapshots $S_{P+1}$ once, records 3.82\,MiB/row ($0.71$\,MiB
+DeltaNet inputs $+$ $3.11$\,MiB conv tails) for $b \in [1, k{-}1]$, rolls back via an $O(1)$ pointer swap, and
+replays $j$ accepted steps in parallel across all 960 heads (1.10--2.09\,ms, 0-ULP bit-exact).}
+\label{fig:protocol}
+\end{figure*}
+
+The key observation behind \texttt{q4e\_rb} is the structural asymmetry between the \emph{state} and its \emph{state
+transition inputs}. Equations~\eqref{eq:dn_pred}--\eqref{eq:dn_upd} depend only on $(S_{t-1}, k_t, v_t, \alpha_t,
+\beta_t)$---never on $q_t$, output gate $z_t$, QSA attention, hyper-connections, or MoE layers. Per verify row, storing
+the post-convolution key heads ($n_k d_k$), value heads ($n_v d_v$), and gate scalars ($2 n_v$) across all 30 DeltaNet
+layers occupies only:
+\begin{equation}
+  30(16{\cdot}128 + 32{\cdot}128 + 64)\cdot 4\text{\,B} = 744{,}960\text{\,B} = 0.710\text{\,MiB},
+\end{equation}
+which is \textbf{84.5$\times$ smaller} than the 60.00\,MiB matrix state $S$. Recording the depthwise convolution ring
+history plus PLE/QSA raw tails adds 3.113\,MiB/row, avoiding convolution replay on rollback and keeping total
+per-row metadata at \textbf{3.824\,MiB} (\textbf{16.5$\times$ smaller} than a full 63.11\,MiB checkpoint).
+
+\begin{center}
+\fbox{\begin{minipage}{0.95\columnwidth}
+\footnotesize\sffamily
+\textbf{Algorithm 1: Zero-Copy \texttt{q4e\_rb} Verify \& Rollback}\vspace{2pt}\hrule\vspace{3pt}
+\textbf{0. Pre-fault (\texttt{src/forward.c}):} Allocate \texttt{s->ssm} and checkpoint buffers with
+\texttt{MADV\_POPULATE\_WRITE}, eliminating first-touch minor page faults during verify.\\
+\textbf{1. Plan (\texttt{ck\_plan}):} When a verify pass requests $m \in [2, 16]$ consecutive single-row checkpoints at
+$P{+}1 \dots P{+}m$, allocate \emph{one} full checkpoint slot $b_0$ for $P{+}1$ and set \texttt{s->q4e\_rb\_on = 1}.\\
+\textbf{2. Verify pass ($b = 0 \dots k$):}
+\begin{itemize}
+  \setlength{\itemsep}{1pt}\setlength{\topsep}{1pt}
+  \item At $b{=}0$: copy $S_{P+1}$ and conv/PLE/QSA tails into \texttt{ck[$b_0$]} once (63.11\,MiB).
+  \item At $b \in [1, k{-}1]$: inside the DeltaNet loop, copy $(k_b, v_b, \alpha_b, \beta_b)$ into
+        \texttt{q4e\_rb\_dn[$b{-}1$]} (0.71\,MiB) and conv/PLE/QSA tails into \texttt{q4e\_rb\_conv[$b{-}1$]} (3.11\,MiB).
+        Skip all full-$S$ checkpoint writes.
+\end{itemize}
+\textbf{3. Truncate to $n = P{+}1{+}j$ ($0 \le j < k$):}
+\begin{itemize}
+  \setlength{\itemsep}{1pt}\setlength{\topsep}{1pt}
+  \item \textbf{$O(1)$ pointer swap:} Exchange \texttt{s->ssm} $\leftrightarrow$ \texttt{ck[$b_0$].st} and update
+        embedded PLE/QSA slice pointers (\texttt{q4e\_ssm\_repoint}). Zero 63.11\,MiB \texttt{memcpy}.
+  \item \textbf{If $j = 0$:} Done! State is $S_{P+1}$ in 0.000\,ms.
+  \item \textbf{If $j > 0$:} Copy \texttt{q4e\_rb\_conv[$j{-}1$]} (3.11\,MiB, $\sim$0.10\,ms) into \texttt{s->ssm}, then
+        dispatch \texttt{q4e\_rb\_replay\_worker} via atomic work-stealing across all $30 \times 32 = 960$ heads,
+        replaying $\mathrm{step} = 0 \dots j{-}1$ with the identical SIMD FMA schedule as forward.
+\end{itemize}
+\end{minipage}}
+\end{center}
+
+\paragraph{DRAM Traffic Analysis.}
+For a verify pass of $k$ drafts ending in rejection at $j \in [0, k{-}1]$:
+\begin{itemize}
+  \setlength{\itemsep}{1pt}
+  \item \textbf{Naive + \texttt{memcpy}:} writes $(k{+}1)\times 63.11$\,MiB and reads $63.11$\,MiB. At $k{=}3$:
+        $252.4$\,MiB writes $+$ $63.11$\,MiB reads $= 315.6$\,MiB.
+  \item \textbf{\texttt{q4e\_rb} ($j{=}0$):} writes $63.11 + (k{-}1)\times 3.82$\,MiB and copies 0\,B on rollback. At
+        $k{=}3$: $70.8$\,MiB total (\textbf{4.46$\times$ less DRAM traffic}).
+  \item \textbf{\texttt{q4e\_rb} ($j > 0$):} adds one 3.11\,MiB conv restore plus $j$ sequential passes over each head's
+        64\,KiB $S_h$---crucially, each worker thread executes \emph{all $j$ replay steps on head $(l, h)$ back-to-back}
+        while $S_h$ stays resident in its private 1\,MiB L2 cache! Thus replay reads $S_h$ from DRAM \emph{at most once}
+        regardless of $j$, making $j{=}1$ through $j{=}6$ nearly constant-time (0.82--1.03\,ms across 960 heads).
+\end{itemize}
+
+% ============================================================================
+\section{Three-Level 0-ULP Equivalence Taxonomy}
+\label{sec:exactness}
+
+A central lesson of building exact speculative decoding for hybrid MoE--DeltaNet models is that ``small'' floating-point
+differences ($10^{-8}$--$10^{-5}$) do not remain small. In Qwen4-35B-A3B, 30 DeltaNet layers feed directly into 40
+sparse MoE routers selecting top-8 of 256 experts. Whenever two execution paths (e.g., plain decode vs.\ batched
+verification, or forward vs.\ rollback replay) differ by even a few ULPs on a router logit near the 8th/9th rank
+boundary, they dispatch different experts, amplifying a $10^{-8}$ perturbation into macro-scale logit divergence and
+breaking lossless \texttt{plain == MTP} parity.
+
+Across our development and isolated ablations, we identified three distinct levels at which 0-ULP equivalence breaks:
+
+\begin{table}[t]
+\centering
+\caption{Three-level taxonomy of numerical drift in Gated DeltaNet verification and replay (Zen~4 AVX-512).}
+\label{tab:drift}
+\scriptsize
+\setlength{\tabcolsep}{2.2pt}
+\begin{tabular}{@{}llll@{}}
+\toprule
+\textbf{Level} & \textbf{Mechanism} & \textbf{Measured Impact} & \textbf{Fix} \\
+\midrule
+1. Algo. & Chunkwise WY & $\max|\Delta S|{\le}2.3{\times}10^{-6}$, & Sequential \\
+         & ($C{=}64$ GEMM) & \textbf{KL $1.39{\times}10^{-2}$} (MoE flips) & FMA loop \\
+\midrule
+2. Algeb. & Factored vs.\ un- & \textbf{31.8\%} of $S$ ($j{=}3$); & Match \texttt{vdec} \\
+          & factored \texttt{vdec} & \textbf{38.6\%} ($n_b{=}16$, $2.24{\times}10^{-8}$) & placement \\
+\midrule
+3. Comp. & \texttt{-ffp-contract} & \textbf{12.2\%} of $S$ ($n_b{=}16$, & \texttt{-ffp-contract} \\
+         & \texttt{=fast} (\texttt{v - p*d}) & $1.58{\times}10^{-8}$) vs.\ \texttt{pred\_carry} & \texttt{=off} (0 bits) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Level 1: Macro-Algorithmic Re-Association (Chunkwise WY).}
+Chunkwise WY reformulation~\cite{deltanet} ($C{=}64$) replaces sequential state updates with $4{\times}64$ inter-chunk
+GEMMs plus $O(C^2)$ triangular solves. While effective on GPU Tensor Cores, on our Zen~4 CPU it failed on both speed
+and determinism: (i)~$C{=}64$ WY performs $\sim 2\times$ the FLOPs of sequential recurrence, saving only \textbf{6\,ms}
+(0.6\%) on a 1,000\,ms $n_b{=}512$ pass because Zen~4 was already near peak FP32 FMA throughput (779\,GFLOP/s); and
+(ii)~despite standalone accuracy $\max|\Delta o| \le 2.2{\times}10^{-5}$ and $\max|\Delta S| \le 2.3{\times}10^{-6}$,
+re-associating sums flipped 8th/9th MoE expert selections across 40 layers, driving full-model \texttt{-b 63} vs.\
+\texttt{-b 64} divergence to $\mathrm{mean\_KL} = \mathbf{1.39\times 10^{-2}}$ (top-1 agreement 101/107). Keeping
+sequential recurrence (accelerated via L1 tiling, \S\ref{sec:kernels}) restored \textbf{0.000e+00} batch invariance.
+
+\paragraph{Level 2: Algebraic Decay Factoring (\texttt{vdec} Placement).}
+In Eq.~\eqref{eq:dn_pred}, factoring the scalar decay $d_t$ outside the inner $d_k{=}128$ reduction loop:
+\begin{equation}
+  \hat{v}_t = d_t \cdot \sum_{i=0}^{127} S_{i,:}\,k_{t,i}
+  \quad\text{vs.}\quad
+  \sum_{i=0}^{127} (d_t S_{i,:})\,k_{t,i}
+  \label{eq:vdec_factor}
+\end{equation}
+eliminates 128 vector multiplications per head per token on AVX-512. However, because floating-point multiplication
+does not distribute exactly over FMA accumulation, factoring $d_t$ in the forward kernel while leaving
+\texttt{q4e\_rb\_replay\_worker} unfactored alters \textbf{5,209 / 16,384 (31.8\%)} of matrix entries after just
+$j{=}3$ replay steps (and \textbf{6,330 / 16,384 = 38.6\%} over $n_b{=}16$, $\max|\Delta S| = 2.24{\times}10^{-8}$),
+immediately breaking \texttt{plain == MTP} parity. Matching the factored form in both forward and replay restores exact
+bitwise identity (\texttt{0 bits diff}).
+
+\paragraph{Level 3: Implicit Compiler FMA Contraction (\texttt{-ffp-contract=fast}).}
+Even when a programmer writes identical explicit SIMD intrinsics (\texttt{\_mm512\_mul\_ps} followed by
+\texttt{\_mm512\_sub\_ps}) across two kernels, GCC \texttt{-O3} enables \texttt{-ffp-contract=fast} by default. In our
+isolated audit of \texttt{ro\_pass1}, \texttt{pred\_carry}, and \texttt{stripe32}:
+\begin{itemize}
+  \setlength{\itemsep}{1pt}
+  \item In \texttt{ro\_pass1} and \texttt{stripe32}, \texttt{p0 = mul(p0, vdec)} is immediately consumed in the same
+        basic block by \texttt{sub(vr, p0)}, so GCC contracts both into a single \texttt{vfnmadd231ps} (removing one
+        FP32 rounding step).
+  \item In \texttt{pred\_carry}, \texttt{store(pred\_carry, mul(pp0, vdec\_nx))} writes the rounded product to a stack
+        buffer across loop iterations $b \to b{+}1$, blocking contraction.
+\end{itemize}
+This hidden 0.5-ULP asymmetry mutated \textbf{1,993 / 16,384 (12.2\%)} of state elements after 16 steps
+($\max|\Delta S| = 1.58{\times}10^{-8}$) under \texttt{-O3}. Compiling with \texttt{-ffp-contract=off} (while retaining
+explicit \texttt{\_mm512\_fmadd\_ps} in all inner loops) incurs zero performance penalty and yields \textbf{0 bits
+difference} across all four kernels: \texttt{ro\_pass1 == pred\_carry == stripe32 == q4e\_rb\_replay}.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.92\textwidth]{figs/fig2_rollback_ablations.pdf}
+\caption{Isolated 16-thread Zen~4 rollback ablations (30 layers $\times$ 32 heads, 63.11\,MiB pre-faulted state).
+(a)~Total verify-save $+$ rollback latency across draft count $k \in \{1, 2, 3, 5, 7\}$: \texttt{q4e\_rb} beats naive
+checkpointing $+$ \texttt{memcpy} by \textbf{2.66--5.04$\times$} at $k{=}3$ and \textbf{3.41--6.03$\times$} at
+$k{=}7$. (b)~Rollback-only breakdown vs.\ accepted drafts $j$: $O(1)$ swap takes 0.00\,ms at $j{=}0$, while L2-hot
+parallel SIMD replay stays near 0.9--1.1\,ms across $j{=}1 \dots 6$ (vs.\ 3.04\,ms \texttt{memcpy} floor).}
+\label{fig:rollback_ablation}
+\end{figure*}
+
+% ============================================================================
+\section{L1-Tiled 0-ULP DeltaNet Recurrence Kernels}
+\label{sec:kernels}
+
+A single $128{\times}128$ FP32 head state $S_h$ occupies 64\,KiB---twice Zen~4's 32\,KiB L1d cache. A naive 2-pass
+implementation sweeps $S_h$ from L2 twice per token (Pass~1 reads $S_h$, writes $d_t S_{t-1}$ back to $S_h$, and
+accumulates $\hat{v}_t$; Pass~2 reads $d_t S_{t-1}$, writes $S_t$, and accumulates $o_t$). We replace this with three
+0-ULP-equivalent regimes selected by batch size $n_b$ and checkpoint state:
+
+\begin{enumerate}
+  \setlength{\itemsep}{2pt}
+  \item \textbf{Read-Only Pass~1 ($n_b{=}1$, plain decode):} Pass~1 computes $\hat{v}_t$ without writing $d_t S_{t-1}$
+        back to $S_h$, halving state write traffic; Pass~2 computes $S_t = \mathrm{fmadd}(k_i, \delta, d_t S_{i,:})$ in
+        place.
+  \item \textbf{Verify-Safe 1-Pass \texttt{pred\_carry} ($1 < n_b < 8$, or active checkpoints):} For every $b{+}1 <
+        n_b$, we precompute $(k_{b+1}, d_{b+1})$ and tile the column dimension $d_v{=}128$ into L1d-resident strips
+        ($j_0 \in \{0, 64\}$ = 32\,KiB using 18 ZMMs on AVX-512; $j_0 \in \{0, 16, \dots, 112\}$ using 14 YMMs on AVX2,
+        strictly zero register spills). Each strip reads $S_h$ once, writes the \emph{un-decayed} $S_{b+1}$, accumulates
+        $o_b$, and simultaneously accumulates $\hat{v}_{b+1}$ into \texttt{pred\_carry}. Because $S_h$ remains
+        un-decayed $S_{b+1}$ at the end of token $b$, this 1-pass fusion works even when verify checkpoints are active
+        (\texttt{s->ckw.n > 0})!
+  \item \textbf{L1-Resident Outer-Tiled \texttt{stripe32} / \texttt{stripe16} ($n_b \ge 8$, prefill):} When no
+        intermediate checkpoints are needed, we invert the $(b, j_0)$ loop nest: copy a vertical stripe
+        \texttt{S\_loc[128][32]} (\textbf{16\,KiB} on AVX-512; \texttt{S\_loc[128][16]} = \textbf{8\,KiB} on AVX2) into
+        an aligned stack buffer, execute all $n_b$ sequential tokens inside L1d using the exact fused
+        \texttt{pred\_carry} FMA schedule, and write the stripe back to $S_h$ \emph{once}. This cuts L2/DRAM traffic for
+        $S_h$ by $n_b\times$ (up to $512\times$) while preserving 0-ULP identity with $n_b{=}1$.
+\end{enumerate}
+
+% ============================================================================
+\section{L3-Resident MTP Drafting \& \texttt{rq\_spec\_pick}}
+\label{sec:mtp}
+
+Why does saving 3.5--7.5\,ms of SSM rollback matter on a CPU? Because once drafting itself is optimized for the CPU
+cache hierarchy, naive rollback becomes larger than the entire drafting phase! Qwen4-35B-A3B embeds an MTP transformer
+block (\texttt{blk.40}) predicting $t{+}2$ from $(h_t, e_{t+1})$. Profiling uncovered two bottlenecks in CPU drafting:
+
+\paragraph{1. Classifier L3 Cache Cliff (\texttt{--mtp-vocab 16384}).}
+The full \texttt{Q6\_K} output head ($248{,}320 \times 2048$) occupies $\sim$210\,MB. Even a 32,768-token draft subset
+requires 55.6\,MB---exceeding Zen~4's 32\,MiB L3 cache and streaming from DRAM on every draft token. Restricting
+\texttt{--mtp-vocab} to \texttt{16384} shrinks the draft classifier to \textbf{27.8\,MB}, fitting entirely inside L3.
+Because the target model always verifies over the full 248,320 vocabulary, restricting the draft subset has \textbf{zero
+effect on exactness or output distribution}.
+
+\paragraph{2. SIMD Masked-Logit Selection (\texttt{rq\_spec\_pick}).}
+With \texttt{--mtp-vocab 16384}, the 231,936 inactive logits are masked to \texttt{RQ\_LOGIT\_OFF} ($-10^{30}$).
+Computing the adaptive stopping probability $p_1 = 1 / \sum_i e^{l_i - m}$ (threshold $\tau{=}0.5$) naively executed
+248,320 scalar \texttt{expf()} calls per draft step---\textbf{1.70\,ms wasted on underflowing zeros}! In
+\texttt{src/spec.c}, we replaced this with an AVX-512 / AVX2 scan that finds $m = \max_i l_i$ and skips all lanes with
+$l_i \le m - 88.0$ (since $e^{-88.73} = 0$ in IEEE-754 FP32), calling \texttt{expf()} only on active lanes above
+threshold via \texttt{ctz} bitmask iteration. Combined with repacking \texttt{blk.40}, \texttt{mtp\_eh\_proj}, and
+\texttt{mtp\_hc\_head}, total MTP draft latency dropped $2.1\times$ from 2.60\,ms/step to \textbf{1.24\,ms/step}
+(AVX-512 14T) and \textbf{1.71\,ms/step} (AVX2 12T). At 3.72\,ms for 3 drafts, a 5.55\,ms naive SSM rollback would have
+dominated speculative overhead; \texttt{q4e\_rb} reduces it to 1.10--2.09\,ms.
+
+% ============================================================================
+\section{Experimental Evaluation}
+\label{sec:eval}
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=0.92\textwidth]{figs/fig3_deltanet_and_mtp.pdf}
+\caption{(a)~960-head DeltaNet recurrence kernel speedup vs.\ baseline 2-pass across $n_b \in \{1, 4, 8, 64, 512\}$
+(Zen~4 16T, 60.0\,MiB state): verify-safe \texttt{pred\_carry} wins at $n_b{=}4$ ($1.18\times$), while L1d-pinned
+\texttt{stripe32}/\texttt{stripe16} reaches \textbf{2.03$\times$} (AVX-512) and \textbf{1.74$\times$} (AVX2) at
+$n_b{=}512$ with 0-ULP parity. (b)~Masked-logit \texttt{rq\_spec\_pick} latency ($V{=}248{,}320$, $\tau{=}0.5$):
+threshold-skipping SIMD cuts selection latency by \textbf{22.7$\times$} at \texttt{--mtp-vocab 16384}
+(1,697 $\to$ 75\,$\mu$s, \texttt{exact=1}).}
+\label{fig:dn_mtp}
+\end{figure*}
+
+\subsection{Setup \& Methodology}
+All isolated micro-ablations were run on a 16-vCPU AMD EPYC Genoa (Zen~4) Linux VM (32\,KiB L1d, 1\,MiB L2/core,
+32\,MiB L3, 30\,GiB RAM, AVX-512 VNNI/VBMI/BF16) using GCC with \texttt{-O3 -ffp-contract=off} under both native
+AVX-512 (\texttt{-march=native}) and pure AVX2 (\texttt{-march=x86-64-v3}, zero AVX-512 instructions) on the exact
+\texttt{Qwen4-35B-A3B} DeltaNet geometry ($L_{\text{ssm}}{=}30$, $n_k{=}16$, $n_v{=}32$, $d_k{=}d_v{=}128$, 63.11\,MiB
+pre-faulted state). Each kernel reports the median over 15 timed runs after warmup. End-to-end results are reported on
+the same Zen~4 host (\texttt{UD-IQ4\_XS}, \texttt{-k q8-dot}) and on an Intel Xeon E5-1650~v3 Haswell AVX2 host
+(6C/12T, 251\,GiB RAM, \texttt{Q8\_0}).
+
+\subsection{Isolated Ablation 1: \texttt{q4e\_rb} Verify \& Rollback}
+
+Table~\ref{tab:rollback} and Fig.~\ref{fig:rollback_ablation} quantify verify checkpointing and rollback latency across
+$k \in \{1, 2, 3, 5, 7\}$ and accepted lengths $j \in [0, k{-}1]$:
+\begin{itemize}
+  \setlength{\itemsep}{1pt}
+  \item \textbf{Verify-save speedup:} Replacing $k$ full 63.11\,MiB snapshots with one 63.11\,MiB snapshot plus
+        $(k{-}1)\times 3.82$\,MiB row records accelerates verify checkpointing by \textbf{2.28$\times$} at $k{=}3$
+        (2.51 $\to$ 1.10\,ms) and \textbf{4.01$\times$} at $k{=}7$ (6.00 $\to$ 1.50\,ms) on AVX-512 (\textbf{2.22--4.07$\times$} on AVX2).
+  \item \textbf{Zero-copy $j{=}0$ rejection:} Eliminating the 3.04\,ms \texttt{memcpy} via pointer swap yields
+        \textbf{5.04$\times$} total speedup at $k{=}3$ (5.55 $\to$ 1.10\,ms) and \textbf{6.11$\times$} at $k{=}5$
+        (7.48 $\to$ 1.22\,ms).
+  \item \textbf{L2-hot parallel replay ($j > 0$):} Because each worker runs all $j$ steps on a head's 64\,KiB $S_h$
+        inside L2, total rollback latency (0.10--0.14\,ms conv restore $+$ 0.82--1.03\,ms SIMD replay) grows by only
+        0.18\,ms between $j{=}1$ and $j{=}6$, remaining \textbf{2.66--3.41$\times$} faster than naive even in the
+        worst-case $j{=}k{-}1$ rejection!
+  \item \textbf{Bit-exactness:} Across all 960 heads (503.3\,Mbits of matrix state), \texttt{memcmp} confirms
+        \textbf{0 bits difference} between forward sequential execution and \texttt{q4e\_rb} rollback $+$ replay on
+        both AVX-512 and AVX2.
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\caption{Isolated 16T Zen~4 verify-save and rollback latency (ms, 63.11\,MiB state; rollback \texttt{memcpy} =
+3.04\,ms AVX-512 / 3.05\,ms AVX2). All \texttt{q4e\_rb} entries verified 0-ULP bit-exact.}
+\label{tab:rollback}
+\scriptsize
+\setlength{\tabcolsep}{2.8pt}
+\begin{tabular}{@{}lcrrrrr@{}}
+\toprule
+\textbf{ISA} & \textbf{$k$} & \textbf{NaiveCk} & \textbf{Naive+Mc} & \textbf{\texttt{q4e} $j{=}0$} & \textbf{\texttt{q4e} $j{=}k{-}1$} & \textbf{Speedup} \\
+\midrule
+AVX-512 & 1 & 1.17 & 4.21 & \textbf{1.13} & \textbf{1.13} & 3.72$\times$ \\
+AVX-512 & 2 & 1.95 & 4.99 & \textbf{1.11} & \textbf{2.10} & 2.38--4.49$\times$ \\
+AVX-512 & 3 & 2.51 & 5.55 & \textbf{1.10} & \textbf{2.01} & \textbf{2.75--5.04$\times$} \\
+AVX-512 & 5 & 4.45 & 7.48 & \textbf{1.22} & \textbf{2.34} & \textbf{3.20--6.11$\times$} \\
+AVX-512 & 7 & 6.00 & 9.04 & \textbf{1.50} & \textbf{2.65} & \textbf{3.41--6.03$\times$} \\
+\midrule
+AVX2    & 3 & 3.37 & 6.42 & \textbf{1.51} & \textbf{2.47} & \textbf{2.60--4.24$\times$} \\
+AVX2    & 5 & 5.19 & 8.24 & \textbf{1.46} & \textbf{2.60} & \textbf{3.17--5.66$\times$} \\
+AVX2    & 7 & 7.10 & 10.15 & \textbf{1.74} & \textbf{3.09} & \textbf{3.29--5.82$\times$} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Isolated Ablation 2: DeltaNet Recurrence Kernels}
+
+Table~\ref{tab:dn_kernels} and Fig.~\ref{fig:dn_mtp}a isolate all four DeltaNet recurrence kernels across $n_b \in
+\{1, 4, 8, 64, 512\}$ on all 960 heads (60.0\,MiB state). At $n_b{=}1$ decode, Read-Only Pass~1 removes half the state
+write traffic ($0.74 \to 0.69$\,ms AVX-512; $0.80 \to 0.70$\,ms AVX2, $1.15\times$). At $n_b{=}4$ (MTP3 verify),
+verify-safe \texttt{pred\_carry} is fastest on AVX-512 ($0.96 \to 0.82$\,ms, \textbf{1.18$\times$}). Once $n_b \ge 8$,
+outer-tiling $S_h$ in L1d (\texttt{stripe32} = 16\,KiB AVX-512; \texttt{stripe16} = 8\,KiB AVX2) dominates, reaching
+\textbf{2.03$\times$} (51.09 $\to$ 25.15\,ms) on AVX-512 and \textbf{1.74$\times$} (89.26 $\to$ 51.39\,ms) on AVX2 at
+$n_b{=}512$. Note why AVX2 \texttt{pred\_carry} without outer tiling is neutral at $n_b{=}512$ ($0.97\times$): because
+AVX2 keeps \texttt{vdec} unfactored inside the inner loop, the extra \texttt{vmulps} offsets L2 traffic savings unless
+$S_h$ is pinned in L1d across tokens via \texttt{stripe16}.
+
+\begin{table}[t]
+\centering
+\caption{960-head DeltaNet recurrence latency (ms, Zen~4 16T, 60.0\,MiB state). \texttt{RO-P1}, \texttt{PredC}, and
+\texttt{Stripe} are 0-ULP bit-identical (\texttt{memcmp == 0}) on both ISAs.}
+\label{tab:dn_kernels}
+\scriptsize
+\setlength{\tabcolsep}{3.0pt}
+\begin{tabular}{@{}lcrrrrrr@{}}
+\toprule
+\textbf{ISA} & \textbf{$n_b$} & \textbf{Base2P} & \textbf{RO-P1} & \textbf{PredC} & \textbf{Stripe} & \textbf{Best} \\
+\midrule
+AVX-512 & 1   & 0.744 & \textbf{0.687} & 0.697 & 0.725 & 1.08$\times$ \\
+AVX-512 & 4   & 0.958 & 0.844 & \textbf{0.816} & 0.858 & 1.18$\times$ \\
+AVX-512 & 8   & 1.236 & 1.094 & 1.157 & \textbf{0.951} & 1.30$\times$ \\
+AVX-512 & 64  & 6.440 & 5.431 & 5.119 & \textbf{3.486} & \textbf{1.85$\times$} \\
+AVX-512 & 512 & 51.086 & 42.753 & 41.899 & \textbf{25.152} & \textbf{2.03$\times$} \\
+\midrule
+AVX2    & 1   & 0.802 & \textbf{0.698} & 0.699 & 0.785 & 1.15$\times$ \\
+AVX2    & 4   & 1.143 & 1.185 & 1.234 & \textbf{1.027} & 1.11$\times$ \\
+AVX2    & 64  & 12.067 & 12.167 & 11.385 & \textbf{7.145} & \textbf{1.69$\times$} \\
+AVX2    & 512 & 89.256 & 93.110 & 92.149 & \textbf{51.393} & \textbf{1.74$\times$} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Isolated Ablation 3: \texttt{rq\_spec\_pick} \& End-to-End Parity}
+Fig.~\ref{fig:dn_mtp}b shows our isolated \texttt{rq\_spec\_pick} microbenchmark ($V{=}248{,}320$, $\tau{=}0.5$, sharp
+draft distribution requiring full scan). At the L3-resident setting \texttt{--mtp-vocab 16384}, scalar \texttt{expf()}
+consumes \textbf{1,696.9\,$\mu$s} per draft step; SIMD threshold-skipping (\texttt{cut = mx - 88.0f}) cuts this to
+\textbf{74.7\,$\mu$s} on AVX-512 (\textbf{22.7$\times$}) and \textbf{89.2\,$\mu$s} on AVX2 (\textbf{18.0$\times$}),
+with exact argmax and $p_1$ parity (\texttt{exact=1}).
+
+End-to-end in \gw{} on \texttt{Qwen4-35B-A3B} (Table~\ref{tab:e2e}), combining \texttt{q4e\_rb}, L1-tiled DeltaNet
+kernels, and L3-resident MTP3 drafting (\texttt{-G 3 --tau 0.5 --mtp-vocab 16384}) delivers net speculative decode
+speedups across both Zen~4 AVX-512 and Haswell AVX2 while maintaining \textbf{100\% exact \texttt{plain == MTP}
+output parity} across dense, 8K sparse QSA, and 32K long-context prompts.
+
+\begin{table}[t]
+\centering
+\caption{End-to-end exact MTP3 decode throughput in \gw{} (\texttt{-G 3 --tau 0.5 --mtp-vocab 16384}, 100\% exact
+\texttt{plain == MTP} token parity).}
+\label{tab:e2e}
+\scriptsize
+\setlength{\tabcolsep}{2.4pt}
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+\textbf{Host / ISA / Quant} & \textbf{Workload} & \textbf{Plain} & \textbf{MTP3} & \textbf{Gain} \\
+\midrule
+Zen~4 AVX-512 (\texttt{UD-IQ4\_XS}, 12T) & 128K \texttt{tg128} & 41.3 & \textbf{53.4} & \textbf{+29\%} \\
+Zen~4 AVX-512 (\texttt{UD-IQ4\_XS}, 16T) & 8K QSA \texttt{tg128} & 47.2 & \textbf{52.4} & \textbf{+11\%} \\
+Zen~4 AVX2 (\texttt{UD-IQ4\_XS}, 12T) & C coding \texttt{tg256} & 33.9 & \textbf{45.3} & \textbf{+34\%} \\
+Haswell AVX2 (\texttt{Q8\_0}, 12T) & 32K (89\% acc) & 9.0 & \textbf{14.4} & \textbf{+60\%} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ============================================================================
+\section{Related Work \& Generality}
+\label{sec:related}
+
+Lossless speculative decoding~\cite{leviathan2023} and MTP heads~\cite{gloeckle2024,deepseekv3} assume cheap draft
+rollback. Existing CPU engines such as \texttt{llama.cpp}~\cite{llamacpp} and \texttt{ik\_llama.cpp}~\cite{ikllama}
+either disable speculative decoding on recurrent-state hybrids or pay full state-checkpoint copy overhead. While we
+evaluated \texttt{q4e\_rb} on Gated DeltaNet~\cite{deltanet}, the underlying design---exploiting the $O(d_k d_v)$ state
+vs.\ $O(d_k + d_v)$ update-input asymmetry via one base snapshot, $O(1)$ pointer swap, and L2-hot bit-exact SIMD
+replay---applies directly to any rank-1 / low-rank recurrent architecture, including Mamba-2~\cite{mamba2}, RWKV-7, and
+Gated DeltaProduct.
+
+\paragraph{Limitations.}
+Our current \texttt{q4e\_rb} implementation copies the 3.11\,MiB convolution ring tail per intermediate verify row so
+rollback skips depthwise convolution replay. Recording only the single incoming pre-conv vector per layer
+($\sim$0.94\,MiB/row) and replaying the width-4 convolution could shrink intermediate records by a further $2\times$,
+which we leave as future work for wider draft trees ($k \ge 8$).
+
+% ============================================================================
+\section{Reproducibility}
+\label{sec:repro}
+
+The full \texttt{q4e\_rb} rollback protocol, L1-tiled DeltaNet kernels, and vectorized \texttt{rq\_spec\_pick} are
+open-source (MIT License) in \gw{} at \href{https://github.com/j3k0/gwenedeg}{github.com/j3k0/gwenedeg}
+(\texttt{src/forward.c}, \texttt{src/q4e.h}, \texttt{src/spec.c}). End-to-end exact \texttt{plain == MTP} parity on
+\texttt{Qwen4-35B-A3B} is reproduced directly via:
+{\scriptsize
+\begin{verbatim}
+OMP_NUM_THREADS=16 ./gwenedeg MODEL --repack \
+  -k q8-dot -c 131072 -b 2048 -D mtp -G 3 \
+  --tau 0.5 --mtp-vocab 16384 -m generate -t 0 -n 128
+\end{verbatim}}
+
+% ============================================================================
+\begin{thebibliography}{9}
+\footnotesize
+\setlength{\itemsep}{2pt}
+
+\bibitem{leviathan2023}
+Y.~Leviathan, M.~Kalman, and Y.~Matias, ``Fast inference from transformers via speculative decoding,''
+in \emph{Proc.\ ICML}, 2023.
+
+\bibitem{gloeckle2024}
+F.~Gloeckle, B.~Y.~Idrissi, B.~Rozi\`ere, D.~Lopez-Paz, and G.~Synnaeve, ``Better \& faster large language models via
+multi-token prediction,'' in \emph{Proc.\ ICML}, 2024.
+
+\bibitem{deepseekv3}
+DeepSeek-AI, ``DeepSeek-V3 Technical Report,'' \emph{arXiv:2412.19437}, 2024.
+
+\bibitem{deltanet}
+S.~Yang, B.~Wang, Y.~Zhang, Y.~Shen, and Y.~Kim, ``Gated Delta Networks: Improving Mamba2 with Delta Rule,''
+in \emph{Proc.\ ICLR}, 2025.
+
+\bibitem{mamba2}
+T.~Dao and A.~Gu, ``Transformers are SSMs: Generalized Models and Efficient Algorithms Through Structured State Space
+Duality,'' in \emph{Proc.\ ICML}, 2024.
+
+\bibitem{llamacpp}
+G.~Gerganov et al., \emph{llama.cpp: LLM inference in C/C++}, \url{https://github.com/ggml-org/llama.cpp}, 2023--2026.
+
+\bibitem{ikllama}
+I.~Kawakami (ikawrakow), \emph{ik\_llama.cpp: llama.cpp fork with SOTA quants and improved CPU performance},
+\url{https://github.com/ikawrakow/ik_llama.cpp}, 2024--2026.
+
+\end{thebibliography}
+
+\end{document}

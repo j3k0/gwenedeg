@@ -7,14 +7,14 @@
  "notes": "Canonical current benchmark & recipe dataset for fovea.cc/gwenedeg (v0.11). Snapshot of current performance; unmeasured CPU entries remain marked estimated: true.",
  "hero": {
   "model": "Qwen4-35B-A3B",
-  "quant": "Q4T-v1 / UD-IQ4_XS --repack",
-  "prefill_tok_s": 478,
+  "quant": "UD-IQ4_XS / Q4T-v1 --repack",
+  "prefill_tok_s": 687,
   "prefill_peak_tok_s": 687,
-  "decode_tok_s": 41.3,
+  "decode_tok_s": 47.2,
   "mtp_decode_tok_s": 53.4,
   "mtp_decode_peak_tok_s": 53.4,
-  "context": "128K",
-  "footnote": "16-vCPU AMD EPYC Genoa (Zen 4) VM, 12 threads (peak 16T -b 2048 8K QSA: 687.3 pp / 52.4 MTP tg), 30 GiB RAM, warm page cache (v0.11, 2026-12-26)."
+  "context": "256K",
+  "footnote": "16-vCPU AMD EPYC Genoa (Zen 4) VM, 16T -b 2048 8K QSA (687.3 tok/s prefill, 47.2 tok/s plain / 52.4–53.4 tok/s exact MTP decode; 12T head-to-head vs ik_llama.cpp below), 30 GiB RAM, q8-dot KV, warm page cache (v0.11, 2026-12-26)."
  },
  "qwen4_zen4": {
   "title": "Qwen4-35B-A3B on Zen 4 AVX-512 VNNI (same-box head-to-head)",

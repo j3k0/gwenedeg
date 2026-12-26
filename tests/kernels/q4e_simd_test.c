@@ -363,5 +363,61 @@ int main(void) {
         if (ok_l) printf("  PASS Q8_0/rp-tiled k=%d nrows=%d nb={1,2,3,5,35,64} bit-exact\n", kl, rl);
         free(out_nb); free(out_ref1); free(xl); free(kp); free(w);
     }
+
+#if Q4E_RP_BF16_ON
+    // Stress-test BF16/rp (lossless 16-row panel repack) across nb={1,2,3,4,5,15,16,35,64,200},
+    // checking both standalone q4e_rp_dispatch and pre-packed q4e_rp256_bf16_xp for 0-ULP parity + accuracy!
+    {
+        const int kl = 768, rl = 24, max_nb = 200;
+        const int test_nbs[] = { 1, 2, 3, 4, 5, 15, 16, 35, 64, 200 };
+        size_t rb = type_row_bytes(GGML_BF16, kl);
+        uint8_t *w = malloc((size_t)rl * rb);
+        for (int r = 0; r < rl; r++) fill_valid_row(GGML_BF16, w + (size_t)r * rb, kl);
+        size_t rpb = q4e_rp_mat_bytes(GGML_BF16, rl, kl);
+        uint8_t *kp = aligned_alloc(64, (rpb + 63) & ~(size_t)63);
+        q4e_rp_pack_matrix(GGML_BF16, kp, w, rb, rl, kl);
+        float *xl = malloc((size_t)max_nb * kl * sizeof(float));
+        for (int i = 0; i < max_nb * kl; i++) xl[i] = -1.5f + 3.0f * ((float)(rng_u32() & 65535) / 65535.0f);
+        float *out_ref1 = malloc((size_t)max_nb * rl * sizeof(float));
+        for (int b = 0; b < max_nb; b++) {
+            q4e_rp_dispatch(GGML_BF16, kp, kl, xl + (size_t)b * kl, kl, out_ref1 + (size_t)b * rl, rl, 1, 0, rl);
+        }
+        // Check accuracy vs FP64 reference on b=0
+        double err2 = 0.0, ref2 = 0.0;
+        for (int r = 0; r < rl; r++) {
+            float rw[768];
+            ref_dequant_row(GGML_BF16, w + (size_t)r * rb, kl, rw);
+            double s = 0.0;
+            for (int c = 0; c < kl; c++) s += (double)rw[c] * (double)xl[c];
+            double d = s - (double)out_ref1[r];
+            err2 += d * d; ref2 += s * s;
+        }
+        double rel = sqrt(err2 / (ref2 + 1e-12));
+        float *out_nb = malloc((size_t)max_nb * rl * sizeof(float));
+        float *xp = aligned_alloc(64, (size_t)((kl + 255) >> 8) * (size_t)((max_nb + 5) / 6) * 256 * 6 * sizeof(float));
+        int ok_bf = (rel < 1e-6);
+        if (!ok_bf) { printf("  FAIL BF16/rp accuracy rel=%.3e\n", rel); fail++; }
+        for (size_t ni = 0; ni < sizeof(test_nbs) / sizeof(test_nbs[0]); ni++) {
+            int nb = test_nbs[ni];
+            if (!q4e_rp_dispatch(GGML_BF16, kp, kl, xl, kl, out_nb, rl, nb, 0, rl) ||
+                memcmp(out_nb, out_ref1, (size_t)nb * rl * sizeof(float)) != 0) {
+                printf("  FAIL BF16/rp standalone k=%d nb=%d differs from nb=1!\n", kl, nb);
+                ok_bf = 0; fail++;
+            }
+            if (nb >= 16) {
+                int np = (nb + 5) / 6;
+                q4e_blis_pack_x_slice_avx2(xl, kl, kl, nb, xp, 0, np);
+                memset(out_nb, 0, (size_t)nb * rl * sizeof(float));
+                q4e_rp256_bf16_xp(kp, kl, xp, nb, out_nb, rl, 0, rl);
+                if (memcmp(out_nb, out_ref1, (size_t)nb * rl * sizeof(float)) != 0) {
+                    printf("  FAIL BF16/rp xp k=%d nb=%d differs from nb=1!\n", kl, nb);
+                    ok_bf = 0; fail++;
+                }
+            }
+        }
+        if (ok_bf) printf("  PASS BF16/rp k=%d nrows=%d nb={1..200} standalone+xp bit-exact (rel=%.2e)\n", kl, rl, rel);
+        free(xp); free(out_nb); free(out_ref1); free(xl); free(kp); free(w);
+    }
+#endif
     return fail ? 1 : 0;
 }

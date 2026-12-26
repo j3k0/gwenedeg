@@ -1502,6 +1502,7 @@ typedef struct {
 
 static size_t q4e_rp_raw_row_bytes(int type, int k) {
     switch (type) {
+    case GGML_BF16:    return (size_t)k * 2;
     case GGML_Q8_0:    return (size_t)(k >> 5) * 34;
     case GGML_MXFP4:   return (size_t)(k >> 5) * MXFP4_BLOCK;
     case GGML_Q4_K:    return (size_t)(k >> 8) * 144;

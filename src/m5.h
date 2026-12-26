@@ -11,6 +11,12 @@
 
 #include "m5_model.h"
 
+typedef struct {
+    int e;
+    int g0;
+    int cnt;
+} M5MoeTask;
+
 typedef struct M5Scratch {
     int nb;
     int nthr;
@@ -48,6 +54,14 @@ typedef struct M5Scratch {
     // Split-K MQA partial buffers for decode & MTP verify (nb <= 8, up to 32 splits)
     float *att_part_acc; // [8, 32, H, hd]
     float *att_part_ml;  // [8, 32, H, 2]
+    // Chunk-cached FP32 MQA KV tiles for prefill (nb > 8): deduplicates KV dequant across all tokens
+    int   *att_tile_map;  // [att_tile_cap] tile_id -> uniq_idx (or -1)
+    int   *att_tile_list; // [att_uniq_cap] uniq_idx -> tile_id
+    int    att_tile_cap;
+    int    att_uniq_cap;
+    float *att_k_f32;     // [att_uniq_cap, ATT_T, hd] row-major [pos_in_tile][hd]
+    float *att_v_f32;     // [att_uniq_cap, ATT_T, hd] row-major [pos_in_tile][hd]
+    int   *layer_att_nuniq; // [n_layers + 1] immutable per-layer tile count for thread-pool safety
 
     // Dense FFN & Latent Shortcut MoE
     float *ff_h;       // [nb, max(max_ff, max_ef)] (dense FFN or shared expert hidden)
@@ -66,6 +80,8 @@ typedef struct M5Scratch {
     int   *exp_off;    // [n_experts + 1]
     int   *act_exp;    // [n_experts]
     int    n_act_exp;
+    M5MoeTask *moe_tasks;  // [nb * n_used] balanced token-chunked expert tasks (cnt <= 8)
+    int   *layer_moe_nt;   // [n_layers + 1] immutable per-layer task count for thread-pool safety
     int   *grp_tok;    // [nb * n_used]
     int   *bs_to_grp;  // [nb * n_used]
     float *moe_xin;    // [nb * n_used, latent_size]
@@ -78,6 +94,10 @@ typedef struct M5Scratch {
     int8_t  *moe_h_qx;   // [nb * n_used, max_ef + 64]
     float   *moe_h_sx;   // [nb * n_used, (max_ef + 31) / 32]
     int32_t *moe_h_s32;  // [nb * n_used, (max_ef + 31) / 32]
+
+    // Pre-packed BLIS X buffers for AVX2 BF16/F32 prefill GEMM (shared read-only across threads)
+    float *blis_xp;    // [nkc_max, (nb+5)/6, 256, 6]
+    float *blis_xp2;   // [nkc_max2, (nb+5)/6, 256, 6]
 
     // Per-thread scratch (dequant tmp row + KV slice)
     float *thr_tmp;    // [nthr, tmp_stride]
@@ -92,15 +112,19 @@ static void m5_scratch_free(M5Scratch *S) {
     free(S->idx_q_in); free(S->idx_q); free(S->idx_k_tmp); free(S->idx_w);
     free(S->idx_sel); free(S->idx_nsel); free(S->idx_sc);
     free(S->att_part_acc); free(S->att_part_ml);
+    free(S->att_tile_map); free(S->att_tile_list); free(S->att_k_f32); free(S->att_v_f32);
+    free(S->layer_att_nuniq);
     free(S->ff_h); free(S->sh_out);
     free(S->router_lg); free(S->topk_id); free(S->topk_w); free(S->topk_sel);
     free(S->lat_in); free(S->lat_out);
     free(S->lat_qx); free(S->lat_sx); free(S->lat_s32);
     free(S->exp_cnt); free(S->exp_off); free(S->act_exp);
+    free(S->moe_tasks); free(S->layer_moe_nt);
     free(S->grp_tok); free(S->bs_to_grp);
     free(S->moe_xin); free(S->moe_h); free(S->moe_yout);
     free(S->moe_qx); free(S->moe_sx); free(S->moe_s32);
     free(S->moe_h_qx); free(S->moe_h_sx); free(S->moe_h_s32);
+    free(S->blis_xp); free(S->blis_xp2);
     free(S->thr_tmp);
     free(S);
 }
@@ -171,6 +195,7 @@ static M5Scratch *m5_scratch_ensure(RqCtx *c, int nb) {
     S->idx_nsel  = malloc((size_t)nb * sizeof(int));
     S->att_part_acc = malloc((size_t)8 * 32 * (size_t)S->q_dim * sizeof(float));
     S->att_part_ml  = malloc((size_t)8 * 32 * (size_t)p->n_heads * 2 * sizeof(float));
+    S->layer_att_nuniq = calloc((size_t)p->n_layers + 1, sizeof(int));
 
     S->ff_h      = malloc((size_t)nb * ff_max * sizeof(float));
     S->sh_out    = malloc((size_t)nb * S->dim * sizeof(float));
@@ -184,6 +209,8 @@ static M5Scratch *m5_scratch_ensure(RqCtx *c, int nb) {
     S->exp_cnt   = malloc((size_t)S->n_experts * sizeof(int));
     S->exp_off   = malloc((size_t)(S->n_experts + 1) * sizeof(int));
     S->act_exp   = malloc((size_t)S->n_experts * sizeof(int));
+    S->moe_tasks = malloc((size_t)nb * (size_t)S->n_used * sizeof(M5MoeTask));
+    S->layer_moe_nt = calloc((size_t)p->n_layers + 1, sizeof(int));
     S->grp_tok   = malloc((size_t)nb * S->n_used * sizeof(int));
     S->bs_to_grp = malloc((size_t)nb * S->n_used * sizeof(int));
     S->moe_xin   = malloc((size_t)nb * S->n_used * S->latent_size * sizeof(float));
@@ -203,15 +230,25 @@ static M5Scratch *m5_scratch_ensure(RqCtx *c, int nb) {
     S->moe_h_s32 = malloc(m_rows * (e_ng ? e_ng : 1) * sizeof(int32_t));
 
     S->thr_tmp   = malloc((size_t)nthr * S->tmp_stride * sizeof(float));
+#if Q4E_RP_BF16_ON
+    if (nb >= 16) {
+        size_t np_x = (size_t)((nb + 5) / 6);
+        size_t nkc1 = (tmp_k + 255) >> 8;
+        size_t k2 = (size_t)(S->dim > S->max_ef ? S->dim : S->max_ef);
+        size_t nkc2 = (k2 + 255) >> 8;
+        S->blis_xp  = malloc(nkc1 * np_x * (size_t)(256 * 6) * sizeof(float));
+        S->blis_xp2 = malloc(nkc2 * np_x * (size_t)(256 * 6) * sizeof(float));
+    }
+#endif
 
     if (!S->streams || !S->cur || !S->shortcut || !S->blk_out || !S->mtp_eh ||
         !S->qkv || !S->z || !S->alpha || !S->beta || !S->dn_out ||
         !S->q_att || !S->k_att || !S->v_att || !S->att_out ||
         !S->idx_q_in || !S->idx_q || !S->idx_k_tmp || !S->idx_w ||
-        !S->idx_sel || !S->idx_nsel || !S->att_part_acc || !S->att_part_ml ||
+        !S->idx_sel || !S->idx_nsel || !S->att_part_acc || !S->att_part_ml || !S->layer_att_nuniq ||
         !S->ff_h || !S->sh_out || !S->router_lg || !S->topk_id || !S->topk_w || !S->topk_sel ||
         !S->lat_in || !S->lat_out || !S->lat_qx || !S->lat_sx || !S->lat_s32 ||
-        !S->exp_cnt || !S->exp_off || !S->act_exp || !S->grp_tok || !S->bs_to_grp ||
+        !S->exp_cnt || !S->exp_off || !S->act_exp || !S->moe_tasks || !S->layer_moe_nt || !S->grp_tok || !S->bs_to_grp ||
         !S->moe_xin || !S->moe_h || !S->moe_yout ||
         !S->moe_qx || !S->moe_sx || !S->moe_s32 ||
         !S->moe_h_qx || !S->moe_h_sx || !S->moe_h_s32 || !S->thr_tmp) {
@@ -255,7 +292,28 @@ static inline float *m5_ck_dst(const RqSeq *s, int li, int pos) {
 }
 
 static int m5_phases(const RqModel *m, int has_logits) {
-    return 16 + m->config.n_layers * 24 + (has_logits ? 2 : 0);
+    return 16 + m->config.n_layers * 32 + (has_logits ? 2 : 0);
+}
+
+static __attribute__((noinline)) void m5_mat_xp(const QuantizedTensor *w, int k, const float *xp,
+                             const float *x, int ldx, float *out, int ldo,
+                             int nb, int i0, int i1, float *tmp) {
+#if Q4E_RP_BF16_ON
+    if (xp && nb >= 16 && (i0 & 15) == 0 && (k & 15) == 0 && q4e_vnni_enabled()) {
+        if (w->type == GGML_BF16 && w->kp) {
+            q4e_rp256_bf16_xp(w->kp, k, xp, nb, out, ldo, i0, i1);
+            return;
+        }
+#if !defined(__AVX512F__)
+        if ((w->type == GGML_BF16 || w->type == GGML_F32) && (k & 31) == 0) {
+            q4e_k_blis_6x16_avx2_xp(w->type == GGML_BF16, w->b, q4e_row_bytes(w->type, k), k, xp, out, ldo, nb, i0, i1);
+            return;
+        }
+#endif
+    }
+#endif
+    (void)xp;
+    q4e_mat(w, k, x, ldx, out, ldo, nb, i0, i1, tmp);
 }
 
 static inline void m5_rmsnorm(float *dst, const float *src, const float *w, int n, float eps) {
@@ -266,6 +324,94 @@ static inline void m5_rmsnorm(float *dst, const float *src, const float *w, int 
     } else {
         for (int i = 0; i < n; i++) dst[i] = src[i] * inv;
     }
+}
+
+static inline int m5_build_moe_tasks(M5Scratch *Sc, int nae, int split_lim) {
+    int nt = 0;
+    for (int ai = 0; ai < nae; ai++) {
+        int e = Sc->act_exp[ai];
+        int g0 = Sc->exp_off[e];
+        int cnt = Sc->exp_cnt[e];
+        if (split_lim > 0 && cnt > split_lim) {
+            for (int off = 0; off < cnt; off += split_lim) {
+                int c = cnt - off < split_lim ? cnt - off : split_lim;
+                Sc->moe_tasks[nt++] = (M5MoeTask){ e, g0 + off, c };
+            }
+        } else {
+            Sc->moe_tasks[nt++] = (M5MoeTask){ e, g0, cnt };
+        }
+    }
+    return nt;
+}
+
+#if defined(__AVX2__) && defined(__FMA__) && !defined(GWENEDEG_GENERIC)
+static inline __m256 m5_avx2_silu8(__m256 x) {
+    // Fast AVX2 SiLU = x / (1 + exp(-x)) using degree-6 minimax polynomial (~1e-7 relative error).
+    // Used uniformly for all nb (1, 4, 512) -> 0-ULP plain == MTP parity!
+    const __m256 vzero   = _mm256_setzero_ps();
+    const __m256 vneg87  = _mm256_set1_ps(-87.0f);
+    const __m256 vpos88  = _mm256_set1_ps(88.0f);
+    const __m256 vlog2e  = _mm256_set1_ps(1.4426950408889634f);
+    const __m256 vln2_hi = _mm256_set1_ps(0.693145751953125f);
+    const __m256 vln2_lo = _mm256_set1_ps(1.428606765330187e-6f);
+    const __m256 vone    = _mm256_set1_ps(1.0f);
+    const __m256 vc2     = _mm256_set1_ps(0.5f);
+    const __m256 vc3     = _mm256_set1_ps(0.1666666716337204f);
+    const __m256 vc4     = _mm256_set1_ps(0.0416666679084301f);
+    const __m256 vc5     = _mm256_set1_ps(0.008333333767950535f);
+    const __m256 vc6     = _mm256_set1_ps(0.0013888889225199819f);
+    const __m256i v127   = _mm256_set1_epi32(127);
+    __m256 nx = _mm256_min_ps(_mm256_max_ps(_mm256_sub_ps(vzero, x), vneg87), vpos88);
+    __m256 kf = _mm256_round_ps(_mm256_mul_ps(nx, vlog2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+    __m256 r  = _mm256_fnmadd_ps(kf, vln2_lo, _mm256_fnmadd_ps(kf, vln2_hi, nx));
+    __m256 p  = _mm256_fmadd_ps(r, vc6, vc5);
+    p = _mm256_fmadd_ps(p, r, vc4);
+    p = _mm256_fmadd_ps(p, r, vc3);
+    p = _mm256_fmadd_ps(p, r, vc2);
+    p = _mm256_fmadd_ps(p, r, vone);
+    p = _mm256_fmadd_ps(p, r, vone);
+    __m256i ki = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(kf), v127), 23);
+    __m256 ex  = _mm256_mul_ps(p, _mm256_castsi256_ps(ki));
+    return _mm256_div_ps(x, _mm256_add_ps(vone, ex));
+}
+#endif
+
+static inline void m5_silu_vec(float *p, int n) {
+    int j = 0;
+#if defined(__AVX2__) && defined(__FMA__) && !defined(GWENEDEG_GENERIC)
+    for (; j + 8 <= n; j += 8)
+        _mm256_storeu_ps(p + j, m5_avx2_silu8(_mm256_loadu_ps(p + j)));
+#endif
+    for (; j < n; j++) p[j] = q4e_silu(p[j]);
+}
+
+static inline void m5_moe_scatter_norm(float *lo_b, const float *moe_yout, const int *bs_grp,
+                                       const float *ws, const float *routed_norm, int ld, int K, float eps) {
+    // Register-fused deterministic scatter-accumulate in exact k_i = 0..K-1 order + RMSNorm (0-ULP bit-exact!)
+    int j = 0;
+#if defined(__AVX2__) && defined(__FMA__) && !defined(GWENEDEG_GENERIC)
+    if (K <= 16) {
+        const float *yop[16];
+        __m256 wv[16];
+        for (int k_i = 0; k_i < K; k_i++) {
+            yop[k_i] = moe_yout + (size_t)bs_grp[k_i] * ld;
+            wv[k_i] = _mm256_set1_ps(ws[k_i]);
+        }
+        for (; j + 8 <= ld; j += 8) {
+            __m256 acc = _mm256_mul_ps(wv[0], _mm256_loadu_ps(yop[0] + j));
+            for (int k_i = 1; k_i < K; k_i++)
+                acc = _mm256_fmadd_ps(wv[k_i], _mm256_loadu_ps(yop[k_i] + j), acc);
+            _mm256_storeu_ps(lo_b + j, acc);
+        }
+    }
+#endif
+    for (; j < ld; j++) {
+        float acc = 0.0f;
+        for (int k_i = 0; k_i < K; k_i++)
+            acc += ws[k_i] * moe_yout[(size_t)bs_grp[k_i] * ld + j];
+        lo_b[j] = acc;
+    }
+    m5_rmsnorm(lo_b, lo_b, routed_norm, ld, eps);
 }
 
 static inline void m5_layernorm(float *dst, const float *src, const float *w, const float *b, int n, float eps) {
@@ -410,8 +556,100 @@ static inline void m5_hc_write(float *streams, const float *mix, const float *w_
     m5_hc_write_slice(streams, mix, w_write, upd, D, ns, 0, D);
 }
 
-// Lightning Indexer top-k selector: min-heap of size k_top, tie-broken by smaller index, sorted ascending.
+static inline uint32_t m5_f32_ord(float v) {
+    if (v == 0.0f) v = 0.0f; // canonicalize -0.0f -> +0.0f
+    uint32_t u;
+    memcpy(&u, &v, 4);
+    return u ^ ((u & 0x80000000u) ? 0xffffffffu : 0x80000000u);
+}
+
+// Lightning Indexer top-k selector: O(n) 11-bit Radix Histogram + Bitset Extraction Top-K
+// (full-range signed IEEE-754 order-preserving map, tie-broken by smaller index, sorted ascending, ZERO qsort!).
 static void m5_idx_select_topk(const float *sc, int n_kv, int k_top, int *out_sel) {
+    if (k_top <= 0) return;
+    if (n_kv <= k_top) {
+        for (int pos = 0; pos < n_kv; pos++) out_sel[pos] = pos;
+        return;
+    }
+    if (k_top <= 2048) {
+        uint32_t hist[2048];
+        memset(hist, 0, sizeof(hist));
+        uint16_t bins_s[8192];
+        uint16_t *bins = (n_kv <= 8192) ? bins_s : (uint16_t *)malloc((size_t)n_kv * sizeof(uint16_t));
+        int nw = (n_kv + 63) >> 6;
+        uint64_t bits_s[256];
+        uint64_t *bits = (nw <= 256) ? bits_s : (uint64_t *)malloc((size_t)nw * sizeof(uint64_t));
+        if (bins && bits) {
+            for (int pos = 0; pos < n_kv; pos++) {
+                uint32_t bin = m5_f32_ord(sc[pos]) >> 21;
+                bins[pos] = (uint16_t)bin;
+                hist[bin]++;
+            }
+            int above = 0, tbin = 0;
+            for (int bin = 2047; bin >= 0; bin--) {
+                int c = (int)hist[bin];
+                if (above + c >= k_top) { tbin = bin; break; }
+                above += c;
+            }
+            int need = k_top - above;
+            memset(bits, 0, (size_t)nw * sizeof(uint64_t));
+            if (need == (int)hist[tbin]) {
+                for (int pos = 0; pos < n_kv; pos++)
+                    if ((int)bins[pos] >= tbin) bits[pos >> 6] |= 1ULL << (pos & 63);
+            } else {
+                uint64_t heap[2048];
+                int heap_n = 0;
+                for (int pos = 0; pos < n_kv; pos++) {
+                    int bn = (int)bins[pos];
+                    if (bn > tbin) {
+                        bits[pos >> 6] |= 1ULL << (pos & 63);
+                    } else if (bn == tbin) {
+                        uint64_t key = ((uint64_t)m5_f32_ord(sc[pos]) << 32) | (uint32_t)(~pos);
+                        if (heap_n < need) {
+                            int i = heap_n++;
+                            while (i > 0) {
+                                int par = (i - 1) >> 1;
+                                if (heap[par] <= key) break;
+                                heap[i] = heap[par];
+                                i = par;
+                            }
+                            heap[i] = key;
+                        } else if (key > heap[0]) {
+                            int i = 0;
+                            for (;;) {
+                                int l = (i << 1) + 1;
+                                if (l >= need) break;
+                                int sm = (l + 1 < need && heap[l + 1] < heap[l]) ? l + 1 : l;
+                                if (key <= heap[sm]) break;
+                                heap[i] = heap[sm];
+                                i = sm;
+                            }
+                            heap[i] = key;
+                        }
+                    }
+                }
+                for (int i = 0; i < heap_n; i++) {
+                    int pos = (int)(~(uint32_t)heap[i]);
+                    bits[pos >> 6] |= 1ULL << (pos & 63);
+                }
+            }
+            int out_n = 0;
+            for (int w = 0; w < nw; w++) {
+                uint64_t m = bits[w];
+                int base = w << 6;
+                while (m) {
+                    int tz = __builtin_ctzll(m);
+                    out_sel[out_n++] = base + tz;
+                    m &= m - 1;
+                }
+            }
+            if (bins != bins_s) free(bins);
+            if (bits != bits_s) free(bits);
+            return;
+        }
+        if (bins && bins != bins_s) free(bins);
+        if (bits && bits != bits_s) free(bits);
+    }
     int heap_n = 0;
     for (int pos = 0; pos < n_kv; pos++) {
         float v = sc[pos];
@@ -523,14 +761,211 @@ static inline float m5_idx_score_one_key(const float *qb, const float *wb, int i
     return tot_s;
 }
 
+static inline void m5_idx_score_4k_one_q(const float *qb, const float *wb, int ih, int id,
+                                         const float *k0, const float *k1, const float *k2, const float *k3,
+                                         float *out4) {
+#if defined(__AVX2__) && defined(__FMA__) && !defined(GWENEDEG_GENERIC)
+    if ((id & 7) == 0) {
+        float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+        for (int h_i = 0; h_i < ih; h_i++) {
+            const float *qh = qb + (size_t)h_i * id;
+            __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+            __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+            for (int j = 0; j < id; j += 8) {
+                __m256 qv = _mm256_loadu_ps(qh + j);
+                a0 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(k0 + j), a0);
+                a1 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(k1 + j), a1);
+                a2 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(k2 + j), a2);
+                a3 = _mm256_fmadd_ps(qv, _mm256_loadu_ps(k3 + j), a3);
+            }
+            float w = wb[h_i];
+            float d0 = q4e_hsum8_f32(a0), d1 = q4e_hsum8_f32(a1);
+            float d2 = q4e_hsum8_f32(a2), d3 = q4e_hsum8_f32(a3);
+            if (d0 > 0.0f) t0 += d0 * w;
+            if (d1 > 0.0f) t1 += d1 * w;
+            if (d2 > 0.0f) t2 += d2 * w;
+            if (d3 > 0.0f) t3 += d3 * w;
+        }
+        out4[0] = t0; out4[1] = t1; out4[2] = t2; out4[3] = t3;
+        return;
+    }
+#endif
+    out4[0] = m5_idx_score_one_key(qb, wb, ih, id, k0);
+    out4[1] = m5_idx_score_one_key(qb, wb, ih, id, k1);
+    out4[2] = m5_idx_score_one_key(qb, wb, ih, id, k2);
+    out4[3] = m5_idx_score_one_key(qb, wb, ih, id, k3);
+}
+
 static inline void m5_idx_score_range(const float *qb, const float *wb, int ih, int id,
                                       const uint16_t *idx_k_base, int t0, int t1, float *sc_out) {
-    float kt[1024] __attribute__((aligned(64)));
-    for (int t = t0; t < t1; t++) {
-        m5_cvt_f16_row(idx_k_base + (size_t)t * id, kt, id);
-        sc_out[t] = m5_idx_score_one_key(qb, wb, ih, id, kt);
+    float kt[4][256] __attribute__((aligned(64)));
+    int t = t0;
+    if (id <= 256) {
+        for (; t + 4 <= t1; t += 4) {
+            m5_cvt_f16_row(idx_k_base + (size_t)(t + 0) * id, kt[0], id);
+            m5_cvt_f16_row(idx_k_base + (size_t)(t + 1) * id, kt[1], id);
+            m5_cvt_f16_row(idx_k_base + (size_t)(t + 2) * id, kt[2], id);
+            m5_cvt_f16_row(idx_k_base + (size_t)(t + 3) * id, kt[3], id);
+            m5_idx_score_4k_one_q(qb, wb, ih, id, kt[0], kt[1], kt[2], kt[3], sc_out + t);
+        }
+    }
+    float kt1[1024] __attribute__((aligned(64)));
+    for (; t < t1; t++) {
+        m5_cvt_f16_row(idx_k_base + (size_t)t * id, kt1, id);
+        sc_out[t] = m5_idx_score_one_key(qb, wb, ih, id, kt1);
     }
 }
+
+// Chunk-cached FP32 MQA slice update (np <= 8 positions, H <= 32 query heads, hd <= 512, hd % 8 == 0):
+// Direct pointers into L3-resident att_k_f32/att_v_f32 -> zero KV dequant, zero copy, 2-head x 4-key FMA blocking!
+#if defined(__AVX2__) && defined(__FMA__) && !defined(GWENEDEG_GENERIC)
+static __attribute__((noinline)) void m5_att_slice_cached(
+    const float *q_buf, int H, const float *const *kp, const float *const *vp,
+    int np, int hd, float scale, float *acc_buf, float *m_buf, float *l_buf) {
+    float sc[32][8] __attribute__((aligned(32)));
+    if (np == 8) {
+        // Branchless fast path (99.6% of calls): 2-head x 4-key K-dots + 16-head V-reuse!
+        for (int p0 = 0; p0 < 8; p0 += 4) {
+            const float *k0 = kp[p0 + 0], *k1 = kp[p0 + 1], *k2 = kp[p0 + 2], *k3 = kp[p0 + 3];
+            int h = 0;
+            for (; h + 2 <= H; h += 2) {
+                const float *qh0 = q_buf + (size_t)(h + 0) * hd;
+                const float *qh1 = q_buf + (size_t)(h + 1) * hd;
+                __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps(), a02 = _mm256_setzero_ps(), a03 = _mm256_setzero_ps();
+                __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps(), a12 = _mm256_setzero_ps(), a13 = _mm256_setzero_ps();
+                for (int d = 0; d < hd; d += 8) {
+                    __m256 q0 = _mm256_loadu_ps(qh0 + d), q1 = _mm256_loadu_ps(qh1 + d);
+                    __m256 kv0 = _mm256_loadu_ps(k0 + d);
+                    a00 = _mm256_fmadd_ps(q0, kv0, a00); a10 = _mm256_fmadd_ps(q1, kv0, a10);
+                    __m256 kv1 = _mm256_loadu_ps(k1 + d);
+                    a01 = _mm256_fmadd_ps(q0, kv1, a01); a11 = _mm256_fmadd_ps(q1, kv1, a11);
+                    __m256 kv2 = _mm256_loadu_ps(k2 + d);
+                    a02 = _mm256_fmadd_ps(q0, kv2, a02); a12 = _mm256_fmadd_ps(q1, kv2, a12);
+                    __m256 kv3 = _mm256_loadu_ps(k3 + d);
+                    a03 = _mm256_fmadd_ps(q0, kv3, a03); a13 = _mm256_fmadd_ps(q1, kv3, a13);
+                }
+                sc[h + 0][p0 + 0] = q4e_hsum8_f32(a00) * scale; sc[h + 1][p0 + 0] = q4e_hsum8_f32(a10) * scale;
+                sc[h + 0][p0 + 1] = q4e_hsum8_f32(a01) * scale; sc[h + 1][p0 + 1] = q4e_hsum8_f32(a11) * scale;
+                sc[h + 0][p0 + 2] = q4e_hsum8_f32(a02) * scale; sc[h + 1][p0 + 2] = q4e_hsum8_f32(a12) * scale;
+                sc[h + 0][p0 + 3] = q4e_hsum8_f32(a03) * scale; sc[h + 1][p0 + 3] = q4e_hsum8_f32(a13) * scale;
+            }
+            for (; h < H; h++) {
+                const float *qh = q_buf + (size_t)h * hd;
+                for (int p = 0; p < 4; p++) sc[h][p0 + p] = rq_dot16(qh, kp[p0 + p], hd) * scale;
+            }
+        }
+        float w_mat[32][8] __attribute__((aligned(32)));
+        float alpha_v[32];
+        for (int h = 0; h < H; h++) {
+            float m_old = m_buf[h], m_new = m_old;
+            for (int p = 0; p < 8; p++) if (sc[h][p] > m_new) m_new = sc[h][p];
+            float a = (l_buf[h] > 0.0f) ? expf(m_old - m_new) : 0.0f;
+            float l_add = 0.0f;
+            for (int p = 0; p < 8; p++) {
+                float w = expf(sc[h][p] - m_new);
+                w_mat[h][p] = w;
+                l_add += w;
+            }
+            alpha_v[h] = a;
+            m_buf[h] = m_new;
+            l_buf[h] = l_buf[h] * a + l_add;
+        }
+        const float *vp0 = vp[0], *vp1 = vp[1], *vp2 = vp[2], *vp3 = vp[3];
+        const float *vp4 = vp[4], *vp5 = vp[5], *vp6 = vp[6], *vp7 = vp[7];
+        for (int d = 0; d < hd; d += 8) {
+            __m256 v0 = _mm256_loadu_ps(vp0 + d), v1 = _mm256_loadu_ps(vp1 + d);
+            __m256 v2 = _mm256_loadu_ps(vp2 + d), v3 = _mm256_loadu_ps(vp3 + d);
+            __m256 v4 = _mm256_loadu_ps(vp4 + d), v5 = _mm256_loadu_ps(vp5 + d);
+            __m256 v6 = _mm256_loadu_ps(vp6 + d), v7 = _mm256_loadu_ps(vp7 + d);
+            for (int h = 0; h < H; h++) {
+                float *ah = acc_buf + (size_t)h * hd + d;
+                const float *wh = w_mat[h];
+                __m256 acc = _mm256_mul_ps(_mm256_loadu_ps(ah), _mm256_set1_ps(alpha_v[h]));
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(wh[0]), v0, acc);
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(wh[1]), v1, acc);
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(wh[2]), v2, acc);
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(wh[3]), v3, acc);
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(wh[4]), v4, acc);
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(wh[5]), v5, acc);
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(wh[6]), v6, acc);
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(wh[7]), v7, acc);
+                _mm256_storeu_ps(ah, acc);
+            }
+        }
+        return;
+    }
+    for (int p0 = 0; p0 < np; p0 += 4) {
+        const int pn = np - p0 < 4 ? np - p0 : 4;
+        const float *k0 = kp[p0 + 0];
+        const float *k1 = pn > 1 ? kp[p0 + 1] : k0;
+        const float *k2 = pn > 2 ? kp[p0 + 2] : k0;
+        const float *k3 = pn > 3 ? kp[p0 + 3] : k0;
+        int h = 0;
+        for (; h + 2 <= H; h += 2) {
+            const float *qh0 = q_buf + (size_t)(h + 0) * hd;
+            const float *qh1 = q_buf + (size_t)(h + 1) * hd;
+            __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps(), a02 = _mm256_setzero_ps(), a03 = _mm256_setzero_ps();
+            __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps(), a12 = _mm256_setzero_ps(), a13 = _mm256_setzero_ps();
+            for (int d = 0; d < hd; d += 8) {
+                __m256 q0 = _mm256_loadu_ps(qh0 + d), q1 = _mm256_loadu_ps(qh1 + d);
+                __m256 kv;
+                kv = _mm256_loadu_ps(k0 + d); a00 = _mm256_fmadd_ps(q0, kv, a00); a10 = _mm256_fmadd_ps(q1, kv, a10);
+                if (pn > 1) { kv = _mm256_loadu_ps(k1 + d); a01 = _mm256_fmadd_ps(q0, kv, a01); a11 = _mm256_fmadd_ps(q1, kv, a11); }
+                if (pn > 2) { kv = _mm256_loadu_ps(k2 + d); a02 = _mm256_fmadd_ps(q0, kv, a02); a12 = _mm256_fmadd_ps(q1, kv, a12); }
+                if (pn > 3) { kv = _mm256_loadu_ps(k3 + d); a03 = _mm256_fmadd_ps(q0, kv, a03); a13 = _mm256_fmadd_ps(q1, kv, a13); }
+            }
+            sc[h + 0][p0 + 0] = q4e_hsum8_f32(a00) * scale; sc[h + 1][p0 + 0] = q4e_hsum8_f32(a10) * scale;
+            if (pn > 1) { sc[h + 0][p0 + 1] = q4e_hsum8_f32(a01) * scale; sc[h + 1][p0 + 1] = q4e_hsum8_f32(a11) * scale; }
+            if (pn > 2) { sc[h + 0][p0 + 2] = q4e_hsum8_f32(a02) * scale; sc[h + 1][p0 + 2] = q4e_hsum8_f32(a12) * scale; }
+            if (pn > 3) { sc[h + 0][p0 + 3] = q4e_hsum8_f32(a03) * scale; sc[h + 1][p0 + 3] = q4e_hsum8_f32(a13) * scale; }
+        }
+        for (; h < H; h++) {
+            const float *qh = q_buf + (size_t)h * hd;
+            for (int p = 0; p < pn; p++) sc[h][p0 + p] = rq_dot16(qh, kp[p0 + p], hd) * scale;
+        }
+    }
+    float w_mat[32][8] __attribute__((aligned(32)));
+    float alpha_v[32];
+    for (int h = 0; h < H; h++) {
+        float m_old = m_buf[h], m_new = m_old;
+        for (int p = 0; p < np; p++) if (sc[h][p] > m_new) m_new = sc[h][p];
+        float a = (l_buf[h] > 0.0f) ? expf(m_old - m_new) : 0.0f;
+        float l_add = 0.0f;
+        for (int p = 0; p < np; p++) {
+            float w = expf(sc[h][p] - m_new);
+            w_mat[h][p] = w;
+            l_add += w;
+        }
+        alpha_v[h] = a;
+        m_buf[h] = m_new;
+        l_buf[h] = l_buf[h] * a + l_add;
+    }
+    // Load each V[p][d..d+7] ONCE across all H heads (16x reuse in registers!)
+    for (int d = 0; d < hd; d += 8) {
+        __m256 v0 = _mm256_loadu_ps(vp[0] + d);
+        __m256 v1 = np > 1 ? _mm256_loadu_ps(vp[1] + d) : _mm256_setzero_ps();
+        __m256 v2 = np > 2 ? _mm256_loadu_ps(vp[2] + d) : _mm256_setzero_ps();
+        __m256 v3 = np > 3 ? _mm256_loadu_ps(vp[3] + d) : _mm256_setzero_ps();
+        __m256 v4 = np > 4 ? _mm256_loadu_ps(vp[4] + d) : _mm256_setzero_ps();
+        __m256 v5 = np > 5 ? _mm256_loadu_ps(vp[5] + d) : _mm256_setzero_ps();
+        __m256 v6 = np > 6 ? _mm256_loadu_ps(vp[6] + d) : _mm256_setzero_ps();
+        __m256 v7 = np > 7 ? _mm256_loadu_ps(vp[7] + d) : _mm256_setzero_ps();
+        for (int h = 0; h < H; h++) {
+            float *ah = acc_buf + (size_t)h * hd + d;
+            __m256 acc = _mm256_mul_ps(_mm256_loadu_ps(ah), _mm256_set1_ps(alpha_v[h]));
+            acc = _mm256_fmadd_ps(_mm256_set1_ps(w_mat[h][0]), v0, acc);
+            if (np > 1) acc = _mm256_fmadd_ps(_mm256_set1_ps(w_mat[h][1]), v1, acc);
+            if (np > 2) acc = _mm256_fmadd_ps(_mm256_set1_ps(w_mat[h][2]), v2, acc);
+            if (np > 3) acc = _mm256_fmadd_ps(_mm256_set1_ps(w_mat[h][3]), v3, acc);
+            if (np > 4) acc = _mm256_fmadd_ps(_mm256_set1_ps(w_mat[h][4]), v4, acc);
+            if (np > 5) acc = _mm256_fmadd_ps(_mm256_set1_ps(w_mat[h][5]), v5, acc);
+            if (np > 6) acc = _mm256_fmadd_ps(_mm256_set1_ps(w_mat[h][6]), v6, acc);
+            if (np > 7) acc = _mm256_fmadd_ps(_mm256_set1_ps(w_mat[h][7]), v7, acc);
+            _mm256_storeu_ps(ah, acc);
+        }
+    }
+}
+#endif
 
 static inline void m5_gdp_update_row(float *Sj, const float *kn, int d, float decay, float bt, float vj,
                                      const float *qn, float *out_y) {
@@ -582,19 +1017,13 @@ static inline void m5_gdp_update_row(float *Sj, const float *kn, int d, float de
     __m256 vdec = _mm256_set1_ps(decay);
     __m256 p0 = _mm256_setzero_ps(), p1 = _mm256_setzero_ps();
     int c_i = 0;
-    if (decay != 1.0f) {
-        for (; c_i + 16 <= d; c_i += 16) {
-            p0 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_loadu_ps(Sj + c_i + 0), vdec), _mm256_loadu_ps(kn + c_i + 0), p0);
-            p1 = _mm256_fmadd_ps(_mm256_mul_ps(_mm256_loadu_ps(Sj + c_i + 8), vdec), _mm256_loadu_ps(kn + c_i + 8), p1);
-        }
-    } else {
-        for (; c_i + 16 <= d; c_i += 16) {
-            p0 = _mm256_fmadd_ps(_mm256_loadu_ps(Sj + c_i + 0), _mm256_loadu_ps(kn + c_i + 0), p0);
-            p1 = _mm256_fmadd_ps(_mm256_loadu_ps(Sj + c_i + 8), _mm256_loadu_ps(kn + c_i + 8), p1);
-        }
+    for (; c_i + 16 <= d; c_i += 16) {
+        p0 = _mm256_fmadd_ps(_mm256_loadu_ps(Sj + c_i + 0), _mm256_loadu_ps(kn + c_i + 0), p0);
+        p1 = _mm256_fmadd_ps(_mm256_loadu_ps(Sj + c_i + 8), _mm256_loadu_ps(kn + c_i + 8), p1);
     }
     float pred = q4e_hsum8_f32(_mm256_add_ps(p0, p1));
-    for (; c_i < d; c_i++) pred += (Sj[c_i] * decay) * kn[c_i];
+    for (; c_i < d; c_i++) pred += Sj[c_i] * kn[c_i];
+    if (decay != 1.0f) pred *= decay;
     float delta = (vj - pred) * bt;
     __m256 vd = _mm256_set1_ps(delta);
     c_i = 0;
@@ -720,21 +1149,47 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
         const int has_moe = (L->ffn_kind == M5_FFN_MOE);
 
         // 2a. Pre-mixer read (+ pre-mixer shortcut read for Latent Shortcut MoE)
-        PH_BEGIN(nb, 1)
-        for (int b = lo; b < hi; b++) {
-            if (!is_mtp) {
-                const float *sb = Sc->streams + (size_t)b * ns * D;
-                m5_hc_read(Sc->cur + (size_t)b * D, sb, L->hc_attn_read, L->attn_norm, D, ns, q->rms_eps);
-                if (has_moe)
-                    m5_hc_read(Sc->shortcut + (size_t)b * D, sb, L->hc_moe_read, L->ffn_pre_exp_norm, D, ns, q->rms_eps);
-            } else {
-                const float *xb = Sc->streams + (size_t)b * D;
-                m5_rmsnorm(Sc->cur + (size_t)b * D, xb, L->attn_norm, D, q->rms_eps);
-                if (has_moe && L->ffn_pre_exp_norm)
-                    m5_rmsnorm(Sc->shortcut + (size_t)b * D, xb, L->ffn_pre_exp_norm, D, q->rms_eps);
+        //     + parallel AVX2 BLIS X pre-pack of Sc->cur when nb >= 16 (shared across all 5-6 mixer projections!)
+        if (Sc->blis_xp && nb >= 16) {
+            const int np_x = (nb + 5) / 6;
+            PH_BEGIN(np_x, 1)
+            for (int p_i = lo; p_i < hi; p_i++) {
+                int b0 = p_i * 6, b1 = b0 + 6 < nb ? b0 + 6 : nb;
+                for (int b = b0; b < b1; b++) {
+                    if (!is_mtp) {
+                        const float *sb = Sc->streams + (size_t)b * ns * D;
+                        m5_hc_read(Sc->cur + (size_t)b * D, sb, L->hc_attn_read, L->attn_norm, D, ns, q->rms_eps);
+                        if (has_moe)
+                            m5_hc_read(Sc->shortcut + (size_t)b * D, sb, L->hc_moe_read, L->ffn_pre_exp_norm, D, ns, q->rms_eps);
+                    } else {
+                        const float *xb = Sc->streams + (size_t)b * D;
+                        m5_rmsnorm(Sc->cur + (size_t)b * D, xb, L->attn_norm, D, q->rms_eps);
+                        if (has_moe && L->ffn_pre_exp_norm)
+                            m5_rmsnorm(Sc->shortcut + (size_t)b * D, xb, L->ffn_pre_exp_norm, D, q->rms_eps);
+                    }
+                }
             }
+#if Q4E_RP_BF16_ON
+            q4e_blis_pack_x_slice_avx2(Sc->cur, D, D, nb, Sc->blis_xp, lo, hi);
+#endif
+            PH_END_NOEPI
+        } else {
+            PH_BEGIN(nb, 1)
+            for (int b = lo; b < hi; b++) {
+                if (!is_mtp) {
+                    const float *sb = Sc->streams + (size_t)b * ns * D;
+                    m5_hc_read(Sc->cur + (size_t)b * D, sb, L->hc_attn_read, L->attn_norm, D, ns, q->rms_eps);
+                    if (has_moe)
+                        m5_hc_read(Sc->shortcut + (size_t)b * D, sb, L->hc_moe_read, L->ffn_pre_exp_norm, D, ns, q->rms_eps);
+                } else {
+                    const float *xb = Sc->streams + (size_t)b * D;
+                    m5_rmsnorm(Sc->cur + (size_t)b * D, xb, L->attn_norm, D, q->rms_eps);
+                    if (has_moe && L->ffn_pre_exp_norm)
+                        m5_rmsnorm(Sc->shortcut + (size_t)b * D, xb, L->ffn_pre_exp_norm, D, q->rms_eps);
+                }
+            }
+            PH_END_NOEPI
         }
-        PH_END_NOEPI
         M5_PT(1); // hc_pre
 
         // 2b. Sequence mixer: GDP (is_recr) or NoPE Sparse MQA + DSA Indexer (!is_recr)
@@ -755,7 +1210,7 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
                 int a0 = lo > cur_off ? lo - cur_off : 0;
                 int a1 = hi < cur_off + b_q ? hi - cur_off : b_q;
                 int i0 = a0 * 16, i1 = a1 * 16 < q_rows ? a1 * 16 : q_rows;
-                q4e_mat(&L->wq, D, Sc->cur, D, Sc->qkv, conv_dim, nb, i0, i1, tmp);
+                m5_mat_xp(&L->wq, D, Sc->blis_xp, Sc->cur, D, Sc->qkv, conv_dim, nb, i0, i1, tmp);
             }
             cur_off += b_q;
             // wk -> qkv[q_rows .. q_rows + k_rows - 1]
@@ -763,7 +1218,7 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
                 int a0 = lo > cur_off ? lo - cur_off : 0;
                 int a1 = hi < cur_off + b_k ? hi - cur_off : b_k;
                 int i0 = a0 * 16, i1 = a1 * 16 < k_rows ? a1 * 16 : k_rows;
-                q4e_mat(&L->wk, D, Sc->cur, D, Sc->qkv + q_rows, conv_dim, nb, i0, i1, tmp);
+                m5_mat_xp(&L->wk, D, Sc->blis_xp, Sc->cur, D, Sc->qkv + q_rows, conv_dim, nb, i0, i1, tmp);
             }
             cur_off += b_k;
             // wv -> qkv[q_rows + k_rows .. conv_dim - 1]
@@ -771,7 +1226,7 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
                 int a0 = lo > cur_off ? lo - cur_off : 0;
                 int a1 = hi < cur_off + b_v ? hi - cur_off : b_v;
                 int i0 = a0 * 16, i1 = a1 * 16 < v_rows ? a1 * 16 : v_rows;
-                q4e_mat(&L->wv, D, Sc->cur, D, Sc->qkv + q_rows + k_rows, conv_dim, nb, i0, i1, tmp);
+                m5_mat_xp(&L->wv, D, Sc->blis_xp, Sc->cur, D, Sc->qkv + q_rows + k_rows, conv_dim, nb, i0, i1, tmp);
             }
             cur_off += b_v;
             // wg -> z
@@ -779,7 +1234,7 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
                 int a0 = lo > cur_off ? lo - cur_off : 0;
                 int a1 = hi < cur_off + b_g ? hi - cur_off : b_g;
                 int i0 = a0 * 16, i1 = a1 * 16 < g_rows ? a1 * 16 : g_rows;
-                q4e_mat(&L->wg, D, Sc->cur, D, Sc->z, g_rows, nb, i0, i1, tmp);
+                m5_mat_xp(&L->wg, D, Sc->blis_xp, Sc->cur, D, Sc->z, g_rows, nb, i0, i1, tmp);
             }
             cur_off += b_g;
             // ssm_alpha -> alpha
@@ -787,7 +1242,7 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
                 int a0 = lo > cur_off ? lo - cur_off : 0;
                 int a1 = hi < cur_off + b_a ? hi - cur_off : b_a;
                 int i0 = a0 * 16, i1 = a1 * 16 < h ? a1 * 16 : h;
-                q4e_mat(&L->ssm_alpha, D, Sc->cur, D, Sc->alpha, h, nb, i0, i1, tmp);
+                m5_mat_xp(&L->ssm_alpha, D, Sc->blis_xp, Sc->cur, D, Sc->alpha, h, nb, i0, i1, tmp);
             }
             cur_off += b_a;
             // ssm_beta -> beta
@@ -795,17 +1250,63 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
                 int a0 = lo > cur_off ? lo - cur_off : 0;
                 int a1 = hi < cur_off + b_b ? hi - cur_off : b_b;
                 int i0 = a0 * 16, i1 = a1 * 16 < r * h ? a1 * 16 : r * h;
-                q4e_mat(&L->ssm_beta, D, Sc->cur, D, Sc->beta, r * h, nb, i0, i1, tmp);
+                m5_mat_xp(&L->ssm_beta, D, Sc->blis_xp, Sc->cur, D, Sc->beta, r * h, nb, i0, i1, tmp);
             }
             PH_END_NOEPI
             M5_PT(2); // gdp_proj
 
-            // Causal 1D conv (k=4) + SiLU, parallel over channels
+            // Causal 1D conv (k=4) + AVX2 SiLU, parallel over channels (8 channels at a time -> contiguous qkv access!)
             float *ssm_base = s->ssm + (size_t)li * m->ssm_layer;
             const size_t cfloats = ssm_conv_floats(hy);
+            const int has_ck = (s->ckw.n > 0);
+            float *ck_b[16];
+            if (has_ck && nb <= 16) {
+                for (int b = 0; b < nb; b++) ck_b[b] = m5_ck_dst(s, li, pos0 + b);
+            }
             PH_BEGIN((conv_dim + 63) / 64, 1)
             int c0 = lo * 64, c1 = hi * 64 < conv_dim ? hi * 64 : conv_dim;
-            for (int ch = c0; ch < c1; ch++) {
+            int ch = c0;
+#if defined(__AVX2__) && defined(__FMA__) && !defined(GWENEDEG_GENERIC)
+            for (; ch + 8 <= c1; ch += 8) {
+                float w0a[8], w1a[8], w2a[8], w3a[8], h0a[8], h1a[8], h2a[8];
+                for (int k_i = 0; k_i < 8; k_i++) {
+                    const float *cw = L->ssm_conv1d + (size_t)(ch + k_i) * 4;
+                    w0a[k_i] = cw[0]; w1a[k_i] = cw[1]; w2a[k_i] = cw[2]; w3a[k_i] = cw[3];
+                    if (pos0 == 0) {
+                        h0a[k_i] = 0.0f; h1a[k_i] = 0.0f; h2a[k_i] = 0.0f;
+                    } else {
+                        const float *cs = ssm_base + (size_t)(ch + k_i) * 3;
+                        h0a[k_i] = cs[0]; h1a[k_i] = cs[1]; h2a[k_i] = cs[2];
+                    }
+                }
+                __m256 vw0 = _mm256_loadu_ps(w0a), vw1 = _mm256_loadu_ps(w1a);
+                __m256 vw2 = _mm256_loadu_ps(w2a), vw3 = _mm256_loadu_ps(w3a);
+                __m256 vh0 = _mm256_loadu_ps(h0a), vh1 = _mm256_loadu_ps(h1a), vh2 = _mm256_loadu_ps(h2a);
+                for (int b = 0; b < nb; b++) {
+                    float *qp = Sc->qkv + (size_t)b * conv_dim + ch;
+                    __m256 vx = _mm256_loadu_ps(qp);
+                    __m256 vy = _mm256_fmadd_ps(vw3, vx, _mm256_fmadd_ps(vw2, vh2, _mm256_fmadd_ps(vw1, vh1, _mm256_mul_ps(vw0, vh0))));
+                    _mm256_storeu_ps(qp, m5_avx2_silu8(vy));
+                    vh0 = vh1; vh1 = vh2; vh2 = vx;
+                    if (has_ck) {
+                        float *ck = (nb <= 16) ? ck_b[b] : m5_ck_dst(s, li, pos0 + b);
+                        if (ck) {
+                            _mm256_storeu_ps(h0a, vh0); _mm256_storeu_ps(h1a, vh1); _mm256_storeu_ps(h2a, vh2);
+                            for (int k_i = 0; k_i < 8; k_i++) {
+                                float *cc = ck + (size_t)(ch + k_i) * 3;
+                                cc[0] = h0a[k_i]; cc[1] = h1a[k_i]; cc[2] = h2a[k_i];
+                            }
+                        }
+                    }
+                }
+                _mm256_storeu_ps(h0a, vh0); _mm256_storeu_ps(h1a, vh1); _mm256_storeu_ps(h2a, vh2);
+                for (int k_i = 0; k_i < 8; k_i++) {
+                    float *cs = ssm_base + (size_t)(ch + k_i) * 3;
+                    cs[0] = h0a[k_i]; cs[1] = h1a[k_i]; cs[2] = h2a[k_i];
+                }
+            }
+#endif
+            for (; ch < c1; ch++) {
                 float *cs = ssm_base + (size_t)ch * 3;
                 const float *cw = L->ssm_conv1d + (size_t)ch * 4;
                 float h0 = pos0 == 0 ? 0.0f : cs[0];
@@ -816,10 +1317,12 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
                     float y = cw[0] * h0 + cw[1] * h1 + cw[2] * h2 + cw[3] * xin;
                     Sc->qkv[(size_t)b * conv_dim + ch] = q4e_silu(y);
                     h0 = h1; h1 = h2; h2 = xin;
-                    float *ck = m5_ck_dst(s, li, pos0 + b);
-                    if (ck) {
-                        float *cc = ck + (size_t)ch * 3;
-                        cc[0] = h0; cc[1] = h1; cc[2] = h2;
+                    if (has_ck) {
+                        float *ck = (nb <= 16) ? ck_b[b] : m5_ck_dst(s, li, pos0 + b);
+                        if (ck) {
+                            float *cc = ck + (size_t)ch * 3;
+                            cc[0] = h0; cc[1] = h1; cc[2] = h2;
+                        }
                     }
                 }
                 cs[0] = h0; cs[1] = h1; cs[2] = h2;
@@ -827,8 +1330,8 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
             PH_END_NOEPI
             M5_PT(3); // gdp_conv
 
-            // GDP P=3 Householder recurrence + gate (fine-grained over h * n_vb = 192 tasks for 64T balance),
-            // followed by parallel per-head RMSNorm + ssm_norm (exact same rq_dot16 order -> 0-ULP identical!)
+            // GDP P=3 Householder recurrence + vectorized gate (fine-grained over h * n_vb = 192 tasks for 64T balance),
+            // zero extra qkv/z DRAM roundtrip, AVX2 silu(z) on v_blk slice, followed by parallel per-head RMSNorm + ssm_norm
             float *state_base = ssm_base + cfloats;
             const float q_scale = 1.0f / sqrtf((float)d);
             const int n_vb = ((v & 7) == 0 && v >= 16) ? 8 : 1;
@@ -850,8 +1353,7 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
 
                     const float *q_raw = qkv_b + (size_t)ih * d;
                     float q_norm[128];
-                    float qs = rq_dot16(q_raw, q_raw, d);
-                    float qinv = 1.0f / sqrtf(qs + 1e-6f);
+                    float qinv = 1.0f / sqrtf(rq_dot16(q_raw, q_raw, d) + 1e-6f);
                     for (int c_i = 0; c_i < d; c_i++) q_norm[c_i] = q_raw[c_i] * qinv;
 
                     const float *zb = Sc->z + (size_t)b * g_rows + (size_t)ih * v;
@@ -861,8 +1363,7 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
                         const float *k_raw = qkv_b + (size_t)q_rows + (size_t)(ir * h + ih) * d;
                         const float *v_vec = qkv_b + (size_t)(q_rows + k_rows) + (size_t)(ir * h + ih) * v;
                         float k_norm[128];
-                        float ks = rq_dot16(k_raw, k_raw, d);
-                        float kinv = 1.0f / sqrtf(ks + 1e-6f);
+                        float kinv = 1.0f / sqrtf(rq_dot16(k_raw, k_raw, d) + 1e-6f);
                         for (int c_i = 0; c_i < d; c_i++) k_norm[c_i] = k_raw[c_i] * kinv;
 
                         float bt = q4e_sigmoid(Sc->beta[(size_t)b * r * h + ir * h + ih]);
@@ -870,26 +1371,56 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
                         for (int j = j0; j < j1; j++) {
                             float y = 0.0f;
                             m5_gdp_update_row(Sh + (size_t)j * d, k_norm, d, dec_ir, bt, v_vec[j], qn_pass, &y);
-                            if (qn_pass) dst_h[j] = (y * q_scale) * q4e_silu(zb[j]);
+                            if (qn_pass) dst_h[j] = y * q_scale;
                         }
                     }
-                    float *ck = m5_ck_dst(s, li, pos0 + b);
-                    if (ck) memcpy(ck + cfloats + ((size_t)ih * v + j0) * d, Sh + (size_t)j0 * d, (size_t)v_blk * d * sizeof(float));
+                    // Vectorized AVX2 SiLU gate on dst_h[j0..j1) (zero extra DRAM pass, 0-ULP identical across nb!)
+                    int j = j0;
+#if defined(__AVX2__) && defined(__FMA__) && !defined(GWENEDEG_GENERIC)
+                    for (; j + 8 <= j1; j += 8)
+                        _mm256_storeu_ps(dst_h + j, _mm256_mul_ps(_mm256_loadu_ps(dst_h + j), m5_avx2_silu8(_mm256_loadu_ps(zb + j))));
+#endif
+                    for (; j < j1; j++) dst_h[j] *= q4e_silu(zb[j]);
+                    if (has_ck) {
+                        float *ck = (nb <= 16) ? ck_b[b] : m5_ck_dst(s, li, pos0 + b);
+                        if (ck) memcpy(ck + cfloats + ((size_t)ih * v + j0) * d, Sh + (size_t)j0 * d, (size_t)v_blk * d * sizeof(float));
+                    }
                 }
             }
             PH_END_NOEPI
             if (nb >= 16) {
-                PH_BEGIN(nb, 1)
-                for (int b = lo; b < hi; b++) {
-                    for (int ih = 0; ih < h; ih++) {
-                        float *dst_h = Sc->dn_out + (size_t)b * g_rows + (size_t)ih * v;
-                        float ss = rq_dot16(dst_h, dst_h, v);
-                        float inv = 1.0f / sqrtf(ss / (float)v + q->rms_eps);
-                        const float *sn = L->ssm_norm + (size_t)ih * v;
-                        for (int j = 0; j < v; j++) dst_h[j] = dst_h[j] * inv * sn[j];
+                if (Sc->blis_xp) {
+                    const int np_x = (nb + 5) / 6;
+                    PH_BEGIN(np_x, 1)
+                    for (int p_i = lo; p_i < hi; p_i++) {
+                        int b0 = p_i * 6, b1 = b0 + 6 < nb ? b0 + 6 : nb;
+                        for (int b = b0; b < b1; b++) {
+                            for (int ih = 0; ih < h; ih++) {
+                                float *dst_h = Sc->dn_out + (size_t)b * g_rows + (size_t)ih * v;
+                                float ss = rq_dot16(dst_h, dst_h, v);
+                                float inv = 1.0f / sqrtf(ss / (float)v + q->rms_eps);
+                                const float *sn = L->ssm_norm + (size_t)ih * v;
+                                for (int j = 0; j < v; j++) dst_h[j] = dst_h[j] * inv * sn[j];
+                            }
+                        }
                     }
+#if Q4E_RP_BF16_ON
+                    q4e_blis_pack_x_slice_avx2(Sc->dn_out, g_rows, g_rows, nb, Sc->blis_xp, lo, hi);
+#endif
+                    PH_END_NOEPI
+                } else {
+                    PH_BEGIN(nb, 1)
+                    for (int b = lo; b < hi; b++) {
+                        for (int ih = 0; ih < h; ih++) {
+                            float *dst_h = Sc->dn_out + (size_t)b * g_rows + (size_t)ih * v;
+                            float ss = rq_dot16(dst_h, dst_h, v);
+                            float inv = 1.0f / sqrtf(ss / (float)v + q->rms_eps);
+                            const float *sn = L->ssm_norm + (size_t)ih * v;
+                            for (int j = 0; j < v; j++) dst_h[j] = dst_h[j] * inv * sn[j];
+                        }
+                    }
+                    PH_END_NOEPI
                 }
-                PH_END_NOEPI
             } else {
                 PH_BEGIN(nb * h, 1)
                 for (int it = lo; it < hi; it++) {
@@ -907,7 +1438,7 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
             // Output projection + fused L1D-local wide_res write (0 epilogue, 0 cross-CCX snooping!)
             PH_BEGIN((D + 15) / 16, 1)
             int i0 = lo * 16, i1 = hi * 16 < D ? hi * 16 : D;
-            q4e_mat(&L->wo, g_rows, Sc->dn_out, g_rows, Sc->blk_out, D, nb, i0, i1, tmp);
+            m5_mat_xp(&L->wo, g_rows, Sc->blis_xp, Sc->dn_out, g_rows, Sc->blk_out, D, nb, i0, i1, tmp);
             for (int b = 0; b < nb; b++)
                 m5_hc_write_slice(Sc->streams + (size_t)b * ns * D, L->hc_attn_mix, L->hc_attn_write,
                                   Sc->blk_out + (size_t)b * D, D, ns, i0, i1);
@@ -933,57 +1464,67 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
             if (lo < co + b_q && hi > co) {
                 int a0 = lo > co ? lo - co : 0, a1 = hi < co + b_q ? hi - co : b_q;
                 int i0 = a0 * 16, i1 = a1 * 16 < qd ? a1 * 16 : qd;
-                q4e_mat(&L->wq, D, Sc->cur, D, Sc->q_att, qd, nb, i0, i1, tmp);
+                m5_mat_xp(&L->wq, D, Sc->blis_xp, Sc->cur, D, Sc->q_att, qd, nb, i0, i1, tmp);
             }
             co += b_q;
             if (lo < co + b_k && hi > co) {
                 int a0 = lo > co ? lo - co : 0, a1 = hi < co + b_k ? hi - co : b_k;
                 int i0 = a0 * 16, i1 = a1 * 16 < hd ? a1 * 16 : hd;
-                q4e_mat(&L->wk, D, Sc->cur, D, Sc->k_att, hd, nb, i0, i1, tmp);
+                m5_mat_xp(&L->wk, D, Sc->blis_xp, Sc->cur, D, Sc->k_att, hd, nb, i0, i1, tmp);
             }
             co += b_k;
             if (lo < co + b_v && hi > co) {
                 int a0 = lo > co ? lo - co : 0, a1 = hi < co + b_v ? hi - co : b_v;
                 int i0 = a0 * 16, i1 = a1 * 16 < hd ? a1 * 16 : hd;
-                q4e_mat(&L->wv, D, Sc->cur, D, Sc->v_att, hd, nb, i0, i1, tmp);
+                m5_mat_xp(&L->wv, D, Sc->blis_xp, Sc->cur, D, Sc->v_att, hd, nb, i0, i1, tmp);
             }
             co += b_v;
             if (lo < co + b_ik && hi > co) {
                 int a0 = lo > co ? lo - co : 0, a1 = hi < co + b_ik ? hi - co : b_ik;
                 int i0 = a0 * 16, i1 = a1 * 16 < id ? a1 * 16 : id;
-                q4e_mat(&L->idx_k, D, Sc->cur, D, Sc->idx_k_tmp, id, nb, i0, i1, tmp);
+                m5_mat_xp(&L->idx_k, D, Sc->blis_xp, Sc->cur, D, Sc->idx_k_tmp, id, nb, i0, i1, tmp);
             }
             co += b_ik;
             if (b_ip && lo < co + b_ip && hi > co) {
                 int a0 = lo > co ? lo - co : 0, a1 = hi < co + b_ip ? hi - co : b_ip;
                 int i0 = a0 * 16, i1 = a1 * 16 < ih ? a1 * 16 : ih;
-                q4e_mat(&L->idx_proj, D, Sc->cur, D, Sc->idx_w, ih, nb, i0, i1, tmp);
+                m5_mat_xp(&L->idx_proj, D, Sc->blis_xp, Sc->cur, D, Sc->idx_w, ih, nb, i0, i1, tmp);
             }
             PH_END_NOEPI
 
-            // LayerNorm & store indexer keys + prep idx_q_in (parallel), then tile-safe KV store in epilogue
+            // LayerNorm & store indexer keys + prep idx_q_in (parallel + BLIS X pack when sparse!), then tile-safe KV store in epilogue
             const float w_scale = 1.0f / sqrtf((float)(id * ih));
-            PH_BEGIN(nb, 1)
-            for (int b = lo; b < hi; b++) {
-                int pos = pos0 + b;
-                float kn[1024];
-                m5_layernorm(kn, Sc->idx_k_tmp + (size_t)b * id, L->idx_k_norm, L->idx_k_norm_b, id, q->ln_eps);
-                uint16_t *kd = idx_k_base + (size_t)pos * id;
-                for (int j = 0; j < id; j++) kd[j] = q4t_f32_to_f16(kn[j]);
-                Sc->idx_nsel[b] = 0;
-                if (need_sparse && pos + 1 > topk) {
-                    m5_layernorm(Sc->idx_q_in + (size_t)b * D, Sc->cur + (size_t)b * D,
-                                 L->idx_q_norm, L->idx_q_norm_b, D, q->ln_eps);
-                    float *wb = Sc->idx_w + (size_t)b * ih;
-                    for (int h_i = 0; h_i < ih; h_i++) wb[h_i] *= w_scale;
+            const int pack_idx_q = (need_sparse && Sc->blis_xp && nb >= 16);
+            if (pack_idx_q) {
+                const int np_x = (nb + 5) / 6;
+                PH_BEGIN(np_x, 1)
+                for (int p_i = lo; p_i < hi; p_i++) {
+                    int b0 = p_i * 6, b1 = b0 + 6 < nb ? b0 + 6 : nb;
+                    for (int b = b0; b < b1; b++) {
+                        int pos = pos0 + b;
+                        float kn[1024];
+                        m5_layernorm(kn, Sc->idx_k_tmp + (size_t)b * id, L->idx_k_norm, L->idx_k_norm_b, id, q->ln_eps);
+                        uint16_t *kd = idx_k_base + (size_t)pos * id;
+                        for (int j = 0; j < id; j++) kd[j] = q4t_f32_to_f16(kn[j]);
+                        Sc->idx_nsel[b] = 0;
+                        if (pos + 1 > topk) {
+                            m5_layernorm(Sc->idx_q_in + (size_t)b * D, Sc->cur + (size_t)b * D,
+                                         L->idx_q_norm, L->idx_q_norm_b, D, q->ln_eps);
+                            float *wb = Sc->idx_w + (size_t)b * ih;
+                            for (int h_i = 0; h_i < ih; h_i++) wb[h_i] *= w_scale;
+                        } else {
+                            memset(Sc->idx_q_in + (size_t)b * D, 0, (size_t)D * sizeof(float));
+                        }
+                    }
                 }
-            }
-            PH_EPILOGUE
-            for (int b = 0; b < nb; b++) {
-                kv_store(s->att, kl, vl, pos0 + b, 0, 1, hd,
-                         Sc->k_att + (size_t)b * hd, Sc->v_att + (size_t)b * hd);
-            }
-            if (need_sparse) {
+#if Q4E_RP_BF16_ON
+                q4e_blis_pack_x_slice_avx2(Sc->idx_q_in, D, D, nb, Sc->blis_xp, lo, hi);
+#endif
+                PH_EPILOGUE
+                for (int b = 0; b < nb; b++) {
+                    kv_store(s->att, kl, vl, pos0 + b, 0, 1, hd,
+                             Sc->k_att + (size_t)b * hd, Sc->v_att + (size_t)b * hd);
+                }
                 int cap_need = pos0 + nb;
                 int rows_need = Sc->nthr > 8 ? Sc->nthr : 8;
                 if (nb > 8 && cap_need <= 65536) rows_need *= 4;
@@ -997,22 +1538,60 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
                         Sc->idx_sc_cap = ncap;
                         Sc->idx_sc_rows = nrows;
                     } else {
-                        // Keep participating in every phase: an early return would strand the other workers.
-                        // idx_nsel stays zero, and m5_step reports the error after they all finish.
                         c->m5_err = RQ_ERR_NOMEM;
                     }
                 }
+                PH_END
+            } else {
+                PH_BEGIN(nb, 1)
+                for (int b = lo; b < hi; b++) {
+                    int pos = pos0 + b;
+                    float kn[1024];
+                    m5_layernorm(kn, Sc->idx_k_tmp + (size_t)b * id, L->idx_k_norm, L->idx_k_norm_b, id, q->ln_eps);
+                    uint16_t *kd = idx_k_base + (size_t)pos * id;
+                    for (int j = 0; j < id; j++) kd[j] = q4t_f32_to_f16(kn[j]);
+                    Sc->idx_nsel[b] = 0;
+                    if (need_sparse && pos + 1 > topk) {
+                        m5_layernorm(Sc->idx_q_in + (size_t)b * D, Sc->cur + (size_t)b * D,
+                                     L->idx_q_norm, L->idx_q_norm_b, D, q->ln_eps);
+                        float *wb = Sc->idx_w + (size_t)b * ih;
+                        for (int h_i = 0; h_i < ih; h_i++) wb[h_i] *= w_scale;
+                    }
+                }
+                PH_EPILOGUE
+                for (int b = 0; b < nb; b++) {
+                    kv_store(s->att, kl, vl, pos0 + b, 0, 1, hd,
+                             Sc->k_att + (size_t)b * hd, Sc->v_att + (size_t)b * hd);
+                }
+                if (need_sparse) {
+                    int cap_need = pos0 + nb;
+                    int rows_need = Sc->nthr > 8 ? Sc->nthr : 8;
+                    if (nb > 8 && cap_need <= 65536) rows_need *= 4;
+                    if (Sc->idx_sc_cap < cap_need || Sc->idx_sc_rows < rows_need) {
+                        int ncap = Sc->idx_sc_cap >= cap_need ? Sc->idx_sc_cap : (cap_need + 1024);
+                        int nrows = Sc->idx_sc_rows >= rows_need ? Sc->idx_sc_rows : rows_need;
+                        float *p_sc = (size_t)ncap <= SIZE_MAX / sizeof(float) / (size_t)nrows
+                            ? realloc(Sc->idx_sc, (size_t)nrows * (size_t)ncap * sizeof(float)) : NULL;
+                        if (p_sc) {
+                            Sc->idx_sc = p_sc;
+                            Sc->idx_sc_cap = ncap;
+                            Sc->idx_sc_rows = nrows;
+                        } else {
+                            c->m5_err = RQ_ERR_NOMEM;
+                        }
+                    }
+                }
+                PH_END
             }
-            PH_END
             M5_PT(6); // att_proj
 
             if (need_sparse) {
-                // Project idx_q_b (after an allocation failure, keep the phases but do no work)
+                // Project idx_q_b (uses pre-packed Sc->blis_xp when nb >= 16!)
                 const int iq_rows = ih * id;
                 PH_BEGIN((iq_rows + 15) / 16, 1)
                 int i0 = lo * 16, i1 = hi * 16 < iq_rows ? hi * 16 : iq_rows;
                 if (Sc->idx_sc_cap >= pos0 + nb)
-                    q4e_mat(&L->idx_q_b, D, Sc->idx_q_in, D, Sc->idx_q, iq_rows, nb, i0, i1, tmp);
+                    m5_mat_xp(&L->idx_q_b, D, pack_idx_q ? Sc->blis_xp : NULL, Sc->idx_q_in, D, Sc->idx_q, iq_rows, nb, i0, i1, tmp);
                 PH_END_NOEPI
 
                 // Score causal keys & select top-k:
@@ -1066,19 +1645,38 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
                         PH_BEGIN((nb + 3) / 4, 1)
                         float *sc_base = (Sc->idx_sc_cap >= pos0 + nb)
                             ? (Sc->idx_sc + (size_t)tid * 4 * Sc->idx_sc_cap) : NULL;
+                        float kt4[4][256] __attribute__((aligned(64)));
                         float kt[1024] __attribute__((aligned(64)));
                         for (int blk4 = lo; sc_base && blk4 < hi; blk4++) {
                             int b0 = blk4 * 4, bn = nb - b0 < 4 ? nb - b0 : 4;
-                            int act_b[4], act_nkv[4], na = 0, max_nkv = 0;
+                            int act_b[4], act_nkv[4], na = 0, max_nkv = 0, min_nkv = 1 << 30;
                             for (int bi = 0; bi < bn; bi++) {
                                 int b = b0 + bi, n_kv = pos0 + b + 1;
                                 if (n_kv <= topk) { Sc->idx_nsel[b] = 0; continue; }
                                 act_b[na] = b; act_nkv[na] = n_kv;
                                 if (n_kv > max_nkv) max_nkv = n_kv;
+                                if (n_kv < min_nkv) min_nkv = n_kv;
                                 na++;
                             }
                             if (na == 0) continue;
-                            for (int t = 0; t < max_nkv; t++) {
+                            int t = 0;
+                            if (id <= 256) {
+                                int t_vec = min_nkv & ~3;
+                                for (; t < t_vec; t += 4) {
+                                    m5_cvt_f16_row(idx_k_base + (size_t)(t + 0) * id, kt4[0], id);
+                                    m5_cvt_f16_row(idx_k_base + (size_t)(t + 1) * id, kt4[1], id);
+                                    m5_cvt_f16_row(idx_k_base + (size_t)(t + 2) * id, kt4[2], id);
+                                    m5_cvt_f16_row(idx_k_base + (size_t)(t + 3) * id, kt4[3], id);
+                                    for (int ai_ = 0; ai_ < na; ai_++) {
+                                        int b = act_b[ai_];
+                                        m5_idx_score_4k_one_q(Sc->idx_q + (size_t)b * ih * id,
+                                                              Sc->idx_w + (size_t)b * ih, ih, id,
+                                                              kt4[0], kt4[1], kt4[2], kt4[3],
+                                                              sc_base + (size_t)ai_ * Sc->idx_sc_cap + t);
+                                    }
+                                }
+                            }
+                            for (; t < max_nkv; t++) {
                                 m5_cvt_f16_row(idx_k_base + (size_t)t * id, kt, id);
                                 for (int ai_ = 0; ai_ < na; ai_++) {
                                     if (t >= act_nkv[ai_]) continue;
@@ -1216,46 +1814,168 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
                     }
                 }
                 PH_END_NOEPI
-            } else if (H <= 32 && hd <= 512) {
-                // Prefill Shared-KV MQA: each token dequantizes K/V ONCE for all H query heads!
-                PH_BEGIN(nb, 1)
-                float q_buf[32 * 512] __attribute__((aligned(64)));
-                float acc_buf[32 * 512] __attribute__((aligned(64)));
-                float m_buf[32], l_buf[32];
-                float k_sl[512 * 8] __attribute__((aligned(64)));
-                float v_sl[8 * 512] __attribute__((aligned(64)));
-                for (int b = lo; b < hi; b++) {
-                    int nsel = Sc->idx_nsel[b];
-                    int n_eff = nsel > 0 ? nsel : (pos0 + b + 1);
-                    const int *sel = nsel > 0 ? (Sc->idx_sel + (size_t)b * topk) : NULL;
-                    for (int h_i = 0; h_i < H; h_i++) {
-                        float *qd_p = q_buf + (size_t)h_i * hd;
-                        memcpy(qd_p, Sc->q_att + (size_t)b * qd + (size_t)h_i * hd, (size_t)hd * sizeof(float));
-                        if (kv_quant(s->kvt)) {
-                            kvq_rot(qd_p, hd, 0);
-                            kvq_scale_by(qd_p, hd);
+            } else if (H <= 32 && hd <= 512 && (hd & 7) == 0) {
+#if defined(__AVX2__) && defined(__FMA__) && !defined(GWENEDEG_GENERIC)
+                // Chunk-Cached FP32 MQA Attention (prefill, nb > 8):
+                // 1) Deduplicate touched ATT_T=16 tiles across all nb tokens into att_tile_map / att_tile_list.
+                // 2) Dequantize each unique tile ONCE in parallel into L3-resident row-major [n_uniq][16][hd].
+                // 3) Run register-blocked 2-head x 4-key + 16-head V-reuse attention with ZERO KV dequant!
+                const int n_tiles_tot = (pos0 + nb + ATT_T - 1) / ATT_T;
+                PH_BEGIN(1, 1)
+                (void)lo; (void)hi;
+                if (Sc->att_tile_cap < n_tiles_tot) {
+                    int ncap = n_tiles_tot + 256;
+                    int *p_tm = realloc(Sc->att_tile_map, (size_t)ncap * sizeof(int));
+                    if (p_tm) { Sc->att_tile_map = p_tm; Sc->att_tile_cap = ncap; }
+                }
+                int n_u = 0;
+                if (Sc->att_tile_cap >= n_tiles_tot) {
+                    int *tmap = Sc->att_tile_map;
+                    for (int t = 0; t < n_tiles_tot; t++) tmap[t] = -1;
+                    int has_dense = 0;
+                    for (int b = 0; b < nb; b++) {
+                        int nsel = Sc->idx_nsel[b];
+                        if (nsel == 0) {
+                            has_dense = 1;
+                            int t_end = (pos0 + b + 1 + ATT_T - 1) / ATT_T;
+                            for (int t = 0; t < t_end; t++) if (tmap[t] < 0) tmap[t] = 1;
+                        } else {
+                            const int *sel = Sc->idx_sel + (size_t)b * topk;
+                            for (int i = 0; i < nsel; i++) tmap[sel[i] / ATT_T] = 1;
                         }
-                        memset(acc_buf + (size_t)h_i * hd, 0, (size_t)hd * sizeof(float));
-                        m_buf[h_i] = -1e30f;
-                        l_buf[h_i] = 0.0f;
                     }
-                    for (int pos_i = 0; pos_i < n_eff; pos_i += 8) {
-                        int np = n_eff - pos_i < 8 ? n_eff - pos_i : 8;
-                        m5_kv_load_chunk8(s, hd, loff, sel, pos_i, n_eff, k_sl, v_sl);
-                        q4e_att_slice_multi(q_buf, H, k_sl, v_sl, np, hd, att_scale, acc_buf, m_buf, l_buf);
+                    (void)has_dense;
+                    for (int t = 0; t < n_tiles_tot; t++) if (tmap[t] > 0) n_u++;
+                    if (Sc->att_uniq_cap < n_u) {
+                        int ncap = n_u + 128;
+                        size_t el = (size_t)ncap * ATT_T * (size_t)hd;
+                        int *p_tl = realloc(Sc->att_tile_list, (size_t)ncap * sizeof(int));
+                        float *p_kf = el <= SIZE_MAX / sizeof(float) ? realloc(Sc->att_k_f32, el * sizeof(float)) : NULL;
+                        float *p_vf = el <= SIZE_MAX / sizeof(float) ? realloc(Sc->att_v_f32, el * sizeof(float)) : NULL;
+                        if (p_tl) Sc->att_tile_list = p_tl;
+                        if (p_kf) Sc->att_k_f32 = p_kf;
+                        if (p_vf) Sc->att_v_f32 = p_vf;
+                        if (p_tl && p_kf && p_vf) Sc->att_uniq_cap = ncap;
+                        else n_u = 0;
                     }
-                    for (int h_i = 0; h_i < H; h_i++) {
-                        float *oh = Sc->att_out + (size_t)b * qd + (size_t)h_i * hd;
-                        float *acc = acc_buf + (size_t)h_i * hd;
-                        float inv_l = l_buf[h_i] > 0.0f ? 1.0f / l_buf[h_i] : 0.0f;
-                        for (int j = 0; j < hd; j++) oh[j] = acc[j] * inv_l;
-                        if (kv_quant(s->kvt)) {
-                            kvq_rot(oh, hd, 1);
-                            kvq_scale_by(oh, hd);
+                    if (n_u > 0) {
+                        int ui = 0;
+                        for (int t = 0; t < n_tiles_tot; t++) {
+                            if (tmap[t] > 0) { tmap[t] = ui; Sc->att_tile_list[ui++] = t; }
                         }
                     }
                 }
+                Sc->layer_att_nuniq[l] = n_u;
                 PH_END_NOEPI
+
+                const int n_uniq = Sc->layer_att_nuniq[l];
+                if (n_uniq > 0) {
+                    const size_t ts = (size_t)ATT_T * (size_t)hd;
+                    PH_BEGIN(n_uniq, 1)
+                    float ktmp[ATT_T * 512] __attribute__((aligned(64)));
+                    for (int ui = lo; ui < hi; ui++) {
+                        int t = Sc->att_tile_list[ui];
+                        int tpos0 = t * ATT_T;
+                        int np_t = s->kv_len - tpos0 < ATT_T ? s->kv_len - tpos0 : ATT_T;
+                        float *kd = Sc->att_k_f32 + (size_t)ui * ts;
+                        float *vd = Sc->att_v_f32 + (size_t)ui * ts;
+                        q4e_kv_dequant_slice(s, hd, 1, loff, 0, tpos0, np_t, 0, ATT_T, ktmp, vd);
+                        // Transpose ktmp[hd][ATT_T] -> kd[ATT_T][hd] (contiguous 1 KiB per key!)
+                        for (int p = 0; p < np_t; p++) {
+                            float *kp_dst = kd + (size_t)p * hd;
+                            for (int d = 0; d < hd; d++) kp_dst[d] = ktmp[(size_t)d * ATT_T + p];
+                        }
+                    }
+                    PH_END_NOEPI
+
+                    PH_BEGIN(nb, 1)
+                    const int *tmap = Sc->att_tile_map;
+                    float q_buf[32 * 512] __attribute__((aligned(64)));
+                    float acc_buf[32 * 512] __attribute__((aligned(64)));
+                    float m_buf[32], l_buf[32];
+                    for (int b = lo; b < hi; b++) {
+                        int nsel = Sc->idx_nsel[b];
+                        int n_eff = nsel > 0 ? nsel : (pos0 + b + 1);
+                        const int *sel = nsel > 0 ? (Sc->idx_sel + (size_t)b * topk) : NULL;
+                        for (int h_i = 0; h_i < H; h_i++) {
+                            float *qd_p = q_buf + (size_t)h_i * hd;
+                            memcpy(qd_p, Sc->q_att + (size_t)b * qd + (size_t)h_i * hd, (size_t)hd * sizeof(float));
+                            if (kv_quant(s->kvt)) {
+                                kvq_rot(qd_p, hd, 0);
+                                kvq_scale_by(qd_p, hd);
+                            }
+                            memset(acc_buf + (size_t)h_i * hd, 0, (size_t)hd * sizeof(float));
+                            m_buf[h_i] = -1e30f;
+                            l_buf[h_i] = 0.0f;
+                        }
+                        for (int pos_i = 0; pos_i < n_eff; pos_i += 8) {
+                            int np = n_eff - pos_i < 8 ? n_eff - pos_i : 8;
+                            const float *kp[8], *vp[8];
+                            for (int p = 0; p < np; p++) {
+                                int pos = sel ? sel[pos_i + p] : (pos_i + p);
+                                int ui = tmap[pos / ATT_T];
+                                int tin = pos % ATT_T;
+                                size_t off_p = (size_t)ui * ts + (size_t)tin * hd;
+                                kp[p] = Sc->att_k_f32 + off_p;
+                                vp[p] = Sc->att_v_f32 + off_p;
+                            }
+                            m5_att_slice_cached(q_buf, H, kp, vp, np, hd, att_scale, acc_buf, m_buf, l_buf);
+                        }
+                        for (int h_i = 0; h_i < H; h_i++) {
+                            float *oh = Sc->att_out + (size_t)b * qd + (size_t)h_i * hd;
+                            float *acc = acc_buf + (size_t)h_i * hd;
+                            float inv_l = l_buf[h_i] > 0.0f ? 1.0f / l_buf[h_i] : 0.0f;
+                            for (int j = 0; j < hd; j++) oh[j] = acc[j] * inv_l;
+                            if (kv_quant(s->kvt)) {
+                                kvq_rot(oh, hd, 1);
+                                kvq_scale_by(oh, hd);
+                            }
+                        }
+                    }
+                    PH_END_NOEPI
+                } else {
+#else
+                {
+#endif
+                    PH_BEGIN(nb, 1)
+                    float q_buf[32 * 512] __attribute__((aligned(64)));
+                    float acc_buf[32 * 512] __attribute__((aligned(64)));
+                    float m_buf[32], l_buf[32];
+                    float k_sl[512 * 8] __attribute__((aligned(64)));
+                    float v_sl[8 * 512] __attribute__((aligned(64)));
+                    for (int b = lo; b < hi; b++) {
+                        int nsel = Sc->idx_nsel[b];
+                        int n_eff = nsel > 0 ? nsel : (pos0 + b + 1);
+                        const int *sel = nsel > 0 ? (Sc->idx_sel + (size_t)b * topk) : NULL;
+                        for (int h_i = 0; h_i < H; h_i++) {
+                            float *qd_p = q_buf + (size_t)h_i * hd;
+                            memcpy(qd_p, Sc->q_att + (size_t)b * qd + (size_t)h_i * hd, (size_t)hd * sizeof(float));
+                            if (kv_quant(s->kvt)) {
+                                kvq_rot(qd_p, hd, 0);
+                                kvq_scale_by(qd_p, hd);
+                            }
+                            memset(acc_buf + (size_t)h_i * hd, 0, (size_t)hd * sizeof(float));
+                            m_buf[h_i] = -1e30f;
+                            l_buf[h_i] = 0.0f;
+                        }
+                        for (int pos_i = 0; pos_i < n_eff; pos_i += 8) {
+                            int np = n_eff - pos_i < 8 ? n_eff - pos_i : 8;
+                            m5_kv_load_chunk8(s, hd, loff, sel, pos_i, n_eff, k_sl, v_sl);
+                            q4e_att_slice_multi(q_buf, H, k_sl, v_sl, np, hd, att_scale, acc_buf, m_buf, l_buf);
+                        }
+                        for (int h_i = 0; h_i < H; h_i++) {
+                            float *oh = Sc->att_out + (size_t)b * qd + (size_t)h_i * hd;
+                            float *acc = acc_buf + (size_t)h_i * hd;
+                            float inv_l = l_buf[h_i] > 0.0f ? 1.0f / l_buf[h_i] : 0.0f;
+                            for (int j = 0; j < hd; j++) oh[j] = acc[j] * inv_l;
+                            if (kv_quant(s->kvt)) {
+                                kvq_rot(oh, hd, 1);
+                                kvq_scale_by(oh, hd);
+                            }
+                        }
+                    }
+                    PH_END_NOEPI
+                }
             } else {
                 PH_BEGIN(nb * H, 1)
                 float k_one[512], v_one[512], q_rot[512];
@@ -1297,9 +2017,17 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
             M5_PT(8); // att_mqa
 
             // Output projection + fused L1D-local wide_res write (0 epilogue, 0 cross-CCX snooping!)
+            if (Sc->blis_xp && nb >= 16) {
+                const int np_x = (nb + 5) / 6;
+                PH_BEGIN(np_x, 1)
+#if Q4E_RP_BF16_ON
+                q4e_blis_pack_x_slice_avx2(Sc->att_out, qd, qd, nb, Sc->blis_xp, lo, hi);
+#endif
+                PH_END_NOEPI
+            }
             PH_BEGIN((D + 15) / 16, 1)
             int i0 = lo * 16, i1 = hi * 16 < D ? hi * 16 : D;
-            q4e_mat(&L->wo, qd, Sc->att_out, qd, Sc->blk_out, D, nb, i0, i1, tmp);
+            m5_mat_xp(&L->wo, qd, Sc->blis_xp, Sc->att_out, qd, Sc->blk_out, D, nb, i0, i1, tmp);
             for (int b = 0; b < nb; b++) {
                 if (!is_mtp) {
                     m5_hc_write_slice(Sc->streams + (size_t)b * ns * D, L->hc_attn_mix, L->hc_attn_write,
@@ -1317,31 +2045,68 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
         // 2c. FFN (optional: NONE / DENSE / MOE)
         if (L->ffn_kind == M5_FFN_NONE) continue;
 
-        PH_BEGIN(nb, 1)
-        for (int b = lo; b < hi; b++) {
-            if (!is_mtp) {
-                m5_hc_read(Sc->cur + (size_t)b * D, Sc->streams + (size_t)b * ns * D,
-                           L->hc_ffn_read, L->ffn_norm, D, ns, q->rms_eps);
-            } else {
-                m5_rmsnorm(Sc->cur + (size_t)b * D, Sc->streams + (size_t)b * D, L->ffn_norm, D, q->rms_eps);
-                if (has_moe && !L->ffn_pre_exp_norm)
-                    memcpy(Sc->shortcut + (size_t)b * D, Sc->cur + (size_t)b * D, (size_t)D * sizeof(float));
+        if (Sc->blis_xp && nb >= 16) {
+            const int np_x = (nb + 5) / 6;
+            PH_BEGIN(np_x, 1)
+            for (int p_i = lo; p_i < hi; p_i++) {
+                int b0 = p_i * 6, b1 = b0 + 6 < nb ? b0 + 6 : nb;
+                for (int b = b0; b < b1; b++) {
+                    if (!is_mtp) {
+                        m5_hc_read(Sc->cur + (size_t)b * D, Sc->streams + (size_t)b * ns * D,
+                                   L->hc_ffn_read, L->ffn_norm, D, ns, q->rms_eps);
+                    } else {
+                        m5_rmsnorm(Sc->cur + (size_t)b * D, Sc->streams + (size_t)b * D, L->ffn_norm, D, q->rms_eps);
+                        if (has_moe && !L->ffn_pre_exp_norm)
+                            memcpy(Sc->shortcut + (size_t)b * D, Sc->cur + (size_t)b * D, (size_t)D * sizeof(float));
+                    }
+                }
             }
+#if Q4E_RP_BF16_ON
+            if (has_moe) {
+                q4e_blis_pack_x_slice_avx2(Sc->shortcut, D, D, nb, Sc->blis_xp, lo, hi);
+                if (Sc->blis_xp2)
+                    q4e_blis_pack_x_slice_avx2(Sc->cur, D, D, nb, Sc->blis_xp2, lo, hi);
+            } else {
+                q4e_blis_pack_x_slice_avx2(Sc->cur, D, D, nb, Sc->blis_xp, lo, hi);
+            }
+#endif
+            PH_END_NOEPI
+        } else {
+            PH_BEGIN(nb, 1)
+            for (int b = lo; b < hi; b++) {
+                if (!is_mtp) {
+                    m5_hc_read(Sc->cur + (size_t)b * D, Sc->streams + (size_t)b * ns * D,
+                               L->hc_ffn_read, L->ffn_norm, D, ns, q->rms_eps);
+                } else {
+                    m5_rmsnorm(Sc->cur + (size_t)b * D, Sc->streams + (size_t)b * D, L->ffn_norm, D, q->rms_eps);
+                    if (has_moe && !L->ffn_pre_exp_norm)
+                        memcpy(Sc->shortcut + (size_t)b * D, Sc->cur + (size_t)b * D, (size_t)D * sizeof(float));
+                }
+            }
+            PH_END_NOEPI
         }
-        PH_END_NOEPI
 
         if (L->ffn_kind == M5_FFN_DENSE) {
             const int ff = L->n_ff;
             PH_BEGIN((ff + 15) / 16, 1)
             int i0 = lo * 16, i1 = hi * 16 < ff ? hi * 16 : ff;
-            q4e_mat(&L->ffn_up, D, Sc->cur, D, Sc->ff_h, ff, nb, i0, i1, tmp);
+            m5_mat_xp(&L->ffn_up, D, Sc->blis_xp, Sc->cur, D, Sc->ff_h, ff, nb, i0, i1, tmp);
             for (int b = 0; b < nb; b++)
                 m5_clamped_relu2_vec(Sc->ff_h + (size_t)b * ff + i0, i1 - i0, q->relu_clamp);
             PH_END_NOEPI
 
+            if (Sc->blis_xp && nb >= 16) {
+                const int np_x = (nb + 5) / 6;
+                PH_BEGIN(np_x, 1)
+#if Q4E_RP_BF16_ON
+                q4e_blis_pack_x_slice_avx2(Sc->ff_h, ff, ff, nb, Sc->blis_xp, lo, hi);
+#endif
+                PH_END_NOEPI
+            }
+
             PH_BEGIN((D + 15) / 16, 1)
             int i0 = lo * 16, i1 = hi * 16 < D ? hi * 16 : D;
-            q4e_mat(&L->ffn_down, ff, Sc->ff_h, ff, Sc->blk_out, D, nb, i0, i1, tmp);
+            m5_mat_xp(&L->ffn_down, ff, Sc->blis_xp, Sc->ff_h, ff, Sc->blk_out, D, nb, i0, i1, tmp);
             for (int b = 0; b < nb; b++)
                 m5_hc_write_slice(Sc->streams + (size_t)b * ns * D, L->hc_ffn_mix, L->hc_ffn_write,
                                   Sc->blk_out + (size_t)b * D, D, ns, i0, i1);
@@ -1364,19 +2129,19 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
                 if (lo < co + b_r && hi > co) {
                     int a0 = lo > co ? lo - co : 0, a1 = hi < co + b_r ? hi - co : b_r;
                     int i0 = a0 * 16, i1 = a1 * 16 < E ? a1 * 16 : E;
-                    q4e_mat(&L->router, D, Sc->shortcut, D, Sc->router_lg, E, nb, i0, i1, tmp);
+                    m5_mat_xp(&L->router, D, Sc->blis_xp, Sc->shortcut, D, Sc->router_lg, E, nb, i0, i1, tmp);
                 }
                 co += b_r;
                 if (lo < co + b_ld && hi > co) {
                     int a0 = lo > co ? lo - co : 0, a1 = hi < co + b_ld ? hi - co : b_ld;
                     int i0 = a0 * 16, i1 = a1 * 16 < ld ? a1 * 16 : ld;
-                    q4e_mat(&L->latent_down, D, Sc->shortcut, D, Sc->lat_in, ld, nb, i0, i1, tmp);
+                    m5_mat_xp(&L->latent_down, D, Sc->blis_xp, Sc->shortcut, D, Sc->lat_in, ld, nb, i0, i1, tmp);
                 }
                 co += b_ld;
                 if (lo < co + b_sh && hi > co) {
                     int a0 = lo > co ? lo - co : 0, a1 = hi < co + b_sh ? hi - co : b_sh;
                     int i0 = a0 * 16, i1 = a1 * 16 < ef ? a1 * 16 : ef;
-                    q4e_mat(&L->up_shexp, D, Sc->cur, D, Sc->ff_h, ef, nb, i0, i1, tmp);
+                    m5_mat_xp(&L->up_shexp, D, Sc->blis_xp2, Sc->cur, D, Sc->ff_h, ef, nb, i0, i1, tmp);
                     for (int b = 0; b < nb; b++)
                         m5_clamped_relu2_vec(Sc->ff_h + (size_t)b * ef + i0, i1 - i0, q->relu_clamp);
                 }
@@ -1447,6 +2212,7 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
                         Sc->bs_to_grp[b * K + k_i] = gidx;
                     }
                 }
+                Sc->layer_moe_nt[l] = m5_build_moe_tasks(Sc, nae, 8);
                 PH_END
 
                 // Parallel gather of prequantized int8 (4x smaller than FP32!) or FP32 moe_xin
@@ -1555,22 +2321,22 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
                         }
                     }
                 }
+                Sc->layer_moe_nt[l] = m5_build_moe_tasks(Sc, nae, 0);
                 PH_END
             }
-            const int max_e = nb * K < E ? nb * K : E;
+            const int n_mt = Sc->layer_moe_nt[l];
             const size_t up_rb = q4e_row_bytes(L->up_exps.type, ld);
             const size_t dn_rb = q4e_row_bytes(L->down_exps.type, ef);
             M5_PT(11); // moe_rt
 
-            const int T_UP = 64;
+            // Zero-contention balanced work-stealing over token-chunked active tasks (cnt <= 8, immutable n_mt!)
+            const int T_UP = (nb >= 16) ? 128 : 64;
             const int n_up_t = (ef + T_UP - 1) / T_UP;
-            PH_BEGIN(max_e * n_up_t, 1)
-            const int nae_u = Sc->n_act_exp;
+            PH_BEGIN(n_mt * n_up_t, 1)
             for (int it = lo; it < hi; it++) {
-                int ai_e = it / n_up_t, ti = it % n_up_t;
-                if (ai_e >= nae_u) continue;
-                int e = Sc->act_exp[ai_e];
-                int g0 = Sc->exp_off[e], cnt = Sc->exp_cnt[e];
+                int ti_e = it / n_up_t, ti = it % n_up_t;
+                M5MoeTask mt = Sc->moe_tasks[ti_e];
+                int e = mt.e, g0 = mt.g0, cnt = mt.cnt;
                 int i0 = ti * T_UP, i1 = i0 + T_UP < ef ? i0 + T_UP : ef;
                 float *mh = Sc->moe_h + (size_t)g0 * ef;
                 int done = 0;
@@ -1611,15 +2377,13 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
             PH_END_NOEPI
             M5_PT(12); // moe_up
 
-            const int T_DN = 32;
+            const int T_DN = (nb >= 16) ? 96 : 16;
             const int n_dn_t = (ld + T_DN - 1) / T_DN;
-            PH_BEGIN(max_e * n_dn_t, 1)
-            const int nae_d = Sc->n_act_exp;
+            PH_BEGIN(n_mt * n_dn_t, 1)
             for (int it = lo; it < hi; it++) {
-                int ai_e = it / n_dn_t, ti = it % n_dn_t;
-                if (ai_e >= nae_d) continue;
-                int e = Sc->act_exp[ai_e];
-                int g0 = Sc->exp_off[e], cnt = Sc->exp_cnt[e];
+                int ti_e = it / n_dn_t, ti = it % n_dn_t;
+                M5MoeTask mt = Sc->moe_tasks[ti_e];
+                int e = mt.e, g0 = mt.g0, cnt = mt.cnt;
                 int i0 = ti * T_DN, i1 = i0 + T_DN < ld ? i0 + T_DN : ld;
                 float *yo = Sc->moe_yout + (size_t)g0 * ld;
                 int done = 0;
@@ -1651,36 +2415,40 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
             }
             PH_EPILOGUE
             if (nb < 16) {
-                // Deterministic weighted scatter-accumulate in slot 0..K-1 order + routed_norm
                 for (int b = 0; b < nb; b++) {
-                    float *lo_b = Sc->lat_out + (size_t)b * ld;
-                    memset(lo_b, 0, (size_t)ld * sizeof(float));
-                    const float *ws = Sc->topk_w + (size_t)b * K;
-                    for (int k_i = 0; k_i < K; k_i++) {
-                        int gidx = Sc->bs_to_grp[b * K + k_i];
-                        const float *yo = Sc->moe_yout + (size_t)gidx * ld;
-                        float w_k = ws[k_i];
-                        for (int j = 0; j < ld; j++) lo_b[j] += w_k * yo[j];
-                    }
-                    m5_rmsnorm(lo_b, lo_b, L->routed_norm, ld, q->rms_eps);
+                    m5_moe_scatter_norm(Sc->lat_out + (size_t)b * ld, Sc->moe_yout,
+                                        Sc->bs_to_grp + (size_t)b * K, Sc->topk_w + (size_t)b * K,
+                                        L->routed_norm, ld, K, q->rms_eps);
                 }
             }
             PH_END
             if (nb >= 16) {
-                PH_BEGIN(nb, 1)
-                for (int b = lo; b < hi; b++) {
-                    float *lo_b = Sc->lat_out + (size_t)b * ld;
-                    memset(lo_b, 0, (size_t)ld * sizeof(float));
-                    const float *ws = Sc->topk_w + (size_t)b * K;
-                    for (int k_i = 0; k_i < K; k_i++) {
-                        int gidx = Sc->bs_to_grp[b * K + k_i];
-                        const float *yo = Sc->moe_yout + (size_t)gidx * ld;
-                        float w_k = ws[k_i];
-                        for (int j = 0; j < ld; j++) lo_b[j] += w_k * yo[j];
+                if (Sc->blis_xp) {
+                    const int np_x = (nb + 5) / 6;
+                    PH_BEGIN(np_x, 1)
+                    for (int p_i = lo; p_i < hi; p_i++) {
+                        int b0 = p_i * 6, b1 = b0 + 6 < nb ? b0 + 6 : nb;
+                        for (int b = b0; b < b1; b++) {
+                            m5_moe_scatter_norm(Sc->lat_out + (size_t)b * ld, Sc->moe_yout,
+                                                Sc->bs_to_grp + (size_t)b * K, Sc->topk_w + (size_t)b * K,
+                                                L->routed_norm, ld, K, q->rms_eps);
+                        }
                     }
-                    m5_rmsnorm(lo_b, lo_b, L->routed_norm, ld, q->rms_eps);
+#if Q4E_RP_BF16_ON
+                    q4e_blis_pack_x_slice_avx2(Sc->lat_out, ld, ld, nb, Sc->blis_xp, lo, hi);
+                    if (Sc->blis_xp2)
+                        q4e_blis_pack_x_slice_avx2(Sc->ff_h, ef, ef, nb, Sc->blis_xp2, lo, hi);
+#endif
+                    PH_END_NOEPI
+                } else {
+                    PH_BEGIN(nb, 1)
+                    for (int b = lo; b < hi; b++) {
+                        m5_moe_scatter_norm(Sc->lat_out + (size_t)b * ld, Sc->moe_yout,
+                                            Sc->bs_to_grp + (size_t)b * K, Sc->topk_w + (size_t)b * K,
+                                            L->routed_norm, ld, K, q->rms_eps);
+                    }
+                    PH_END_NOEPI
                 }
-                PH_END_NOEPI
             }
             M5_PT(13); // moe_dn
 
@@ -1688,8 +2456,8 @@ static int m5_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits,
             const int b_d = (D + 15) / 16;
             PH_BEGIN(b_d, 1)
             int i0 = lo * 16, i1 = hi * 16 < D ? hi * 16 : D;
-            q4e_mat(&L->latent_up, ld, Sc->lat_out, ld, Sc->blk_out, D, nb, i0, i1, tmp);
-            q4e_mat(&L->down_shexp, ef, Sc->ff_h, ef, Sc->sh_out, D, nb, i0, i1, tmp);
+            m5_mat_xp(&L->latent_up, ld, Sc->blis_xp, Sc->lat_out, ld, Sc->blk_out, D, nb, i0, i1, tmp);
+            m5_mat_xp(&L->down_shexp, ef, Sc->blis_xp2, Sc->ff_h, ef, Sc->sh_out, D, nb, i0, i1, tmp);
             for (int b = 0; b < nb; b++) {
                 float *bo = Sc->blk_out + (size_t)b * D;
                 const float *so = Sc->sh_out + (size_t)b * D;

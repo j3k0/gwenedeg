@@ -206,17 +206,25 @@ Measured on `main` (`088814d`), combining lossless 11-format 16-row tiled `--rep
 (`vdpbf16ps`), shared `H_->up` prequant, AVX2 8-wide FMA QSA attention, and native pre-tiled `GGML_Q4T = 200`
 ([docs/q4t-format.md](docs/q4t-format.md), 4.50 bpw, 0 ms load-time repack).
 
-### 1. Zen 4 AVX-512 VNNI — `Qwen4-35B-A3B-UD-IQ4_XS` (`devbox3`, 16-vCPU Genoa VM, 12–16 threads, `v0.9`)
+### 1. Zen 4 AVX-512 VNNI — `Qwen4-35B-A3B-UD-IQ4_XS` (`devbox3`, 16-vCPU Genoa VM, 12–16 threads, `v0.11`)
 
-Shared VM (same host as the v0.5 table below; `-t 0 -k q8-dot -c 131072`; MTP `-D mtp -G 3 --tau 0.5 --mtp-vocab 16384`, 100% bit-exact with plain).
+Shared VM (same host as the v0.5 table below; `-t 0 -k q8-dot -c 131072`; MTP `-D mtp -G 3 --tau 0.5 --mtp-vocab 16384`, 100% exact `plain == MTP` parity).
 
-| Build / Mode | `pp504` | `pp2400` QSA | `tg128` plain | `tg128` 128K MTP |
+| Build / Mode | `pp504` | `pp2587` QSA | `tg128` plain | `tg128` 128K MTP |
 |---|---:|---:|---:|---:|
-| **`gwenedeg` `v0.9` AVX-512 (`--repack`, 12T)** | **437.8 tok/s** | **492.2 tok/s** *(497.4 `-b 2048`)* | **41.2 tok/s** | **55.0 tok/s** *(78.9% acc)* |
-| **`gwenedeg` `v0.9` AVX-512 (`--repack`, 14T / 16T `-b 2048`)** | **481.5 tok/s** *(14T)* | **564.0 tok/s** *(16T `pp4800`)* | **42.7 tok/s** *(14T)* | **64.0 tok/s** *(14T)* |
-| **`gwenedeg` `v0.9` AVX2-only (`gwenedeg-v3`, `--repack`, 12T)** | 184.8 tok/s | 174.9 tok/s *(`-b 2048`)* | 27.7 tok/s | 37.2 tok/s *(45.3 code chat)* |
-| `gwenedeg` `v0.6` (`088814d`, `--repack`, 12T) | 305.8 tok/s | 246.0 tok/s | 34.2 tok/s | 34.2 tok/s |
+| **`gwenedeg` `v0.11` AVX-512 (`--repack`, 12T)** | **478.0 tok/s** | **504.3 tok/s** *(549.1 `-b 2048`)* | **41.3 tok/s** | **53.4 tok/s** *(56.2% acc)* |
+| **`gwenedeg` `v0.11` AVX-512 (`--repack`, 14T / 16T `-b 2048`)** | **536.9 tok/s** *(14T)* / **546.7** *(16T)* | **677.4 tok/s** *(16T `pp5768`)* / **687.3** *(16T `pp8286`)* | **47.2 tok/s** *(16T 8K)* | **52.4 tok/s** *(16T 8K, 40.9% acc)* |
 | `ik_llama.cpp` (`acb18b1 -fa on -rtr 0`, 12T) | 236.3 tok/s | 370.1 tok/s | 35.7 tok/s | — |
+
+### 1b. Zen 2 AVX2 — `Qwen4-35B-A3B Q8_0` (`dexez-slave4`, 32C EPYC 7502P, 32 threads, `v0.11`)
+
+Host: **AMD EPYC 7502P** (Zen 2, 32 cores / 64 threads, AVX2 + FMA + F16C, 377 GiB RAM, `-Ofast -march=native`). Warm page cache, `--repack -k q8-dot -t 0 -s 1 -r 0`, MTP `-D mtp -G 6 --tau 0.5`; 100% exact `plain == MTP` parity verified on every context length.
+
+| Workload | Mode | Prefill | Plain decode | MTP decode (`-G 6 --tau 0.5`) |
+|---|---|---:|---:|---:|
+| `684 tok` (`-b 512`) | Bit-exact / `--fast-act` | **192.3** / **205.9 tok/s** | 14.3 tok/s | **17.1** / **17.5 tok/s** *(44.0% acc)* |
+| `2,589 tok` QSA (`-b 2048`) | Bit-exact / `--fast-act` | **223.9** / **235.1 tok/s** | **18.1 tok/s** | **20.6 tok/s** *(43.7% acc)* |
+| `10,005 tok` QSA (`-b 2048`) | Bit-exact / `--fast-act` | **218.9** / **250.7 tok/s** | **17.6–18.1 tok/s** | **20.1 tok/s** *(50.0% acc)* |
 
 ### 2. Haswell AVX2 — `Qwen4-35B-A3B` across quants vs `ik_llama.cpp` (`tripster-2`, `v0.7`)
 

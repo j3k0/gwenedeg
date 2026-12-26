@@ -54,7 +54,7 @@ Every table below holds the machine and workload fixed and varies one thing at a
 
 | Engine | `pp512` / `pp504` | `pp2400` QSA | `tg128` plain | `tg128` 128K MTP | Fits 30 GiB RAM |
 |---|---:|---:|---:|---:|---|
-| **Gwenedeg v0.9 (`--repack`)** | **437.8 tok/s** *(481.5 @ 14T)* | **492.2 tok/s** *(497.4 `-b 2048`, 564.0 @ 16T)* | **41.2 tok/s** | **55.0 tok/s** *(64.0 @ 14T)* | **Yes** |
+| **Gwenedeg v0.11 (`--repack`)** | **478.0 tok/s** *(536.9 @ 14T, 546.7 @ 16T)* | **504.3 tok/s** *(549.1 `-b 2048`, 687.3 @ 16T 8K)* | **41.3 tok/s** *(47.2 @ 16T 8K)* | **53.4 tok/s** *(52.4 @ 16T 8K)* | **Yes** |
 | `ik_llama.cpp` (`-fa on -rtr 0`) | 236.3 tok/s | 370.1 tok/s | 35.7 tok/s | — | Yes |
 | `ik_llama.cpp` (`-fa on -rtr 1`) | — | — | — | — | OOM-killed |
 

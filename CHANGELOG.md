@@ -7,6 +7,51 @@ and the README can be updated without re-measuring anything.
 Numbers live in [README.md](README.md#headline-numbers) (current, one set) and [BENCHMARKS.md](BENCHMARKS.md) (every
 table, labelled with its release). Measurements and setups behind a figure are linked from each.
 
+## v0.11 — 2026-12-26
+
+Three rounds of **Qwen4-35B-A3B (`qwen4exp`)** microarchitectural optimization targeting **AVX-512 VNNI / BF16 (Zen 4)**
+with cross-cutting gains on **AVX2 (Zen 2)**: **+34–36%** 8K QSA prefill (`~505 → 687–695 tok/s`), **+45%** 8K MTP
+decode (`36.2 → 52.4 tok/s`), **2.02×** `ik_llama.cpp` on 12T Zen 4 `pp504`, and **+12.7%** Zen 2 Q8_0 QSA prefill
+(`198.7 → 223.9 tok/s` bit-exact, **250.7 tok/s** at 10K with `--fast-act`), all while preserving 100% exact
+`plain == MTP` parity across `q8-dot` and `f16` KV caches.
+
+- **Round 1 — Balanced scheduling, L2-resident fused HC, pool-cached BF16 QSA & zero-spill VNNI (`c8573c0`, `src/q4e.h`, `src/q4e_kern.h`, `src/q4e_repack.h`):**
+  - Balanced MoE, QSA, and MTP parallel phases across cores and deferred HC combine.
+  - L2-resident fused hyper-connection prefill (`BS=8`) keeping `lx + lqx` inside Zen 4's 1 MiB L2 per core.
+  - Pool-cached BF16 `kpool=4` QSA + Split-K and BF16 QSA indexer.
+  - Zero-spill `acc[8][16]` AVX-512 VNNI tiled kernels across repacked weight formats.
+- **Round 2 — L1d DeltaNet, linear-stream QSA/indexer, O(n) radix top-k & fused phases (`5a3c6c4`, `src/q4e.h`):**
+  - L1d-resident stripe-outer DeltaNet recurrence (`S_loc[128][32]`, `nb >= 16`) with factored `vdec` / `vdec_nx` across
+    `nb==1`, `nb=2..15`, `stripe32`, and `q4e_rb_replay_worker` (preserving 0-ULP speculative rollback parity).
+  - 2-pool linear-stream AVX-512 BF16 QSA QK (`q4e_qsa_prep_qp4` + `q4e_qsa_bf16_block16_lin`) and 4-pool linear-stream
+    BF16 QSA indexer (`q4e_qsa_pack_pk4` + `q4e_qsa_score_batch4_pk4`) with 4-way SIMD transpose-reduce (`q4e_qsa_red4_relu`).
+  - O(n) 11-bit radix histogram + bitset top-K (`q4e_qsa_select_topk`), fused `L->idx_k` and `L->idx_q` into `qsa_qkv`,
+    parallel activation prequantization (`nb >= 2`), and fused L1d-resident `moe_dn + scatter` (`nb = 2..4`).
+- **Round 3 — Unified 4 KB-page QSA KV cache, L1d K-tiled router GEMM & 8-slot fused scatter (`cf273d5`, `src/q4e.h`):**
+  - Replaced separate `qsa_k_bf16` / `qsa_v_bf16` buffers with a unified interleaved 4 KB-page-contiguous `[K_pool, V_pool]`
+    BF16 cache (`qsa_kv_bf16`), added `pool_nx` software prefetching inside `q4e_qsa_bf16_block16_lin`, and hoisted
+    `if (!any_resc)` outside the `d` loop (`qsa_att` `-17%`, `~305 → 247–262 ms` per 2048-tok sparse chunk).
+  - L1d K-tiled (`d0 += 256`) FP32 router GEMM with 4-way vectorized `Q4E_RT_ADD4` + AVX-512 branchless top-K (`rt+pk`
+    `-18%`, `~195 → 153–165 ms`, leaving `nb < 6` on the exact full-`D` path for 0-ULP decode/verify parity).
+  - 8-slot register-fused AVX-512 MoE scatter with prefetching (`scat` `-19%`, `~62 → 48–52 ms`).
+- **Measured on Zen 4 AVX-512 VNNI (`devbox3`, 16-vCPU Genoa VM, 30 GiB RAM, `Qwen4-35B-A3B-UD-IQ4_XS`, `--repack -k q8-dot`):**
+  - `12T` head-to-head vs `v0.9` (`437.8 / 492.2 / 41.2`) and `ik_llama.cpp` (`236.3 / 370.1 / 35.7`):
+    - `pp504`: `437.8` → **478.0 tok/s** (**+9.2%**, **2.02×** `ik_llama.cpp`; **536.9 tok/s** @ 14T, **546.7 tok/s** @ 16T).
+    - `pp2587` QSA: `492.2` → **504.3 tok/s** (`-b 512`) / `497.4` → **549.1 tok/s** (`-b 2048`, **+10.4%**).
+    - `tg128` plain: **41.3 tok/s** (12T) / **47.2–48.6 tok/s** (16T @ 8K ctx, up from `~31 tok/s` pre-v0.11).
+    - `tg128` 128K MTP (`-G 3 --tau 0.5 --mtp-vocab 16384`): **53.4 tok/s** (12T, 56.2% acc).
+  - `16T` long-context QSA (`-b 2048`): `pp5768` **677.4 tok/s** (vs `564.0` on `pp4800`, **+20.1%**); `pp8286` **687.3–694.9 tok/s**
+    plain (`~505` baseline, **+36%**) / **662.6 tok/s** MTP (`493.5` baseline, **+34%**); 8K MTP decode **51.3–52.4 tok/s**
+    (`36.2` baseline, **+45%**).
+- **Measured on Zen 2 AVX2 (`dexez-slave4`, 32C EPYC 7502P, `Qwen4-35B-A3B Q8_0`, 32T, `--repack -k q8-dot`):**
+  - `2,589 tok` QSA (`-b 2048`): `198.7` → **223.9 tok/s** bit-exact (**+12.7%**), `220.9` → **235.1 tok/s** `--fast-act`,
+    **18.1 tok/s** plain decode / **20.6 tok/s** MTP decode.
+  - `10,005 tok` QSA (`-b 2048`): **218.9 tok/s** bit-exact / **250.7 tok/s** `--fast-act`, **17.6–18.1 tok/s** plain /
+    **20.1 tok/s** MTP decode.
+- **Verified:** `make gwenedeg`, `make gwenedeg-generic`, `make portable` (all 4 ISA tiers, 0 warnings),
+  `make q4e-simd-test` (21/21 + 11/11 on AVX-512 VNNI & AVX2 INT8), `make mxfp4-test`, `make m5-synth-test`,
+  `make api-test`, `make meta-test`, and 100% exact `plain == MTP` parity on both Zen 4 (`q8-dot` & `f16`) and Zen 2 (`Q8_0`).
+
 ## v0.10 — 2026-12-22
 
 Full **Mistral 5 (`nemochonk`, `NemoChonk-Nano-95B-A7B-Preview`)** architecture support with native **MXFP4**,

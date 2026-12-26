@@ -1,42 +1,44 @@
 {
  "schema": 2,
- "updated_at": "2026-12-22",
- "release": "v0.10",
- "commit": "5d05515",
+ "updated_at": "2026-12-26",
+ "release": "v0.11",
+ "commit": "cf273d5",
  "source_url": "https://raw.githubusercontent.com/j3k0/gwenedeg/main/bench/benchmarks.json",
- "notes": "Canonical current benchmark & recipe dataset for fovea.cc/gwenedeg (v0.10). Snapshot of current performance; unmeasured CPU entries remain marked estimated: true.",
+ "notes": "Canonical current benchmark & recipe dataset for fovea.cc/gwenedeg (v0.11). Snapshot of current performance; unmeasured CPU entries remain marked estimated: true.",
  "hero": {
   "model": "Qwen4-35B-A3B",
   "quant": "Q4T-v1 / UD-IQ4_XS --repack",
-  "prefill_tok_s": 438,
-  "prefill_peak_tok_s": 564,
-  "decode_tok_s": 41.2,
-  "mtp_decode_tok_s": 55.0,
-  "mtp_decode_peak_tok_s": 64.0,
+  "prefill_tok_s": 478,
+  "prefill_peak_tok_s": 687,
+  "decode_tok_s": 41.3,
+  "mtp_decode_tok_s": 53.4,
+  "mtp_decode_peak_tok_s": 53.4,
   "context": "128K",
-  "footnote": "16-vCPU AMD EPYC Genoa (Zen 4) VM, 12 threads (peak 14T MTP / 16T -b 2048 QSA), 30 GiB RAM, warm page cache (v0.9, 2026-12-17)."
+  "footnote": "16-vCPU AMD EPYC Genoa (Zen 4) VM, 12 threads (peak 16T -b 2048 8K QSA: 687.3 pp / 52.4 MTP tg), 30 GiB RAM, warm page cache (v0.11, 2026-12-26)."
  },
  "qwen4_zen4": {
   "title": "Qwen4-35B-A3B on Zen 4 AVX-512 VNNI (same-box head-to-head)",
-  "date": "2026-12-17",
+  "date": "2026-12-26",
   "host": "AMD EPYC Genoa (Zen 4), 16 vCPUs, 30 GiB RAM, 12 threads, AVX-512 VNNI / VBMI / BF16",
   "model": "Qwen4-35B-A3B (UD-IQ4_XS, 19.2 GiB core + 11.5 GB SSD-paged Engram)",
   "rows": [
    {
     "engine": "Gwenedeg",
-    "version": "v0.9 (--repack)",
+    "version": "v0.11 (--repack)",
     "threads": 12,
-    "pp512_tok_s": 437.8,
-    "pp512_chunk_peak_tok_s": 481.5,
-    "pp2389_qsa_tok_s": 492.2,
-    "pp2389_qsa_b2048_tok_s": 497.4,
-    "pp4800_qsa_16t_b2048_tok_s": 564.0,
-    "tg128_plain_tok_s": 41.2,
-    "tg128_mtp_128k_tok_s": 55.0,
-    "tg128_mtp_128k_14t_tok_s": 64.0,
-    "mtp_accept_pct": 78.9,
+    "pp512_tok_s": 478.0,
+    "pp512_chunk_peak_tok_s": 546.7,
+    "pp2389_qsa_tok_s": 504.3,
+    "pp2389_qsa_b2048_tok_s": 549.1,
+    "pp4800_qsa_16t_b2048_tok_s": 677.4,
+    "pp8286_qsa_16t_b2048_tok_s": 687.3,
+    "tg128_plain_tok_s": 41.3,
+    "tg128_8k_plain_16t_tok_s": 47.2,
+    "tg128_mtp_128k_tok_s": 53.4,
+    "tg128_mtp_8k_16t_tok_s": 52.4,
+    "mtp_accept_pct": 56.2,
     "fits_30gb_ram": true,
-    "note": "Lossless 11-format VNNI tiled repack (+ blk.40 MTP repack), chunk-cached BF16 sparse QSA, zero-copy SSM rollback, --mtp-vocab 16384, -b 512 / -b 2048; Engram demand-paged from SSD; 128K q8-dot KV cache."
+    "note": "Lossless 11-format VNNI tiled repack (+ blk.40 MTP repack), unified 4KB-page BF16 QSA KV cache with linear-stream QK & 4-pool BF16 indexer + O(n) radix top-k, L1d stripe-outer DeltaNet, L2-resident fused HC prefill, L1d K-tiled router GEMM, 8-slot fused MoE scatter, zero-copy SSM rollback; 128K q8-dot KV cache. 100% exact plain == MTP parity."
    },
    {
     "engine": "ik_llama.cpp",
@@ -241,55 +243,88 @@
  },
  "qwen4_zen2_avx2": {
   "title": "Qwen4-35B-A3B & AVX2 Kernels on AMD EPYC 7502P (Zen 2, 32C)",
-  "date": "2026-12-18",
-  "commit": "38788aa",
-  "host": "AMD EPYC 7502P (Zen 2, 32 cores, AVX2 + FMA + F16C, 377 GiB RAM, -Ofast -march=znver2)",
+  "date": "2026-12-26",
+  "commit": "cf273d5",
+  "host": "AMD EPYC 7502P (Zen 2, 32 cores, AVX2 + FMA + F16C, 377 GiB RAM, -Ofast -march=native)",
   "model": "Qwen4-35B-A3B Q8_0 (35.61 GiB shard 1, --repack -k q8-dot, 32 threads)",
   "rows": [
    {
-    "mode": "Plain, 681 tok (-b 512)",
+    "mode": "Plain, 684 tok (-b 512)",
     "variant": "Bit-exact (default)",
     "threads": 32,
-    "prefill_tok_s": 208.1,
-    "decode_tok_s": 15.7
+    "prefill_tok_s": 192.3,
+    "decode_tok_s": 14.3
    },
    {
-    "mode": "Plain, 681 tok (-b 512)",
+    "mode": "Plain, 684 tok (-b 512)",
     "variant": "--fast-act (6-bit AVX2 activations)",
     "threads": 32,
-    "prefill_tok_s": 244.6,
-    "decode_tok_s": 15.9,
+    "prefill_tok_s": 205.9,
+    "decode_tok_s": 14.3,
     "note": "Deferred vpmaddwd M=2 (zero vpsignb) via opt-in 6-bit AVX2 activation quantization."
    },
    {
-    "mode": "MTP (-D mtp -G 6 --tau 0.5), 681 tok",
+    "mode": "MTP (-D mtp -G 6 --tau 0.5), 684 tok",
     "variant": "Bit-exact (default)",
     "threads": 32,
-    "prefill_tok_s": 199.5,
-    "mtp_decode_tok_s": 19.9
+    "prefill_tok_s": 192.5,
+    "mtp_decode_tok_s": 17.1,
+    "mtp_accept_pct": 42.6
    },
    {
-    "mode": "MTP (-D mtp -G 6 --tau 0.5), 681 tok",
+    "mode": "MTP (-D mtp -G 6 --tau 0.5), 684 tok",
     "variant": "--fast-act (6-bit AVX2 activations)",
     "threads": 32,
-    "prefill_tok_s": 220.5,
-    "mtp_decode_tok_s": 20.3,
-    "mtp_accept_pct": 63.3,
-    "note": "2.00 tok/pass average."
+    "prefill_tok_s": 204.6,
+    "mtp_decode_tok_s": 17.5,
+    "mtp_accept_pct": 44.0,
+    "note": "1.97 tok/pass average; 100% exact plain == MTP parity."
    },
    {
-    "mode": "Plain, 2,076 tok QSA (-b 2048)",
+    "mode": "Plain, 2,589 tok QSA (-b 2048)",
     "variant": "Bit-exact (default)",
     "threads": 32,
-    "prefill_tok_s": 198.7,
-    "decode_tok_s": 19.9
+    "prefill_tok_s": 223.9,
+    "decode_tok_s": 18.1
    },
    {
-    "mode": "Plain, 2,076 tok QSA (-b 2048)",
+    "mode": "Plain, 2,589 tok QSA (-b 2048)",
     "variant": "--fast-act (6-bit AVX2 activations)",
     "threads": 32,
-    "prefill_tok_s": 220.9,
-    "decode_tok_s": 20.2
+    "prefill_tok_s": 235.1,
+    "decode_tok_s": 18.0
+   },
+   {
+    "mode": "MTP (-D mtp -G 6 --tau 0.5), 2,589 tok QSA (-b 2048)",
+    "variant": "Bit-exact (default)",
+    "threads": 32,
+    "prefill_tok_s": 198.6,
+    "mtp_decode_tok_s": 20.6,
+    "mtp_accept_pct": 43.7,
+    "note": "1.97 tok/pass average; 100% exact plain == MTP parity."
+   },
+   {
+    "mode": "Plain, 10,005 tok QSA (-b 2048)",
+    "variant": "Bit-exact (default)",
+    "threads": 32,
+    "prefill_tok_s": 218.9,
+    "decode_tok_s": 17.6
+   },
+   {
+    "mode": "Plain, 10,005 tok QSA (-b 2048)",
+    "variant": "--fast-act (6-bit AVX2 activations)",
+    "threads": 32,
+    "prefill_tok_s": 250.7,
+    "decode_tok_s": 18.1
+   },
+   {
+    "mode": "MTP (-D mtp -G 6 --tau 0.5), 10,005 tok QSA (-b 2048)",
+    "variant": "Bit-exact (default)",
+    "threads": 32,
+    "prefill_tok_s": 219.1,
+    "mtp_decode_tok_s": 20.1,
+    "mtp_accept_pct": 50.0,
+    "note": "100% exact plain == MTP parity at 10K sparse QSA context."
    }
   ],
   "repack_kernels_1t": {
@@ -540,14 +575,13 @@
     "amd_zen2": {
      "estimated": false,
      "host": "EPYC 7502P (32C)",
-     "prefill_tok_s": 208.1,
-     "prefill_fast_act_tok_s": 244.6,
-     "qsa_prefill_tok_s": 198.7,
-     "qsa_prefill_fast_act_tok_s": 220.9,
-     "decode_tok_s": 15.7,
-     "mtp_decode_tok_s": 19.9,
-     "mtp_decode_fast_act_tok_s": 20.3,
-     "date": "2026-12-18"
+     "prefill_tok_s": 192.3,
+     "prefill_fast_act_tok_s": 205.9,
+     "qsa_prefill_tok_s": 223.9,
+     "qsa_prefill_fast_act_tok_s": 250.7,
+     "decode_tok_s": 18.1,
+     "mtp_decode_tok_s": 20.6,
+     "date": "2026-12-26"
     },
     "amd_zen3": {
      "estimated": true,
@@ -558,10 +592,10 @@
     },
     "amd_zen4": {
      "estimated": true,
-     "basis": "Extrapolated from Zen 4 UD-IQ4_XS --repack v0.9 (437.8 pp / 41.2 tg / 55.0 MTP) by active bytes/tok (~1.75x)",
-     "prefill_tok_s": 440,
-     "decode_tok_s": 23.5,
-     "mtp_decode_tok_s": 31.5
+     "basis": "Extrapolated from Zen 4 UD-IQ4_XS --repack v0.11 (478.0 pp / 549.1 QSA / 41.3 tg / 53.4 MTP) by active bytes/tok (~1.75x)",
+     "prefill_tok_s": 480,
+     "decode_tok_s": 24.0,
+     "mtp_decode_tok_s": 32.0
     },
     "amd_zen5": {
      "estimated": true,
@@ -624,11 +658,11 @@
     },
     "amd_zen4": {
      "estimated": true,
-     "basis": "Anchored to Zen 4 UD-IQ4_XS --repack v0.9 (437.8 pp / 492.2 QSA / 41.2 tg / 55.0 MTP, same 4-bit MoE kernel)",
-     "prefill_tok_s": 440,
-     "qsa_prefill_tok_s": 490,
-     "decode_tok_s": 40.0,
-     "mtp_decode_tok_s": 54.0
+     "basis": "Anchored to Zen 4 UD-IQ4_XS --repack v0.11 (478.0 pp / 549.1 QSA / 41.3 tg / 53.4 MTP, same 4-bit MoE kernel)",
+     "prefill_tok_s": 480,
+     "qsa_prefill_tok_s": 550,
+     "decode_tok_s": 41.0,
+     "mtp_decode_tok_s": 53.0
     },
     "amd_zen5": {
      "estimated": true,

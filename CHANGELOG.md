@@ -7,6 +7,38 @@ and the README can be updated without re-measuring anything.
 Numbers live in [README.md](README.md#headline-numbers) (current, one set) and [BENCHMARKS.md](BENCHMARKS.md) (every
 table, labelled with its release). Measurements and setups behind a figure are linked from each.
 
+## v0.12 — 2026-12-27
+
+Major **Mistral 5 (`nemochonk`, `NemoChonk-Nano-95B-A7B-Preview` `MXFP4`)** Zen 2 / AVX2 optimization breakthrough
+(**+64%** prefill across 4K–16K, **+23%** exact MTP decode), a critical **Qwen4 (`q4e`) cross-layer phase-sync
+deadlock fix** under memory pressure, and three focused single-advancement research papers under `docs/papers/`.
+
+- **Mistral 5 (`nemochonk`) Zen 2 / AVX2 breakthroughs (`b3518a2`, `src/m5.h`, `src/q4e_kern.h`, `src/q4e_repack.h`, `src/model.c`, `tests/kernels/q4e_simd_test.c`):**
+  - Lossless `BF16` 16-row panel `--repack` (`Q4E_RP_BF16_ON`) and shared pre-packed BLIS `X` GEMM (`q4e_rp256_bf16_xp`,
+    `q4e_k_blis_6x16_avx2_xp`) with 0-ULP bit-exact parity across `nb=1..2048`.
+  - AVX2 Gated DeltaProduct conv + minimax SiLU and decay hoisting (`gdp_c`, `gdp_r`).
+  - `MXFP4` AVX2 `3→2` `vpmaddwd` fusion, token-chunked MoE dispatch with immutable per-layer task counts, and
+    register-fused AVX2 scatter-norm.
+  - $O(n)$ signed-float radix histogram + bitset top-K DSA Lightning Indexer, 4-key batched AVX2 scoring, and
+    chunk-deduplicated FP32 MQA (`m5_att_slice_cached`, guarded to AVX2+FMA non-generic builds for 0-ULP generic parity).
+  - **Measured on Zen 2 AVX2 (`dexez-slave4`, 32C EPYC 7502P, `NemoChonk-Nano-95B-A7B-Preview-MXFP4`, `--repack -b 512`, F16 KV, 100% byte-exact `plain == MTP`):**
+    - `PP4164`: `107.8` → **176.6 tok/s** (**+63.8%**).
+    - `PP16384`: `104.5` → **171.0 tok/s** (**+63.6%**).
+    - `TG128 MTP` (`32T-phys`, `--mtp-vocab 32768`): `16.3` → **19.7–20.1 tok/s** (**+21–23%**).
+- **Qwen4 (`q4e`) cross-layer phase-sync deadlock fix (`2034bde`, `src/q4e.h`, `src/forward.c`):**
+  - Replaced shared `Q4eScratch` scalars (`qsa_n_uniq`, `qsa_pool_mode`, `n_act_exp`) with immutable per-application
+    arrays (`layer_qsa_n_uniq[a_idx]`, `layer_qsa_pool_mode[a_idx]`, `layer_n_act_exp[a_idx]`), eliminating a rare
+    deadlock where a worker preempted under swap pressure woke up in layer `l` after fast threads overwrote shared
+    scalars in layer `l+1`.
+  - Pre-allocated dynamic QSA scratch buffers (`qsa_sc`, `qsa_pk4`, `qsa_tile_map`, `qsa_tile_list`) serially in
+    `q4e_prepare_qsa_bufs()` before `rq_parallel`, and fixed `GWENEDEG_Q4E_DBG=1` thread branch symmetry.
+- **Focused research papers (`482ec54`, `docs/papers/`):**
+  - Published three single-advancement papers (replacing `docs/papers/v0.9/`):
+    `zero-copy-ssm-rollback`, `avx2-deferred-widening`, and `page-coalesced-sparse-attention`.
+- **Verified:** `make gwenedeg`, `make generic`, `make portable` (all 4 ISA tiers `v2`/`v3`/`v4-vnni`/`v4-bf16`, 0 warnings),
+  `make q4e-simd-test` (21/21 + 11/11 AVX-512 VNNI; 21/21 + 11/11 + BF16/rp AVX2), `make mxfp4-test`,
+  `make m5-synth-test`, `make api-test`, and `make meta-test` (19/19).
+
 ## v0.11 — 2026-12-26
 
 Three rounds of **Qwen4-35B-A3B (`qwen4exp`)** microarchitectural optimization targeting **AVX-512 VNNI / BF16 (Zen 4)**

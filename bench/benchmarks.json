@@ -1,10 +1,10 @@
 {
  "schema": 2,
- "updated_at": "2026-12-26",
- "release": "v0.11",
- "commit": "cf273d5",
+ "updated_at": "2026-12-27",
+ "release": "v0.12",
+ "commit": "2034bde",
  "source_url": "https://raw.githubusercontent.com/j3k0/gwenedeg/main/bench/benchmarks.json",
- "notes": "Canonical current benchmark & recipe dataset for fovea.cc/gwenedeg (v0.11). Snapshot of current performance; unmeasured CPU entries remain marked estimated: true.",
+ "notes": "Canonical current benchmark & recipe dataset for fovea.cc/gwenedeg (v0.12). Snapshot of current performance; unmeasured CPU entries remain marked estimated: true.",
  "hero": {
   "model": "Qwen4-35B-A3B",
   "quant": "UD-IQ4_XS / Q4T-v1 --repack",
@@ -65,45 +65,21 @@
  },
  "nemochonk_zen2_avx2": {
   "title": "Mistral 5 / NemoChonk-Nano MXFP4 on Zen 2 AVX2",
-  "date": "2026-12-21",
-  "commit": "5d05515",
+  "date": "2026-12-26",
+  "commit": "b3518a2",
   "host": "AMD EPYC 7502P (Zen 2, 32 cores / 64 threads, AVX2 + FMA + F16C)",
   "model": "NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf (59,897,383,776 bytes)",
-  "settings": "64 threads, gcc 9.4.0 -Ofast -march=native, -b 512 --repack, F16 KV, greedy decoding, warm page cache; model load and repack excluded",
+  "settings": "32 physical threads (64T for earlier short-ctx rows), gcc -Ofast -march=native, -b 512 --repack, F16 KV, --mtp-vocab 32768, greedy decoding, warm page cache; model load and repack excluded",
   "rows": [
    {
-    "mode": "PP1024",
-    "prefill_tok_s": 112.8,
-    "decode_tok_s": null,
-    "mtp_decode_tok_s": null
-   },
-   {
-    "mode": "PP2048",
-    "prefill_tok_s": 111.3,
-    "decode_tok_s": null,
-    "mtp_decode_tok_s": null
-   },
-   {
-    "mode": "PP4096",
-    "prefill_tok_s": 109.53,
-    "decode_tok_s": null,
-    "mtp_decode_tok_s": null
-   },
-   {
-    "mode": "PP8192",
-    "prefill_tok_s": 105.42,
+    "mode": "PP4164",
+    "prefill_tok_s": 176.6,
     "decode_tok_s": null,
     "mtp_decode_tok_s": null
    },
    {
     "mode": "PP16384",
-    "prefill_tok_s": 104.54,
-    "decode_tok_s": null,
-    "mtp_decode_tok_s": null
-   },
-   {
-    "mode": "PP32768",
-    "prefill_tok_s": 103.04,
+    "prefill_tok_s": 171.0,
     "decode_tok_s": null,
     "mtp_decode_tok_s": null
    },
@@ -111,18 +87,12 @@
     "mode": "TG128",
     "prefill_tok_s": null,
     "decode_tok_s": 9.0,
-    "mtp_decode_tok_s": 16.9
-   },
-   {
-    "mode": "TG32 @ 4K ctx",
-    "prefill_tok_s": null,
-    "decode_tok_s": 8.6,
-    "mtp_decode_tok_s": 15.6
+    "mtp_decode_tok_s": 20.1
    }
   ],
-  "note": "Best of two runs shown where repeated. Plain and MTP outputs are byte-identical. TG32 @ 4K ctx crosses the 2,048-token DSA sparse-attention boundary.",
-  "method_url": "https://github.com/j3k0/gwenedeg/blob/v0.10/BENCHMARKS.md#mistral-5--nemochonk-nano-mxfp4-on-zen-2-2026-12-21",
-  "source_url": "https://github.com/j3k0/gwenedeg/blob/v0.10/bench/nemochonk-nano-2026-12-21.txt"
+  "note": "Lossless BF16 16-row panel repack + shared BLIS X GEMM, AVX2 DeltaProduct conv/SiLU, MXFP4 3->2 vpmaddwd fusion, O(n) radix DSA indexer + chunk-cached FP32 MQA, --mtp-vocab 32768 (19.7-20.1 tok/s MTP). Plain and MTP outputs are 100% byte-identical.",
+  "method_url": "https://github.com/j3k0/gwenedeg/blob/v0.12/BENCHMARKS.md#mistral-5--nemochonk-nano-mxfp4-on-zen-2-2026-12-26",
+  "source_url": "https://github.com/j3k0/gwenedeg/blob/v0.12/BENCHMARKS.md#mistral-5--nemochonk-nano-mxfp4-on-zen-2-2026-12-26"
  },
  "qwen4_haswell_avx2": {
   "title": "Qwen4-35B-A3B on Haswell AVX2 (same-box quants & engines compared)",
@@ -535,16 +505,17 @@
    "min_ram_gib": 128,
    "disk_gib": 55.79,
    "kv_type": "f16",
-   "docker_cmd": "docker run --rm -p 8080:8080 -v /path/to/models:/models:ro jeko/gwenedeg serve /models/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --repack --ctx {ctx} -k f16 --draft mtp -G 3 -b 512 --host 0.0.0.0 --port 8080",
-   "cli_cmd": "./gwenedeg models/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --repack -c {ctx} -k f16 -D mtp -G 3 -b 512",
+   "docker_cmd": "docker run --rm -p 8080:8080 -v /path/to/models:/models:ro jeko/gwenedeg serve /models/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --repack --ctx {ctx} -k f16 --draft mtp -G 3 --mtp-vocab 32768 -b 512 --host 0.0.0.0 --port 8080",
+   "cli_cmd": "./gwenedeg models/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --repack -c {ctx} -k f16 -D mtp -G 3 --mtp-vocab 32768 -b 512",
    "speeds": {
     "amd_zen2": {
      "estimated": false,
-     "host": "EPYC 7502P (64T)",
-     "date": "2026-12-21",
-     "prefill_tok_s": 112.8,
+     "host": "EPYC 7502P (32C)",
+     "date": "2026-12-26",
+     "prefill_tok_s": 176.6,
+     "prefill_16k_tok_s": 171.0,
      "decode_tok_s": 9.0,
-     "mtp_decode_tok_s": 16.9
+     "mtp_decode_tok_s": 20.1
     }
    }
   },

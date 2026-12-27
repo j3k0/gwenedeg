@@ -54,7 +54,7 @@ Every table below holds the machine and workload fixed and varies one thing at a
 
 | Engine | `pp512` / `pp504` | `pp2400` QSA | `tg128` plain | `tg128` 128K MTP | Fits 30 GiB RAM |
 |---|---:|---:|---:|---:|---|
-| **Gwenedeg v0.11 (`--repack`)** | **478.0 tok/s** *(536.9 @ 14T, 546.7 @ 16T)* | **504.3 tok/s** *(549.1 `-b 2048`, 687.3 @ 16T 8K)* | **41.3 tok/s** *(47.2 @ 16T 8K)* | **53.4 tok/s** *(52.4 @ 16T 8K)* | **Yes** |
+| **Gwenedeg v0.12 (`--repack`)** | **478.0 tok/s** *(536.9 @ 14T, 546.7 @ 16T)* | **504.3 tok/s** *(549.1 `-b 2048`, 687.3 @ 16T 8K)* | **41.3 tok/s** *(47.2 @ 16T 8K)* | **53.4 tok/s** *(52.4 @ 16T 8K)* | **Yes** |
 | `ik_llama.cpp` (`-fa on -rtr 0`) | 236.3 tok/s | 370.1 tok/s | 35.7 tok/s | — | Yes |
 | `ik_llama.cpp` (`-fa on -rtr 1`) | — | — | — | — | OOM-killed |
 
@@ -83,14 +83,12 @@ At long context on the same Haswell AVX2 box, `Q8_0` (`--repack -k q8-dot`) stay
 | Decode at 32–37K context | **14.0–14.8 tok/s** | 2.1–2.5 | 3.8–3.9 |
 | Prefill, 0.8–2.5K prompts | **113–130 tok/s** | 117–125 | 68–78 |
 
-### 4. Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview` `MXFP4`) on Zen 2 AVX2 (32C/64T EPYC 7502P, `--repack -b 512`, F16 KV)
+### 4. Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview` `MXFP4`) on Zen 2 AVX2 (32C EPYC 7502P, `--repack -b 512`, F16 KV)
 
-| Context / Workload | `--repack` plain | `--repack -D mtp -G 3` |
+| Context / Workload | `--repack` plain | `--repack -D mtp -G 3 --mtp-vocab 32768` |
 |---|---:|---:|
-| Prefill `PP1024` / `PP2048` / `PP4096` | **112.8 / 111.3 / 109.5 tok/s** | — |
-| Prefill `PP8192` / `PP16384` / `PP32768` | **105.4 / 104.5 / 103.0 tok/s** | — |
-| Decode `TG128` (short ctx) | **9.0 tok/s** | **16.2–16.9 tok/s** *(byte-identical)* |
-| Decode `TG32` at 4K sparse ctx | **8.6 tok/s** | **15.6 tok/s** *(byte-identical)* |
+| Prefill `PP4164` / `PP16384` | **176.6 / 171.0 tok/s** | — |
+| Decode `TG128` | **9.0 tok/s** | **19.7–20.1 tok/s** *(byte-identical)* |
 
 ---
 

@@ -34,36 +34,23 @@ The [Apple M1 Pro section](#apple-m1-pro-macos-neon) is a different machine and 
 (2026-10-25, 14:56-22:30 UTC, branch `mac-m1-pro`) and is not comparable with the tables above
 (other CPU; Q4_K_M as well as Q8_0).
 
-## Mistral 5 / NemoChonk-Nano MXFP4 on Zen 2 (2026-12-21)
+## Mistral 5 / NemoChonk-Nano MXFP4 on Zen 2 (2026-12-26)
 
-Official `ggml-org/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (59,897,383,776 bytes), on the same
-32-core AMD EPYC 7502P Zen 2 host as the AVX2 Qwen3.8 section: 64 threads, AVX2/FMA/F16C, no AVX-512,
-gcc 9.4.0, `-Ofast -march=native`. All runs use `-b 512`, `--repack`, F16 KV, greedy decoding and a warm
-page cache; model loading and repacking are outside the timed regions. Two unrelated model servers remained
-resident on this shared host. Raw output and methodology:
-[bench/nemochonk-nano-2026-12-21.txt](bench/nemochonk-nano-2026-12-21.txt).
+Official `ggml-org/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (59,897,383,776 bytes) on the 32-core AMD EPYC 7502P
+Zen 2 host (AVX2/FMA/F16C, no AVX-512, `-Ofast -march=native`), **v0.12** (`b3518a2`): lossless `BF16` 16-row panel
+`--repack` + shared BLIS `X` GEMM, AVX2 DeltaProduct conv/SiLU, `MXFP4` `3→2` `vpmaddwd` fusion, $O(n)$ radix DSA
+indexer + chunk-deduplicated FP32 MQA, `-b 512`, F16 KV, `--mtp-vocab 32768`, 32 physical threads, greedy decoding,
+warm page cache (model load and repack excluded).
 
-| test | `--repack` (tok/s) | `--repack -D mtp -G 3` (tok/s) |
+| test | `--repack` (tok/s) | `--repack -D mtp -G 3 --mtp-vocab 32768` (tok/s) |
 |---|---:|---:|
-| PP1024 | **111.6–112.8** | — |
-| PP2048 | **110.6–111.3** | — |
-| PP4096 | **109.53** | — |
-| PP8192 | **105.42** | — |
-| PP16384 | **104.54** | — |
-| PP32768 | **103.04** | — |
-| TG128 | **9.0** | **16.2–16.9** |
-| TG32 @ 4K ctx | **8.6** | **15.6** |
+| PP4164 | **176.6** | — |
+| PP16384 | **171.0** | — |
+| TG128 | **9.0** | **19.7–20.1** |
 
-CLI PP1024 / 2048 runs use exact-length prose and one generated token; TG128 uses a one-token prompt and up
-to 128 generated tokens (plain reports 128, the speculative CLI 127 after its prefill loop); TG32 @ 4K ctx
-generates 32 tokens after a 4,096-token prose prompt (`-c 8192`, past the 2,048-token DSA sparse boundary;
-CLI prefill 108.3 tok/s plain, 106.0 tok/s with MTP). Ranges are two runs; the other cells are one run.
-PP4096–32768 time `rq_prefill()` directly with last-row logits, the same settings and a repeated 57-token
-prose paragraph, avoiding Linux's per-argument size limit. MTP uses the embedded block with its default
-100,000-token vocabulary: 60.4% acceptance / 2.82 tokens/pass on TG128 (**1.84×** plain), and 71.4%
-acceptance / 3.10 tokens/pass at 4K context (**1.81×** plain). Plain and MTP outputs are byte-identical
-across PP1024, PP2048, TG128 and PP4096+TG32. These numbers are a separate model, host and session from
-every table below.
+Plain and MTP outputs are 100% byte-identical. Earlier `v0.10` session logs remain archived in
+[bench/nemochonk-nano-2026-12-21.txt](bench/nemochonk-nano-2026-12-21.txt). These numbers are a separate model, host
+and session from every table below.
 
 ## Versions
 

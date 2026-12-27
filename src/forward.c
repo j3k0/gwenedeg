@@ -3327,6 +3327,7 @@ static int q4e_step(RqCtx *c, RqSeq *s, const int *tokens, int n, float *logits,
     int e = q4e_seq_ensure(s);
     if (e != RQ_OK)
         return ctx_fail(c, e, "qwen4exp: no memory for sequence state");
+    q4e_prepare_qsa_bufs(c->q4e, c->m, s, n);
     if (c->m->hy.on) ck_plan(s, s->len, n);
     if (rq_begin(&c->sync, q4e_phases(c->m, logits != NULL), 0, rq_nthreads(),
                  n == 1 ? rq_spin_dec : rq_spin_pf) != 0) {

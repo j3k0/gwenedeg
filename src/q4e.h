@@ -57,8 +57,9 @@ typedef struct Q4eScratch {
     int      *qsa_tile_list; // [qsa_uniq_cap] uniq_idx -> tile_id
     int       qsa_tile_cap;
     int       qsa_uniq_cap;
-    int       qsa_n_uniq;
-    int       qsa_pool_mode; // 0: ATT_T=16 tile cache (nb > 8), 1: kpool=4 pool cache (nb <= 8)
+    int       n_apps_cap;
+    int      *layer_qsa_n_uniq;    // [n_apps_cap] immutable per-application QSA unique pool/tile count
+    int      *layer_qsa_pool_mode; // [n_apps_cap] 0: ATT_T=16 tile cache (nb > 8), 1: kpool=4 pool cache (nb <= 8)
     uint16_t *qsa_kv_bf16;   // [KV, qsa_uniq_cap * 4, 8 * hd] interleaved 4KB-page [K_pool(2KB), V_pool(2KB)]
     uint32_t *qsa_pk4;       // [qsa_pk4_cap, 256] 4-pool-packed BF16 indexer keys for linear-stream QSA scoring
     int       qsa_pk4_cap;
@@ -76,7 +77,7 @@ typedef struct Q4eScratch {
     int   *exp_cnt;   // [n_experts]
     int   *exp_off;   // [n_experts + 1]
     int   *act_exp;   // [n_experts] active expert ids
-    int    n_act_exp;
+    int   *layer_n_act_exp; // [n_apps_cap] immutable per-application active expert count
     int   *grp_tok;   // [nb * n_used] token index b for each grouped entry
     int   *bs_to_grp; // [nb * n_used] maps (b * n_used + slot) -> grouped entry index
     float *moe_xin;   // [nb * n_used, dim] gathered inputs in expert-grouped order
@@ -123,11 +124,12 @@ static void q4e_scratch_free(Q4eScratch *S) {
     free(S->q_full); free(S->k_cur); free(S->v_cur); free(S->att_out);
     free(S->idx_q); free(S->idx_k_tmp); free(S->qsa_sel); free(S->qsa_nsel); free(S->qsa_sc);
     free(S->qsa_part_acc); free(S->qsa_part_ml);
-    free(S->qsa_tile_map); free(S->qsa_tile_list); free(S->qsa_kv_bf16); free(S->qsa_pk4);
+    free(S->qsa_tile_map); free(S->qsa_tile_list); free(S->layer_qsa_n_uniq); free(S->layer_qsa_pool_mode);
+    free(S->qsa_kv_bf16); free(S->qsa_pk4);
     free(S->qsa_k_f32); free(S->qsa_v_f32);
     free(S->router_lg); free(S->topk_id); free(S->topk_w); free(S->sh_gw);
     free(S->moe_h); free(S->sh_h);
-    free(S->exp_cnt); free(S->exp_off); free(S->act_exp); free(S->grp_tok); free(S->bs_to_grp);
+    free(S->exp_cnt); free(S->exp_off); free(S->act_exp); free(S->layer_n_act_exp); free(S->grp_tok); free(S->bs_to_grp);
     free(S->moe_xin); free(S->moe_yout);
     free(S->thr_tmp); free(S->thr_kv); free(S->hc_thr_buf); free(S->hc_inj_part);
     free(S->sh_qx); free(S->sh_sx); free(S->sh_sum8); free(S->sh_sum16); free(S->sh_sum32);
@@ -208,6 +210,11 @@ static Q4eScratch *q4e_scratch_ensure(RqCtx *c, int nb) {
     int qsa_sp_nb = nb < 8 ? nb : 8;
     S->qsa_part_acc = malloc((size_t)qsa_sp_nb * p->n_heads * 8 * p->head_dim * sizeof(float));
     S->qsa_part_ml  = malloc((size_t)qsa_sp_nb * p->n_heads * 8 * 2 * sizeof(float));
+    S->n_apps_cap = m->app ? m->n_apps : p->n_layers;
+    if (S->n_apps_cap < 1) S->n_apps_cap = 1;
+    S->layer_qsa_n_uniq = calloc((size_t)S->n_apps_cap, sizeof(int));
+    S->layer_qsa_pool_mode = calloc((size_t)S->n_apps_cap, sizeof(int));
+    S->layer_n_act_exp = calloc((size_t)S->n_apps_cap, sizeof(int));
 
     S->router_lg = malloc((size_t)nb * S->n_experts * sizeof(float));
     S->topk_id   = malloc((size_t)nb * S->n_used * sizeof(int));
@@ -277,6 +284,7 @@ static Q4eScratch *q4e_scratch_ensure(RqCtx *c, int nb) {
         !S->qkv || !S->z || !S->alpha || !S->beta || !S->dn_out ||
         !S->q_full || !S->k_cur || !S->v_cur || !S->att_out || !S->idx_q || !S->idx_k_tmp || !S->qsa_sel || !S->qsa_nsel ||
         !S->qsa_part_acc || !S->qsa_part_ml ||
+        !S->layer_qsa_n_uniq || !S->layer_qsa_pool_mode || !S->layer_n_act_exp ||
         !S->router_lg || !S->topk_id || !S->topk_w || !S->sh_gw || !S->moe_h || !S->sh_h ||
         !S->exp_cnt || !S->exp_off || !S->act_exp || !S->grp_tok || !S->bs_to_grp ||
         !S->moe_xin || !S->moe_yout ||
@@ -288,6 +296,61 @@ static Q4eScratch *q4e_scratch_ensure(RqCtx *c, int nb) {
     }
     c->q4e = S;
     return S;
+}
+
+// Pre-ensure QSA dynamic scratch buffers serially before rq_parallel so worker threads never race on realloc/NULL checks.
+static void q4e_prepare_qsa_bufs(Q4eScratch *Sc, const RqModel *m, const RqSeq *s, int nb) {
+    const Q4eModel *q = m->q4e;
+    if (!Sc || !q) return;
+    if (Sc->n_apps_cap > 0) {
+        memset(Sc->layer_qsa_n_uniq, 0, (size_t)Sc->n_apps_cap * sizeof(int));
+        memset(Sc->layer_qsa_pool_mode, 0, (size_t)Sc->n_apps_cap * sizeof(int));
+        memset(Sc->layer_n_act_exp, 0, (size_t)Sc->n_apps_cap * sizeof(int));
+    }
+    if (q->idx_kpool <= 0) return;
+    const int kpool = q->idx_kpool;
+    const int max_full_pools = q->idx_top_k / kpool;
+    const int max_n_full = (s->len + nb) / kpool;
+    if (max_n_full <= max_full_pools) return;
+    if (Sc->qsa_cap < max_n_full) {
+        int ncap = max_n_full + 256;
+        float *p_sc = malloc((size_t)Sc->nthr * 4 * (size_t)ncap * sizeof(float));
+        if (p_sc) {
+            free(Sc->qsa_sc);
+            Sc->qsa_sc = p_sc;
+            Sc->qsa_cap = ncap;
+        }
+    }
+#if defined(__AVX512BF16__) && defined(__AVX512F__) && !defined(GWENEDEG_GENERIC)
+    if (nb >= Sc->nthr && (s->att & KV_DOT) && q->idx_n_head == 4 && q->idx_head_dim == 128) {
+        int need_pg = max_n_full / 4;
+        if (need_pg > 0 && Sc->qsa_pk4_cap < need_pg) {
+            int ncap = need_pg + 128;
+            uint32_t *p_pk = malloc((size_t)ncap * 256 * sizeof(uint32_t));
+            if (p_pk) {
+                free(Sc->qsa_pk4);
+                Sc->qsa_pk4 = p_pk;
+                Sc->qsa_pk4_cap = ncap;
+            }
+        }
+    }
+#endif
+    int max_pools = (s->len + nb - 1) / kpool + 1;
+    if (Sc->qsa_tile_cap < max_pools) {
+        int ncap = max_pools + 512;
+        int *p_tm = malloc((size_t)ncap * sizeof(int));
+        int *p_tl = malloc((size_t)ncap * sizeof(int));
+        if (p_tm && p_tl) {
+            free(Sc->qsa_tile_map);
+            free(Sc->qsa_tile_list);
+            Sc->qsa_tile_map = p_tm;
+            Sc->qsa_tile_list = p_tl;
+            Sc->qsa_tile_cap = ncap;
+        } else {
+            free(p_tm);
+            free(p_tl);
+        }
+    }
 }
 
 static size_t q4e_ple_conv_floats(const RqModel *m) {
@@ -3099,7 +3162,8 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
 
     // ------------------------------------------------------------------ 0. Embedding + PLE n-gram lookup (or MTP input)
     Q4E_QINV();
-    int dbg = (tid == 0 && getenv("GWENEDEG_Q4E_DBG") != NULL);
+    const int dbg_on = (getenv("GWENEDEG_Q4E_DBG") != NULL);
+    const int dbg = (tid == 0 && dbg_on);
     static int prof_env = -1;
     if (prof_env < 0) { const char *pe = getenv("GWENEDEG_Q4E_PROF"); prof_env = (pe && pe[0] && pe[0] != '0') ? atoi(pe) : 0; }
     int prof = (tid == 0 && prof_env && (nb >= 32 || prof_env >= 2));
@@ -4658,22 +4722,6 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                         memcpy(rb_raw + (size_t)ai * kpool * idim, raw_base, (size_t)kpool * idim * sizeof(float));
                     }
                 }
-                int max_n_full = (pos0 + nb) / kpool;
-                if (max_n_full > max_full_pools && Sc->qsa_cap < max_n_full) {
-                    free(Sc->qsa_sc);
-                    Sc->qsa_cap = max_n_full + 256;
-                    Sc->qsa_sc = malloc((size_t)Sc->nthr * 4 * Sc->qsa_cap * sizeof(float));
-                }
-#if defined(__AVX512BF16__) && defined(__AVX512F__) && !defined(GWENEDEG_GENERIC)
-                if (max_n_full > max_full_pools && nb >= nt && (s->att & KV_DOT) && inh == 4 && idim == 128) {
-                    int need_pg = max_n_full / 4;
-                    if (need_pg > 0 && Sc->qsa_pk4_cap < need_pg) {
-                        free(Sc->qsa_pk4);
-                        Sc->qsa_pk4_cap = need_pg + 128;
-                        Sc->qsa_pk4 = malloc((size_t)Sc->qsa_pk4_cap * 256 * sizeof(uint32_t));
-                    }
-                }
-#endif
             }
             PH_END
 
@@ -4703,8 +4751,8 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                         PH_EPILOGUE
                         q4e_qsa_select_topk(Sc->qsa_sc, n_full, max_full_pools, Sc->qsa_sel);
                         Sc->qsa_nsel[0] = max_full_pools;
-                        Sc->qsa_n_uniq = 0;
-                        Sc->qsa_pool_mode = 0;
+                        Sc->layer_qsa_n_uniq[a_idx] = 0;
+                        Sc->layer_qsa_pool_mode[a_idx] = 0;
 #if defined(__AVX512BF16__) && defined(GWENEDEG_ATT512) && !defined(GWENEDEG_GENERIC)
                         if (kpool == 4 && (s->att & KV_DOT) && hd <= 256 && (hd & 31) == 0 &&
                             m->kv_mul <= 32 && (s->kvt == KV_BF16 || s->kvt == KV_F16 || kv_quant(s->kvt))) {
@@ -4739,8 +4787,8 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                                         Sc->qsa_uniq_cap = Sc->qsa_kv_bf16 ? cap : 0;
                                     }
                                     if (Sc->qsa_kv_bf16) {
-                                        Sc->qsa_n_uniq = n_u;
-                                        Sc->qsa_pool_mode = 1;
+                                        Sc->layer_qsa_n_uniq[a_idx] = n_u;
+                                        Sc->layer_qsa_pool_mode[a_idx] = 1;
                                     }
                                 }
                             }
@@ -4791,8 +4839,8 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                         Sc->qsa_nsel[b] = max_full_pools;
                     }
                     PH_EPILOGUE
-                    Sc->qsa_n_uniq = 0;
-                    Sc->qsa_pool_mode = 0;
+                    Sc->layer_qsa_n_uniq[a_idx] = 0;
+                    Sc->layer_qsa_pool_mode[a_idx] = 0;
 #if defined(__AVX512BF16__) && defined(GWENEDEG_ATT512) && !defined(GWENEDEG_GENERIC)
                     if (nb >= 2 && kpool == 4 && (s->att & KV_DOT) && hd <= 256 && (hd & 31) == 0 &&
                         m->kv_mul <= 32 && (s->kvt == KV_BF16 || s->kvt == KV_F16 || kv_quant(s->kvt))) {
@@ -4838,8 +4886,8 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                                         Sc->qsa_uniq_cap = Sc->qsa_kv_bf16 ? cap : 0;
                                     }
                                     if (Sc->qsa_kv_bf16) {
-                                        Sc->qsa_n_uniq = n_u;
-                                        Sc->qsa_pool_mode = 1;
+                                        Sc->layer_qsa_n_uniq[a_idx] = n_u;
+                                        Sc->layer_qsa_pool_mode[a_idx] = 1;
                                     }
                                 }
                             }
@@ -4883,7 +4931,7 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                                         Sc->qsa_kv_bf16 = malloc(bytes);
                                         Sc->qsa_uniq_cap = Sc->qsa_kv_bf16 ? cap : 0;
                                     }
-                                    if (Sc->qsa_kv_bf16) Sc->qsa_n_uniq = n_u;
+                                    if (Sc->qsa_kv_bf16) Sc->layer_qsa_n_uniq[a_idx] = n_u;
                                 }
                             }
                         }
@@ -4955,8 +5003,8 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                         }
                     }
                     PH_EPILOGUE
-                    Sc->qsa_n_uniq = 0;
-                    Sc->qsa_pool_mode = 0;
+                    Sc->layer_qsa_n_uniq[a_idx] = 0;
+                    Sc->layer_qsa_pool_mode[a_idx] = 0;
 #if defined(__AVX512BF16__) && defined(GWENEDEG_ATT512) && !defined(GWENEDEG_GENERIC)
                     if (nb >= 2 && kpool == 4 && (s->att & KV_DOT) && hd <= 256 && (hd & 31) == 0 &&
                         m->kv_mul <= 32 && (s->kvt == KV_BF16 || s->kvt == KV_F16 || kv_quant(s->kvt))) {
@@ -5000,7 +5048,7 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                                     Sc->qsa_kv_bf16 = malloc(bytes);
                                     Sc->qsa_uniq_cap = Sc->qsa_kv_bf16 ? cap : 0;
                                 }
-                                if (Sc->qsa_kv_bf16) Sc->qsa_n_uniq = n_u;
+                                if (Sc->qsa_kv_bf16) Sc->layer_qsa_n_uniq[a_idx] = n_u;
                             }
                         }
                     }
@@ -5048,7 +5096,7 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                                     Sc->qsa_v_f32 = malloc(bytes);
                                     Sc->qsa_uniq_cap = (Sc->qsa_k_f32 && Sc->qsa_v_f32) ? cap : 0;
                                 }
-                                if (Sc->qsa_k_f32 && Sc->qsa_v_f32) Sc->qsa_n_uniq = n_u;
+                                if (Sc->qsa_k_f32 && Sc->qsa_v_f32) Sc->layer_qsa_n_uniq[a_idx] = n_u;
                             }
                         }
                     }
@@ -5197,14 +5245,14 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                 }
                 PH_END_NOEPI
 #if defined(__AVX512BF16__) && defined(GWENEDEG_ATT512) && !defined(GWENEDEG_GENERIC)
-            } else if (!all_dense && nb >= 1 && kpool == 4 && Sc->qsa_n_uniq > 0 &&
+            } else if (!all_dense && nb >= 1 && kpool == 4 && Sc->layer_qsa_n_uniq[a_idx] > 0 &&
                        (s->att & KV_DOT) && hd <= 256 && (hd & 31) == 0 && m->kv_mul <= 32) {
                 // Chunk/Pool-Cached BF16 Sparse QSA Attention:
                 // - Pool mode (nb <= 8): converts ONLY unique selected kpool=4 pools (4x less work & cache footprint!)
                 // - Tile mode (nb > 8):  converts unique touched ATT_T=16 tiles into quarter-contiguous [4][hd/2][4]
                 // Both run identical sequential vdpbf16ps math across nb==1, nb==4, nb==2048 -> 100% plain == MTP parity!
-                const int n_uniq = Sc->qsa_n_uniq;
-                const int pool_mode = Sc->qsa_pool_mode;
+                const int n_uniq = Sc->layer_qsa_n_uniq[a_idx];
+                const int pool_mode = Sc->layer_qsa_pool_mode[a_idx];
                 const size_t n_pools_g = pool_mode ? (size_t)n_uniq : (size_t)n_uniq * 4;
                 const size_t pool_elems = (size_t)8 * hd; // 4KB per kpool=4 pool at hd=256: [K(4*hd u16), V(4*hd u16)]
                 if (pool_mode) {
@@ -5601,13 +5649,13 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                 PH_END_NOEPI
                 }
 #elif defined(__AVX2__) && defined(__FMA__) && !defined(GWENEDEG_GENERIC)
-            } else if (!all_dense && nb >= 8 && kpool == 4 && Sc->qsa_n_uniq > 0 &&
+            } else if (!all_dense && nb >= 8 && kpool == 4 && Sc->layer_qsa_n_uniq[a_idx] > 0 &&
                        hd <= 256 && (hd & 7) == 0 && m->kv_mul <= 32) {
                 // Chunk-Cached FP32 Sparse QSA Attention (AVX2+FMA):
                 // 1) Dequantize every unique touched ATT_T=16 tile ONCE in parallel into quarter-contiguous K [4][hd][4]
                 //    and V [16][hd] (eliminates ~95%+ redundant KV dequantization at long context!).
                 // 2) Run 8-chunk Split-K q4e_qsa_f32_avx2_pair4 (0-ULP bit-exact with nb == 1!).
-                const int n_uniq = Sc->qsa_n_uniq;
+                const int n_uniq = Sc->layer_qsa_n_uniq[a_idx];
                 const size_t ts = (size_t)ATT_T * hd;
                 const int att_pt = ATT_P / ATT_T;
                 PH_BEGIN(KV * n_uniq, 1)
@@ -6967,7 +7015,7 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                     }
                 }
                 Sc->exp_off[E] = pos;
-                Sc->n_act_exp = nact;
+                Sc->layer_n_act_exp[a_idx] = nact;
                 for (int b = 0; b < nb; b++) {
                     const float *xb = Sc->cur + (size_t)b * D;
                     for (int slot = 0; slot < K_u; slot++) {
@@ -7112,7 +7160,7 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
             } else {
                 // Batched expert-grouped path (prefill & MTP verify):
                 // Separate balanced shared-expert phase kills the 2.86x Thread-last straggler tail!
-                const int nact = Sc->n_act_exp;
+                const int nact = Sc->layer_n_act_exp[a_idx];
                 const int n_exp_blks = (I + 31) / 32;
                 const int n_sh_blks = (Is + 15) / 16;
                 const int routed_items = nact * n_exp_blks;
@@ -7370,7 +7418,7 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
         Q4E_PT(10); // moe_scatter
         {
             int next_l = (a_idx + 1 < n_apps) ? (m->app ? m->app[a_idx + 1].phys : (a_idx + 1)) : -1;
-            if (!lp && !dbg && next_l >= 0 && !q->layer[next_l].is_ple) {
+            if (!lp && !dbg_on && next_l >= 0 && !q->layer[next_l].is_ple) {
                 pending_ffn_comb = 1;
             } else {
                 PH_BEGIN(nb * hc, 1)

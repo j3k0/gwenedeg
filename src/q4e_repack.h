@@ -1284,10 +1284,10 @@ static inline __attribute__((always_inline)) void q4e_rp512_mxfp4_tile(
     const __m512i m0f = _mm512_set1_epi8(0x0f);
     const __m128i lut128 = _mm_add_epi8(_mm_loadu_si128((const __m128i *)kvalues_mxfp4), _mm_set1_epi8(12));
     const __m512i lut = _mm512_broadcast_i32x4(lut128);
-    __m512 acc[8];
-    const int8_t *qxp[8];
-    const float *sxp[8];
-    const int32_t *s32p[8];
+    __m512 acc[12];
+    const int8_t *qxp[12];
+    const float *sxp[12];
+    const int32_t *s32p[12];
     for (int t = 0; t < C_BN; t++) {
         acc[t] = _mm512_setzero_ps();
         int idx = t < bn ? (t0 + t) : t0;
@@ -1299,7 +1299,7 @@ static inline __attribute__((always_inline)) void q4e_rp512_mxfp4_tile(
         const uint8_t *gt = tile + (size_t)g * Q4E_RP_TILE_MXFP4;
         __m512 dvec = q4e_rp512_e8m0_half(gt);
         const uint8_t *qs = gt + 16;
-        __m512i dp[8];
+        __m512i dp[12];
         for (int t = 0; t < C_BN; t++) dp[t] = _mm512_setzero_si512();
         for (int c = 0; c < 4; c++) {
             __m512i raw = _mm512_loadu_si512((const void *)(qs + (size_t)c * 64));
@@ -1330,9 +1330,13 @@ static void q4e_rp512_mxfp4_qx(const uint8_t *kp, int k, const Q4eQxView *V, flo
         const uint8_t *tile = kp + (size_t)(r >> 4) * tb;
         float *ob = out + r;
         int t0 = 0;
-        for (; t0 + 7 < nb; t0 += 8)
-            q4e_rp512_mxfp4_tile(tile, ng, nrows, V, t0, 8, ob, ldo, 8);
+        for (; t0 + 11 < nb; t0 += 12)
+            q4e_rp512_mxfp4_tile(tile, ng, nrows, V, t0, 12, ob, ldo, 12);
         int rem = nb - t0;
+        if (rem >= 8) {
+            q4e_rp512_mxfp4_tile(tile, ng, nrows, V, t0, 8, ob, ldo, 8);
+            t0 += 8; rem -= 8;
+        }
         if (rem >= 4) {
             q4e_rp512_mxfp4_tile(tile, ng, nrows, V, t0, 4, ob, ldo, 4);
             t0 += 4; rem -= 4;

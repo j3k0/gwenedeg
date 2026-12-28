@@ -4,9 +4,9 @@ A plain-C CPU inference engine for **Mistral 5 (`nemochonk`)**, **Qwen4**, **Qwe
 
 Ships as a C library (`src/gwenedeg.h`), a CLI, an OpenAI-compatible HTTP server, a multi-model supervisor (`gwenedeg-meta`), and a self-dispatching multi-ISA Docker image.
 
-**[fovea.cc/gwenedeg](https://fovea.cc/gwenedeg/)** · **[Q4T weights on Hugging Face](https://huggingface.co/fovea-cc/Qwen4-35B-A3B-Q4T-GGUF)** · **[Benchmarks](https://fovea.cc/gwenedeg/benchmarks/)** · **[Changelog](CHANGELOG.md)**
+**[fovea.cc/gwenedeg](https://fovea.cc/gwenedeg/)** · **[Research Papers](https://fovea.cc/gwenedeg/papers/)** · **[Q4T weights on Hugging Face](https://huggingface.co/fovea-cc/Qwen4-35B-A3B-Q4T-GGUF)** · **[Benchmarks](https://fovea.cc/gwenedeg/benchmarks/)** · **[Changelog](CHANGELOG.md)**
 
-![Gwenedeg v0.6 Overview](docs/img/card5_overview_bento.png)
+![Gwenedeg v0.12 Overview](docs/img/card5_overview_bento.png)
 
 ---
 
@@ -84,6 +84,8 @@ At long context on the same Haswell AVX2 box, `Q8_0` (`--repack -k q8-dot`) stay
 | Prefill, 0.8–2.5K prompts | **113–130 tok/s** | 117–125 | 68–78 |
 
 ### 4. Mistral 5 (`NemoChonk-Nano-95B-A7B-Preview` `MXFP4`) on Zen 2 AVX2 (32C EPYC 7502P, `--repack -b 512`, F16 KV)
+
+![Mistral 5 NemoChonk-95B on Zen 2 AVX2](docs/img/card6_mistral5_zen2.png)
 
 | Context / Workload | `--repack` plain | `--repack -D mtp -G 3 --mtp-vocab 32768` |
 |---|---:|---:|

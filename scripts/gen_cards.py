@@ -121,12 +121,12 @@ def make_card5_overview():
     )
 
     tiles = [
-        ("687 tok/s", TEAL, "Qwen4-35B-A3B Prefill",
-         "UD-IQ4_XS --repack on 16 vCPU Zen 4.",
-         "47.2 plain / 53.4 tok/s MTP • 256K context."),
-        ("176.6 tok/s", TEAL, "Mistral 5 on 2019 Zen 2",
-         "NemoChonk-95B MXFP4 (32C AVX2, no AVX-512):",
-         "171.0 tok/s @ 16K • 20.1 tok/s exact MTP."),
+        ("53.4 tok/s", TEAL, "Qwen4-35B-A3B Decode (MTP)",
+         "687 tok/s 8K prefill • 47.2 plain • 16 vCPU Zen 4.",
+         "UD-IQ4_XS --repack • 256K ctx • fits 30 GiB RAM."),
+        ("20.1 tok/s", TEAL, "Mistral 5 95B Decode (MTP)",
+         "176.6 tok/s 4K prefill • 171.0 @ 16K (2019 Zen 2).",
+         "NemoChonk-95B MXFP4 • 32C AVX2, no AVX-512."),
         ("Exact MTP", TEAL, "Zero-Copy SSM Rollback",
          "Built-in MTP head (Qwen4, Mistral 5, Qwen3.8)",
          "— 100% byte-identical to plain decode."),
@@ -169,8 +169,8 @@ def make_card1_qwen4_zen4():
     )
 
     kpis = [
+        ("53.4 tok/s", TEAL, "Exact MTP Decode (256K ctx)", "47.2 plain @ 16T • 41.3 plain @ 12T (+50% vs ik)"),
         ("687 tok/s", TEAL, "8K QSA Prefill (16 vCPU)", "478 pp504 • 504 pp2400 @ 12T (+102% vs ik)"),
-        ("53.4 tok/s", TEAL, "Exact MTP Decode (256K ctx)", "47.2 plain @ 16T • 41.3 plain @ 12T"),
         ("Fits 30 GiB", AMBER, "Lossless VNNI tiled --repack", "ik_llama.cpp -rtr 1 OOM-killed on 30 GiB"),
     ]
     kw, kh = 472, 134
@@ -191,14 +191,40 @@ def make_card1_qwen4_zen4():
     c.text(1301, 381, "ik_llama.cpp (-rtr 0)", F_SANS, 15, MUTED)
 
     bx, bw = 415, 860
-    # Prefill group
-    c.text(98, 424, "PROMPT PREFILL", F_MONO_BOLD, 13, TEAL)
+    # Decode group FIRST
+    c.text(98, 422, "TOKEN DECODE (128 tokens)", F_MONO_BOLD, 13, TEAL)
+    max_tg = 60.0
+    for tick in (0, 20, 40, 60):
+        tx = bx + bw * (tick / max_tg)
+        c.line(tx, 444, tx, 558, fill=GRID, width=1.0)
+        c.text(tx, 562, str(tick), F_MONO, 12, DIM, anchor="mt")
+    c.text(bx + bw + 30, 562, "tok/s", F_MONO, 12, DIM)
+
+    tg_rows = [
+        ("Gwenedeg v0.12 (128K MTP)", 53.4, TEAL, "53.4 tok/s", "+50% vs ik"),
+        ("Gwenedeg v0.12 (16T plain)", 47.2, TEAL, "47.2 tok/s  (41.3 @ 12T)", "256K q8-dot KV"),
+        ("ik_llama.cpp (-rtr 0, 12T plain)", 35.7, SLATE_BAR1, "35.7 tok/s", None),
+    ]
+    for i, (lbl, val, col, vtxt, tag) in enumerate(tg_rows):
+        ry = 448 + i * 36
+        c.text(bx - 22, ry + 13, lbl, F_SANS_BOLD if col == TEAL else F_SANS, 16, WHITE if col == TEAL else MUTED, anchor="rm")
+        w_bar = bw * (val / max_tg)
+        c.bar(bx, ry, w_bar, 26, fill=col, r=6)
+        c.text(bx + w_bar + 14, ry + 13, vtxt, F_MONO_BOLD if col == TEAL else F_MONO, 15, WHITE if col == TEAL else MUTED, anchor="lm")
+        if tag:
+            c.pill(1498, ry, tag, size=11, pad_x=12, h=25, align="right")
+
+    # Divider
+    c.line(98, 592, 1502, 592, fill=GRID, width=1.2)
+
+    # Prefill group SECOND
+    c.text(98, 608, "PROMPT PREFILL", F_MONO_BOLD, 13, TEAL)
     max_pp = 700.0
     for tick in (0, 200, 400, 600):
         tx = bx + bw * (tick / max_pp)
-        c.line(tx, 448, tx, 608, fill=GRID, width=1.0)
-        c.text(tx, 614, str(tick), F_MONO, 12, DIM, anchor="mt")
-    c.text(bx + bw + 10, 614, "tok/s", F_MONO, 12, DIM)
+        c.line(tx, 630, tx, 768, fill=GRID, width=1.0)
+        c.text(tx, 772, str(tick), F_MONO, 12, DIM, anchor="mt")
+    c.text(bx + bw + 30, 772, "tok/s", F_MONO, 12, DIM)
 
     pp_rows = [
         ("Gwenedeg v0.12 (16T, 8K QSA)", 687.3, TEAL, "687.3 tok/s", "2.9x vs ik"),
@@ -206,38 +232,17 @@ def make_card1_qwen4_zen4():
         ("ik_llama.cpp (-rtr 0, 12T)", 236.3, SLATE_BAR1, "236.3 tok/s", None),
     ]
     for i, (lbl, val, col, vtxt, tag) in enumerate(pp_rows):
-        ry = 452 + i * 44
-        c.text(bx - 22, ry + 14, lbl, F_SANS_BOLD if col == TEAL else F_SANS, 16, WHITE if col == TEAL else MUTED, anchor="rm")
-        w_bar = bw * (val / max_pp)
-        c.bar(bx, ry, w_bar, 28, fill=col, r=6)
-        c.text(bx + w_bar + 14, ry + 14, vtxt, F_MONO_BOLD if col == TEAL else F_MONO, 15, WHITE if col == TEAL else MUTED, anchor="lm")
-        if tag:
-            c.pill(1498, ry + 1, tag, size=12, pad_x=12, h=26, align="right")
-
-    # OOM row
-    ry_oom = 452 + 3 * 44
-    c.text(bx - 22, ry_oom + 14, "ik_llama.cpp (-rtr 1)", F_SANS, 16, MUTED, anchor="rm")
-    c.pill(bx, ry_oom + 1, "OOM-KILLED ON 30 GiB RAM", fill=RED_BG, outline=RED_BDR, txt=RED_TXT, size=12, pad_x=14, h=26)
-
-    # Divider
-    c.line(98, 646, 1502, 646, fill=GRID, width=1.2)
-
-    # Decode group
-    c.text(98, 662, "TOKEN DECODE (128 tokens)", F_MONO_BOLD, 13, TEAL)
-    max_tg = 60.0
-    tg_rows = [
-        ("Gwenedeg v0.12 (128K MTP)", 53.4, TEAL, "53.4 tok/s", "+50% vs ik"),
-        ("Gwenedeg v0.12 (16T plain)", 47.2, TEAL, "47.2 tok/s  (41.3 @ 12T)", "256K q8-dot KV"),
-        ("ik_llama.cpp (-rtr 0, 12T plain)", 35.7, SLATE_BAR1, "35.7 tok/s", None),
-    ]
-    for i, (lbl, val, col, vtxt, tag) in enumerate(tg_rows):
-        ry = 688 + i * 34
+        ry = 634 + i * 34
         c.text(bx - 22, ry + 12, lbl, F_SANS_BOLD if col == TEAL else F_SANS, 15, WHITE if col == TEAL else MUTED, anchor="rm")
-        w_bar = bw * (val / max_tg)
+        w_bar = bw * (val / max_pp)
         c.bar(bx, ry, w_bar, 24, fill=col, r=5)
         c.text(bx + w_bar + 14, ry + 12, vtxt, F_MONO_BOLD if col == TEAL else F_MONO, 14, WHITE if col == TEAL else MUTED, anchor="lm")
         if tag:
             c.pill(1498, ry - 1, tag, size=11, pad_x=12, h=24, align="right")
+
+    ry_oom = 634 + 3 * 34
+    c.text(bx - 22, ry_oom + 12, "ik_llama.cpp (-rtr 1)", F_SANS, 15, MUTED, anchor="rm")
+    c.pill(bx, ry_oom, "OOM-KILLED ON 30 GiB RAM", fill=RED_BG, outline=RED_BDR, txt=RED_TXT, size=11, pad_x=14, h=24)
 
     c.footer("$ docker run --rm -p 8080:8080 -v gwenedeg-models:/models jeko/gwenedeg serve qwen4-35b-a3b-q4t",
              "Pure C99 • Zero deps • Bit-exact")
@@ -414,8 +419,8 @@ def make_card6_mistral5_zen2():
     )
 
     kpis = [
-        ("176.6 tok/s", TEAL, "4K Prefill (+63.8% vs v0.10)", "Flat 171.0 tok/s @ 16K context (<3.2% drop)"),
         ("20.1 tok/s", TEAL, "Exact MTP Decode (+23.3%)", "--mtp-vocab 32768 • 100% byte-exact plain == MTP"),
+        ("176.6 tok/s", TEAL, "4K Prefill (+63.8% vs v0.10)", "Flat 171.0 tok/s @ 16K context (<3.2% drop)"),
         ("256K ctx", AMBER, "Sparse MQA + DSA Indexer", "O(n) radix top-K • chunk-cached FP32 MQA"),
     ]
     kw, kh = 472, 134
@@ -434,46 +439,53 @@ def make_card6_mistral5_zen2():
     c.text(1316, 381, "v0.10/v0.11 baseline", F_SANS, 15, MUTED)
 
     bx, bw = 410, 740
-    # Prefill group
-    c.text(98, 424, "PROMPT PREFILL (flat across 4K → 16K)", F_MONO_BOLD, 13, TEAL)
-    max_pp = 200.0
-    for tick in (0, 50, 100, 150, 200):
-        tx = bx + bw * (tick / max_pp)
-        c.line(tx, 448, tx, 622, fill=GRID, width=1.0)
-        c.text(tx, 628, str(tick), F_MONO, 12, DIM, anchor="mt")
-    c.text(bx + bw + 34, 628, "tok/s", F_MONO, 12, DIM)
-
-    pp_groups = [
-        ("PP4164 (4K context)", 176.6, 107.8, "+63.8%"),
-        ("PP16384 (16K context)", 171.0, 104.5, "+63.6%"),
-    ]
-    for i, (lbl, v12, v10, badge) in enumerate(pp_groups):
-        gy = 458 + i * 82
-        c.text(bx - 24, gy + 24, lbl, F_SANS_BOLD, 17, WHITE, anchor="rm")
-        w12 = bw * (v12 / max_pp)
-        c.bar(bx, gy, w12, 28, fill=TEAL, r=6)
-        c.text(bx + w12 + 12, gy + 14, f"{v12:.1f} tok/s", F_MONO_BOLD, 15, WHITE, anchor="lm")
-        w10 = bw * (v10 / max_pp)
-        c.bar(bx, gy + 34, w10, 22, fill=SLATE_BAR1, r=5)
-        c.text(bx + w10 + 12, gy + 45, f"{v10:.1f} tok/s", F_MONO, 13, MUTED, anchor="lm")
-        c.pill(1502, gy + 2, badge, size=12, pad_x=14, h=26, align="right")
-
-    c.line(98, 656, 1502, 656, fill=GRID, width=1.2)
-    c.text(98, 672, "TOKEN DECODE (TG128, 100% byte-identical plain == MTP)", F_MONO_BOLD, 13, TEAL)
+    # Decode group FIRST
+    c.text(98, 422, "TOKEN DECODE (TG128, 100% byte-identical plain == MTP)", F_MONO_BOLD, 13, TEAL)
     max_tg = 24.0
+    for tick in (0, 6, 12, 18, 24):
+        tx = bx + bw * (tick / max_tg)
+        c.line(tx, 444, tx, 558, fill=GRID, width=1.0)
+        c.text(tx, 562, str(tick), F_MONO, 12, DIM, anchor="mt")
+    c.text(bx + bw + 34, 562, "tok/s", F_MONO, 12, DIM)
+
     tg_rows = [
         ("Gwenedeg v0.12 MTP (-G 3)", 20.1, TEAL, "19.7–20.1 tok/s", "+23.3% vs v0.10"),
         ("Gwenedeg v0.10 MTP (-G 3)", 16.3, SLATE_BAR1, "16.3 tok/s", None),
         ("Gwenedeg v0.12 Plain", 9.0, AMBER, "9.0 tok/s  (8.7 in v0.10)", "102.6 GB/s DDR4"),
     ]
     for i, (lbl, val, col, vtxt, badge) in enumerate(tg_rows):
-        ry = 698 + i * 32
-        c.text(bx - 24, ry + 11, lbl, F_SANS_BOLD if col == TEAL else F_SANS, 15, WHITE if col == TEAL else MUTED, anchor="rm")
+        ry = 448 + i * 36
+        c.text(bx - 24, ry + 13, lbl, F_SANS_BOLD if col == TEAL else F_SANS, 16, WHITE if col == TEAL else MUTED, anchor="rm")
         w_bar = bw * (val / max_tg)
-        c.bar(bx, ry, w_bar, 22, fill=col, r=5)
-        c.text(bx + w_bar + 12, ry + 11, vtxt, F_MONO_BOLD if col == TEAL else F_MONO, 14, WHITE if col == TEAL else MUTED, anchor="lm")
+        c.bar(bx, ry, w_bar, 26, fill=col, r=6)
+        c.text(bx + w_bar + 12, ry + 13, vtxt, F_MONO_BOLD if col == TEAL else F_MONO, 15, WHITE if col == TEAL else MUTED, anchor="lm")
         if badge:
-            c.pill(1502, ry - 1, badge, size=11, pad_x=12, h=24, align="right")
+            c.pill(1502, ry, badge, size=11, pad_x=12, h=25, align="right")
+
+    c.line(98, 592, 1502, 592, fill=GRID, width=1.2)
+    # Prefill group SECOND
+    c.text(98, 608, "PROMPT PREFILL (flat across 4K → 16K)", F_MONO_BOLD, 13, TEAL)
+    max_pp = 200.0
+    for tick in (0, 50, 100, 150, 200):
+        tx = bx + bw * (tick / max_pp)
+        c.line(tx, 630, tx, 768, fill=GRID, width=1.0)
+        c.text(tx, 772, str(tick), F_MONO, 12, DIM, anchor="mt")
+    c.text(bx + bw + 34, 772, "tok/s", F_MONO, 12, DIM)
+
+    pp_groups = [
+        ("PP4164 (4K context)", 176.6, 107.8, "+63.8%"),
+        ("PP16384 (16K context)", 171.0, 104.5, "+63.6%"),
+    ]
+    for i, (lbl, v12, v10, badge) in enumerate(pp_groups):
+        gy = 636 + i * 68
+        c.text(bx - 24, gy + 22, lbl, F_SANS_BOLD, 16, WHITE, anchor="rm")
+        w12 = bw * (v12 / max_pp)
+        c.bar(bx, gy, w12, 24, fill=TEAL, r=5)
+        c.text(bx + w12 + 12, gy + 12, f"{v12:.1f} tok/s", F_MONO_BOLD, 14, WHITE, anchor="lm")
+        w10 = bw * (v10 / max_pp)
+        c.bar(bx, gy + 30, w10, 20, fill=SLATE_BAR1, r=5)
+        c.text(bx + w10 + 12, gy + 40, f"{v10:.1f} tok/s", F_MONO, 13, MUTED, anchor="lm")
+        c.pill(1502, gy, badge, size=12, pad_x=14, h=25, align="right")
 
     c.footer("$ gwenedeg serve NemoChonk-Nano-95B-MXFP4.gguf --repack --draft mtp -G 3 --mtp-vocab 32768",
              "Pure C99 • Zero deps • Bit-exact")

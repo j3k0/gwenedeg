@@ -121,22 +121,22 @@ def make_card5_overview():
     )
 
     tiles = [
-        ("53.4 tok/s", TEAL, "Qwen4-35B-A3B Decode (MTP)",
-         "687 tok/s 8K prefill • 47.2 plain • 16 vCPU Zen 4.",
-         "UD-IQ4_XS --repack • 256K ctx • fits 30 GiB RAM."),
-        ("20.1 tok/s", TEAL, "Mistral 5 95B Decode (MTP)",
-         "176.6 tok/s 4K prefill • 171.0 @ 16K (2019 Zen 2).",
-         "NemoChonk-95B MXFP4 • 32C AVX2, no AVX-512."),
-        ("Exact MTP", TEAL, "Zero-Copy SSM Rollback",
+        ("53.4 tok/s", TEAL, "ZEN 4 • AVX-512", "Qwen4-35B Decode on Zen 4",
+         "687 tok/s 8K prefill • 47.2 plain • 16 vCPU.",
+         "UD-IQ4_XS --repack • 256K ctx • 30 GiB RAM."),
+        ("20.1 tok/s", TEAL, "2019 ZEN 2 • AVX2", "Mistral 5 95B on 2019 Zen 2",
+         "176.6 tok/s 4K prefill • 171.0 @ 16K (32C).",
+         "NemoChonk-95B MXFP4 • AVX2 only, no AVX-512."),
+        ("Exact MTP", TEAL, "0-ULP PARITY", "Zero-Copy SSM Rollback",
          "Built-in MTP head (Qwen4, Mistral 5, Qwen3.8)",
          "— 100% byte-identical to plain decode."),
-        ("Q4T-v1", AMBER, "49% Lower KL, 0 ms Repack",
-         "4.50 bpw SIMD pre-tiled MoE + disk-backed",
+        ("Q4T-v1", AMBER, "4.50 BPW TILED", "49% Lower KL, 0 ms Repack",
+         "SIMD pre-tiled 4-bit MoE + disk-backed",
          "--repack-cache for instant model switches."),
-        ("Up to 6.9×", TEAL, "Multi-Client & 32K Serving",
+        ("Up to 6.9×", TEAL, "OPENAI + CLAUDE", "Multi-Client & 32K Serving",
          "Continuous batching, 8/4-bit KV, --kv-disk,",
          "OpenAI + Anthropic API (direct Claude Code)."),
-        ("1 Command", TEAL, "Portable Binary & Dashboard",
+        ("1 Command", TEAL, "PORTABLE + DOCKER", "Self-Dispatching & Dashboard",
          "Auto-dispatches AVX-512 BF16 / VNNI / AVX2 / v2",
          "• Embedded offline web UI & chat playground."),
     ]
@@ -144,12 +144,16 @@ def make_card5_overview():
     tw, th = 472, 260
     gx, gy = 28, 28
     x0, y0 = 64, 212
-    for idx, (big, col, sub, l1, l2) in enumerate(tiles):
+    for idx, (big, col, tag, sub, l1, l2) in enumerate(tiles):
         col_i, row_i = idx % 3, idx // 3
         tx = x0 + col_i * (tw + gx)
         ty = y0 + row_i * (th + gy)
         c.rrect(tx, ty, tw, th, r=16)
         c.bar(tx + 30, ty + 32, 44, 5, fill=col, r=2.5)
+        if col == AMBER:
+            c.pill(tx + tw - 24, ty + 22, tag, fill=(48, 33, 12), outline=(140, 92, 18), txt=AMBER, size=11, pad_x=10, h=22, align="right")
+        else:
+            c.pill(tx + tw - 24, ty + 22, tag, size=11, pad_x=10, h=22, align="right")
         c.text(tx + 30, ty + 62, big, F_SANS_BOLD, 38, col)
         c.text(tx + 30, ty + 122, sub, F_SANS_BOLD, 20, WHITE)
         c.text(tx + 30, ty + 162, l1, F_SANS, 15, MUTED)

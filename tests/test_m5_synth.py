@@ -583,6 +583,27 @@ def main():
             assert c_nat > 0.999 and c_rp > 0.999 and c_q8 > 0.999, f"native mismatch: raw={c_nat}, rp={c_rp}, q8={c_q8}"
             assert np.array_equal(lg_nat_b1, lg_nat_b3), "native -b 1 != -b 3"
 
+            # 2b. Disk-backed mmap --repack-cache: cold build, warm hit, corrupt header fallback, 0-ULP parity
+            if bias_space == "logit":
+                cdir = os.path.join(td, "rpcache")
+                _, lg_rc_cold = run_logits(bin_nat, gguf, ids, os.path.join(td, "rc_cold.bin"),
+                                           ["-b", "10", "--repack-cache", cdir], {"OMP_NUM_THREADS": "4"})
+                cfiles = [f for f in os.listdir(cdir) if f.endswith(".bin")]
+                assert len(cfiles) == 1, f"expected 1 repack cache file, got {cfiles}"
+                _, lg_rc_warm = run_logits(bin_nat, gguf, ids, os.path.join(td, "rc_warm.bin"),
+                                           ["-b", "10", "--repack-cache", cdir], {"OMP_NUM_THREADS": "4"})
+                assert np.array_equal(lg_nat_rp, lg_rc_cold), "--repack-cache cold != --repack"
+                assert np.array_equal(lg_nat_rp, lg_rc_warm), "--repack-cache warm != --repack"
+                # Corrupt magic byte -> must ignore corrupt file, rebuild, and stay bit-identical
+                cpath = os.path.join(cdir, cfiles[0])
+                with open(cpath, "r+b") as fh:
+                    fh.seek(0)
+                    fh.write(b"BADMAGIC")
+                _, lg_rc_heal = run_logits(bin_nat, gguf, ids, os.path.join(td, "rc_heal.bin"),
+                                           ["-b", "10", "--repack-cache", cdir], {"OMP_NUM_THREADS": "4"})
+                assert np.array_equal(lg_nat_rp, lg_rc_heal), "--repack-cache corrupt-rebuild != --repack"
+                print(f"[{bias_space}/{pre}] --repack-cache cold/warm/heal bit-exact OK ({cfiles[0]})")
+
             # 3. Pre-tokenizer test: tekken-num3 vs tekken on "1234567"
             r = subprocess.run([bin_nat, gguf, "-m", "tokenize", "-i", "[INST]1234567[/INST]"],
                                capture_output=True, text=True, check=True)

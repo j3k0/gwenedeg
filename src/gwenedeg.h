@@ -98,6 +98,8 @@ typedef struct {
     int fast_act;       // opt-in 6-bit AVX2 activation quantization (gwenedeg --fast-act; 0 = off/env, > 0 = on, < 0 = off):
                         // unlocks deferred vpmaddwd & removes vpsignb on AVX2/Zen 2 IQ4_XS/Q8_0/Q4T prefill (+50-120%,
                         // slightly lossy; ignored on AVX-512 VNNI / NEON / generic builds)
+    const char *repack_cache; // optional directory for disk-backed mmap repack cache (gwenedeg --repack-cache <dir>
+                              // or GWENEDEG_REPACK_CACHE): eliminates cold repack time & anonymous swap on q4e / m5
 } RqModelOpts;
 enum { RQ_REPACK_ALL = 1, RQ_REPACK_IQ3_S = 2, RQ_REPACK_IQ3_XXS = 4 };
 

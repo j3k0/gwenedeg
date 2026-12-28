@@ -12,6 +12,10 @@
 #include "q4e_repack.h"    // lossless 16-row VNNI-tiled repackers for qwen4exp (--repack)
 #undef Q4E_REPACK_PACK_ONLY
 #include "safetensors.h"   // Looped-Qwen3.8-Flash-Next FP32 adapter overlay
+#if !defined(_WIN32)
+    #include <sys/stat.h>
+    #include <errno.h>
+#endif
 
 #ifndef Q8X_BLOCK_STRIDE
 #define Q8X_BLOCK_STRIDE Q8X_GROUP // (Q8P / Q8N: one 16-row block; Q8A defines two 8-row groups)
@@ -1475,7 +1479,13 @@ static void q4e_free(RqModel *m) {
     if (!m->q4e) return;
     if (!m->borrowed) {
         q4e_loop_free(m->q4e->loop);
-        free_big(m->q4e->repack_buf, m->q4e->repack_bytes);
+        if (m->q4e->repack_map) {
+#if !defined(_WIN32)
+            munmap(m->q4e->repack_map, m->q4e->repack_map_bytes);
+#endif
+        } else {
+            free_big(m->q4e->repack_buf, m->q4e->repack_bytes);
+        }
         free(m->q4e->buf);
         free(m->q4e->layer);
     }
@@ -1560,7 +1570,243 @@ static void q4e_rp_add(Q4eRpItem *items, int *n, int cap, size_t *off, int mask,
 }
 
 static void drop_cached(int fd, const void *base, const void *mapped, size_t n);
-static void q4e_repack_all(RqModel *m, int fd, int drop, LoadErr *e) {
+
+#define Q4E_RP_CACHE_HDR_BYTES 4096u
+#define Q4E_RP_CACHE_VERSION   1u
+#define Q4E_RP_CACHE_ARCH_Q4E  1u
+#define Q4E_RP_CACHE_ARCH_M5   2u
+
+typedef struct {
+    char     magic[8];        // "GWRPC01\0"
+    uint32_t version;
+    uint32_t arch;
+    uint64_t model_fp;
+    uint64_t items_hash;
+    uint64_t payload_bytes;
+    uint32_t endian_check;    // 0x01020304u
+    uint32_t flags;           // bit 0: Q4E_RP_BF16_ON
+    uint8_t  pad[Q4E_RP_CACHE_HDR_BYTES - 48];
+} Q4eRpCacheHdr;
+
+static double q4e_rp_now_s(void) {
+#if !defined(_WIN32)
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+#else
+    return 0.0;
+#endif
+}
+
+static uint64_t q4e_rp_model_fp(const RqModel *m) {
+    uint64_t h = m->fp;
+    uint32_t ns = (uint32_t)m->gguf.n_shards;
+    h = fnv1a64(h, &ns, sizeof(ns));
+    for (int s = 1; s < m->gguf.n_shards; s++) {
+        uint64_t sz = m->gguf.shard_size[s];
+        const uint8_t *mp = m->gguf.shard_map[s];
+        h = fnv1a64(h, &sz, sizeof(sz));
+        if (mp && sz > 0) {
+            size_t a = sz < (1u << 16) ? (size_t)sz : (1u << 16);
+            h = fnv1a64(h, mp, a);
+            h = fnv1a64(h, mp + sz - a, a);
+        }
+    }
+    return h;
+}
+
+static uint64_t q4e_rp_items_hash(uint32_t arch, int mask, uint32_t flags, const Q4eRpItem *items, int n, size_t off) {
+    uint64_t h = 1469598103934665603ull;
+    uint32_t ver = Q4E_RP_CACHE_VERSION;
+    uint64_t off64 = (uint64_t)off;
+    h = fnv1a64(h, &ver, sizeof(ver));
+    h = fnv1a64(h, &arch, sizeof(arch));
+    h = fnv1a64(h, &mask, sizeof(mask));
+    h = fnv1a64(h, &flags, sizeof(flags));
+    h = fnv1a64(h, &n, sizeof(n));
+    h = fnv1a64(h, &off64, sizeof(off64));
+    for (int i = 0; i < n; i++) {
+        uint64_t rec[5] = {
+            (uint64_t)items[i].qt->type,
+            (uint64_t)items[i].d,
+            (uint64_t)items[i].k,
+            (uint64_t)items[i].n_exp,
+            (uint64_t)items[i].dst_off
+        };
+        h = fnv1a64(h, rec, sizeof(rec));
+    }
+    return h;
+}
+
+static void q4e_rp_run_pack(RqModel *m, int fd, int drop, const Q4eRpItem *items, int n, uint8_t *buf) {
+    for (int i = 0; i < n; i++) {
+        const Q4eRpItem *it = &items[i];
+        uint8_t *dst = buf + it->dst_off;
+        size_t rb = q4e_rp_raw_row_bytes(it->qt->type, it->k);
+        size_t exp_src = (size_t)it->d * rb;
+        size_t exp_dst = q4e_rp_mat_bytes(it->qt->type, it->d, it->k);
+        int ntiles = (it->d + 15) / 16;
+        long nwork = it->n_exp > 1 ? (long)it->n_exp : (long)ntiles;
+        Q4eRpJob job = { it, dst, rb, exp_src, exp_dst, ntiles, nwork, 0 };
+        rq_parallel(q4e_rp_worker, &job);
+        it->qt->kp = dst;
+        size_t src_tot = (size_t)it->n_exp * exp_src;
+        if (drop || src_tot >= (16u << 20)) {
+#if !defined(_WIN32) && defined(MADV_DONTNEED)
+            uintptr_t p0 = ((uintptr_t)it->qt->b + 4095u) & ~(uintptr_t)4095u;
+            uintptr_t p1 = ((uintptr_t)it->qt->b + src_tot) & ~(uintptr_t)4095u;
+            if (p1 > p0) madvise((void *)p0, (size_t)(p1 - p0), MADV_DONTNEED);
+#endif
+            if (fd >= 0 && it->qt->b >= m->gguf.map && it->qt->b < m->gguf.map + m->gguf.size)
+                drop_cached(fd, m->gguf.map, it->qt->b, src_tot);
+        }
+    }
+    if (drop && fd >= 0)
+        drop_cached(fd, m->gguf.map, m->gguf.map, 0);
+}
+
+static void q4e_rp_execute(RqModel *m, uint32_t arch, int fd, int drop, const char *cache_dir,
+                           const Q4eRpItem *items, int n, size_t off,
+                           uint8_t **out_buf, size_t *out_bytes, void **out_map, size_t *out_map_bytes,
+                           LoadErr *e) {
+    off = (off + 4095) & ~(size_t)4095;
+    *out_map = NULL;
+    *out_map_bytes = 0;
+
+#if !defined(_WIN32)
+    const char *cdir = (cache_dir && *cache_dir) ? cache_dir : rq_getenv("GWENEDEG_REPACK_CACHE");
+    if (cdir && *cdir) {
+        double t0 = q4e_rp_now_s();
+        uint32_t flags = (uint32_t)(Q4E_RP_BF16_ON ? 1u : 0u);
+        uint64_t mfp = q4e_rp_model_fp(m);
+        uint64_t ih = q4e_rp_items_hash(arch, m->repack, flags, items, n, off);
+        const char *aname = (arch == Q4E_RP_CACHE_ARCH_M5) ? "m5" : "q4e";
+        size_t total_bytes = Q4E_RP_CACHE_HDR_BYTES + off;
+        char final_path[1024], tmp_path[1152];
+        int pn = snprintf(final_path, sizeof(final_path), "%s/gwrp-%s-%016llx-%016llx.bin",
+                          cdir, aname, (unsigned long long)mfp, (unsigned long long)ih);
+        if (pn > 0 && (size_t)pn < sizeof(final_path)) {
+            if (mkdir(cdir, 0755) != 0 && errno != EEXIST) {
+                fprintf(stderr, "[repack-cache] cannot create %s (%s): falling back to in-memory repack\n",
+                        cdir, strerror(errno));
+            } else {
+                // 1) Fast path: validate and mmap existing cache file
+                int cfd = open(final_path, O_RDONLY);
+                if (cfd >= 0) {
+                    struct stat st;
+                    if (fstat(cfd, &st) == 0 && (size_t)st.st_size == total_bytes) {
+                        void *mp = mmap(NULL, total_bytes, PROT_READ, MAP_SHARED, cfd, 0);
+                        close(cfd);
+                        if (mp != MAP_FAILED) {
+                            Q4eRpCacheHdr hdr;
+                            memcpy(&hdr, mp, sizeof(hdr));
+                            if (memcmp(hdr.magic, "GWRPC01\0", 8) == 0 &&
+                                hdr.version == Q4E_RP_CACHE_VERSION &&
+                                hdr.arch == arch &&
+                                hdr.model_fp == mfp &&
+                                hdr.items_hash == ih &&
+                                hdr.payload_bytes == (uint64_t)off &&
+                                hdr.endian_check == 0x01020304u &&
+                                hdr.flags == flags) {
+                                uint8_t *buf = (uint8_t *)mp + Q4E_RP_CACHE_HDR_BYTES;
+                                for (int i = 0; i < n; i++) items[i].qt->kp = buf + items[i].dst_off;
+                                if (drop && fd >= 0)
+                                    drop_cached(fd, m->gguf.map, m->gguf.map, 0);
+                                *out_map = mp;
+                                *out_map_bytes = total_bytes;
+                                *out_buf = buf;
+                                *out_bytes = off;
+                                fprintf(stderr, "[repack-cache] hit: %s (%.2f GiB, %.1f ms)\n",
+                                        final_path, (double)off / (1024.0 * 1024.0 * 1024.0),
+                                        (q4e_rp_now_s() - t0) * 1e3);
+                                return;
+                            }
+                            munmap(mp, total_bytes);
+                        }
+                    } else {
+                        close(cfd);
+                    }
+                }
+
+                // 2) Cold path: allocate temp file, repack directly into MAP_SHARED, write header, atomic rename
+                static unsigned tmp_seq = 0;
+                unsigned seq = __atomic_fetch_add(&tmp_seq, 1, __ATOMIC_RELAXED);
+                int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%u",
+                                  final_path, (long)getpid(), seq);
+                if (tn > 0 && (size_t)tn < sizeof(tmp_path)) {
+                    int tfd = open(tmp_path, O_RDWR | O_CREAT | O_EXCL, 0644);
+                    if (tfd >= 0) {
+                        int alloc_ok = 0;
+#if defined(__linux__)
+                        int pe = posix_fallocate(tfd, 0, (off_t)total_bytes);
+                        alloc_ok = (pe == 0);
+                        if (!alloc_ok) errno = pe;
+#else
+                        alloc_ok = (ftruncate(tfd, (off_t)total_bytes) == 0);
+#endif
+                        if (!alloc_ok) {
+                            int sv = errno;
+                            close(tfd);
+                            unlink(tmp_path);
+                            fprintf(stderr, "[repack-cache] skipped %s (%s): falling back to in-memory repack\n",
+                                    final_path, strerror(sv));
+                        } else {
+                            void *mp = mmap(NULL, total_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, tfd, 0);
+                            if (mp == MAP_FAILED) {
+                                int sv = errno;
+                                close(tfd);
+                                unlink(tmp_path);
+                                fprintf(stderr, "[repack-cache] mmap failed (%s): falling back to in-memory repack\n",
+                                        strerror(sv));
+                            } else {
+                                uint8_t *buf = (uint8_t *)mp + Q4E_RP_CACHE_HDR_BYTES;
+                                q4e_rp_run_pack(m, fd, drop, items, n, buf);
+                                Q4eRpCacheHdr hdr;
+                                memset(&hdr, 0, sizeof(hdr));
+                                memcpy(hdr.magic, "GWRPC01\0", 8);
+                                hdr.version = Q4E_RP_CACHE_VERSION;
+                                hdr.arch = arch;
+                                hdr.model_fp = mfp;
+                                hdr.items_hash = ih;
+                                hdr.payload_bytes = (uint64_t)off;
+                                hdr.endian_check = 0x01020304u;
+                                hdr.flags = flags;
+                                memcpy(mp, &hdr, sizeof(hdr));
+                                msync(mp, Q4E_RP_CACHE_HDR_BYTES, MS_SYNC);
+                                (void)mprotect(mp, total_bytes, PROT_READ);
+                                if (rename(tmp_path, final_path) != 0)
+                                    unlink(tmp_path);
+                                close(tfd);
+                                *out_map = mp;
+                                *out_map_bytes = total_bytes;
+                                *out_buf = buf;
+                                *out_bytes = off;
+                                fprintf(stderr, "[repack-cache] built: %s (%.2f GiB, %.2f s)\n",
+                                        final_path, (double)off / (1024.0 * 1024.0 * 1024.0),
+                                        q4e_rp_now_s() - t0);
+                                return;
+                            }
+                        }
+                    } else {
+                        fprintf(stderr, "[repack-cache] cannot create temp file in %s (%s): falling back to in-memory repack\n",
+                                cdir, strerror(errno));
+                    }
+                }
+            }
+        }
+    }
+#else
+    (void)arch; (void)cache_dir;
+#endif
+
+    uint8_t *buf = (uint8_t *)alloc_big(off);
+    if (!buf) load_fail(e, "repack alloc_big failed!");
+    *out_buf = buf;
+    *out_bytes = off;
+    q4e_rp_run_pack(m, fd, drop, items, n, buf);
+}
+
+static void q4e_repack_all(RqModel *m, int fd, int drop, const char *cache_dir, LoadErr *e) {
     Q4eModel *q = m->q4e;
     if (!q || m->repack <= 0) return;
     const Config *p = &m->config;
@@ -1673,34 +1919,8 @@ static void q4e_repack_all(RqModel *m, int fd, int drop, LoadErr *e) {
         q4e_rp_add(items, &n, cap, &off, mask, &q->head, p->vocab_size, D, 0);
 
     if (n == 0 || off == 0) { free(items); return; }
-    off = (off + 4095) & ~(size_t)4095;
-    q->repack_buf = alloc_big(off);
-    if (!q->repack_buf) { free(items); load_fail(e, "q4e repack alloc_big failed!"); }
-    q->repack_bytes = off;
-
-    for (int i = 0; i < n; i++) {
-        Q4eRpItem *it = &items[i];
-        size_t rb = q4e_rp_raw_row_bytes(it->qt->type, it->k);
-        size_t exp_src = (size_t)it->d * rb;
-        size_t exp_dst = q4e_rp_mat_bytes(it->qt->type, it->d, it->k);
-        int ntiles = (it->d + 15) / 16;
-        long nwork = it->n_exp > 1 ? (long)it->n_exp : (long)ntiles;
-        Q4eRpJob job = { it, q->repack_buf + it->dst_off, rb, exp_src, exp_dst, ntiles, nwork, 0 };
-        rq_parallel(q4e_rp_worker, &job);
-        it->qt->kp = q->repack_buf + it->dst_off;
-        size_t src_tot = (size_t)it->n_exp * exp_src;
-        if (drop || src_tot >= (16u << 20)) {
-#if !defined(_WIN32) && defined(MADV_DONTNEED)
-            uintptr_t p0 = ((uintptr_t)it->qt->b + 4095u) & ~(uintptr_t)4095u;
-            uintptr_t p1 = ((uintptr_t)it->qt->b + src_tot) & ~(uintptr_t)4095u;
-            if (p1 > p0) madvise((void *)p0, (size_t)(p1 - p0), MADV_DONTNEED);
-#endif
-            if (fd >= 0 && it->qt->b >= m->gguf.map && it->qt->b < m->gguf.map + m->gguf.size)
-                drop_cached(fd, m->gguf.map, it->qt->b, src_tot);
-        }
-    }
-    if (drop && fd >= 0)
-        drop_cached(fd, m->gguf.map, m->gguf.map, 0);
+    q4e_rp_execute(m, Q4E_RP_CACHE_ARCH_Q4E, fd, drop, cache_dir, items, n, off,
+                   &q->repack_buf, &q->repack_bytes, &q->repack_map, &q->repack_map_bytes, e);
     free(items);
 }
 
@@ -2013,7 +2233,13 @@ static void m5_weights(RqModel *m, int copy) {
 static void m5_free(RqModel *m) {
     if (!m->m5) return;
     if (!m->borrowed) {
-        free_big(m->m5->repack_buf, m->m5->repack_bytes);
+        if (m->m5->repack_map) {
+#if !defined(_WIN32)
+            munmap(m->m5->repack_map, m->m5->repack_map_bytes);
+#endif
+        } else {
+            free_big(m->m5->repack_buf, m->m5->repack_bytes);
+        }
         free(m->m5->buf);
         if (!m->m5->is_mtp_only && !m->m5->is_mtp_view) free(m->m5->layer);
     }
@@ -2061,7 +2287,7 @@ static void m5_rp_add_layer(Q4eRpItem *items, int *n, int cap, size_t *off, int 
     }
 }
 
-static void m5_repack_all(RqModel *m, int fd, int drop, LoadErr *e) {
+static void m5_repack_all(RqModel *m, int fd, int drop, const char *cache_dir, LoadErr *e) {
     M5Model *q = m->m5;
     if (!q || m->repack <= 0) return;
     const Config *p = &m->config;
@@ -2084,33 +2310,8 @@ static void m5_repack_all(RqModel *m, int fd, int drop, LoadErr *e) {
         q4e_rp_add(items, &n, cap, &off, mask, &q->head, p->vocab_size, p->dim, 0);
     if (n == 0 || off == 0) { free(items); return; }
 
-    q->repack_buf = (uint8_t *)alloc_big(off);
-    if (!q->repack_buf) { free(items); load_fail(e, "m5 repack alloc_big failed!"); }
-    q->repack_bytes = off;
-    for (int i = 0; i < n; i++) {
-        const Q4eRpItem *it = &items[i];
-        uint8_t *dst = q->repack_buf + it->dst_off;
-        size_t rb = q4e_rp_raw_row_bytes(it->qt->type, it->k);
-        size_t exp_src = (size_t)it->d * rb;
-        size_t exp_dst = q4e_rp_mat_bytes(it->qt->type, it->d, it->k);
-        int ntiles = (it->d + 15) / 16;
-        Q4eRpJob job = { it, dst, rb, exp_src, exp_dst, ntiles,
-                         it->n_exp > 1 ? (long)it->n_exp : (long)ntiles, 0 };
-        rq_parallel(q4e_rp_worker, &job);
-        it->qt->kp = dst;
-        size_t src_tot = (size_t)it->n_exp * exp_src;
-        if (drop || src_tot >= (16u << 20)) {
-#if !defined(_WIN32) && defined(MADV_DONTNEED)
-            uintptr_t p0 = ((uintptr_t)it->qt->b + 4095u) & ~(uintptr_t)4095u;
-            uintptr_t p1 = ((uintptr_t)it->qt->b + src_tot) & ~(uintptr_t)4095u;
-            if (p1 > p0) madvise((void *)p0, (size_t)(p1 - p0), MADV_DONTNEED);
-#endif
-            if (fd >= 0 && it->qt->b >= m->gguf.map && it->qt->b < m->gguf.map + m->gguf.size)
-                drop_cached(fd, m->gguf.map, it->qt->b, src_tot);
-        }
-    }
-    if (drop && fd >= 0)
-        drop_cached(fd, m->gguf.map, m->gguf.map, 0);
+    q4e_rp_execute(m, Q4E_RP_CACHE_ARCH_M5, fd, drop, cache_dir, items, n, off,
+                   &q->repack_buf, &q->repack_bytes, &q->repack_map, &q->repack_map_bytes, e);
     free(items);
 }
 
@@ -3210,9 +3411,9 @@ static void load_model(RqModel *m, const char *path, const RqModelOpts *o, Loade
     }
     int drop = drop_page_cache(m, o);
     if (m->is_gguf && m->q4e && m->repack > 0)
-        q4e_repack_all(m, fileno(file), drop, e);
+        q4e_repack_all(m, fileno(file), drop, o->repack_cache, e);
     if (m->is_gguf && m->m5 && m->repack > 0)
-        m5_repack_all(m, fileno(file), drop, e);
+        m5_repack_all(m, fileno(file), drop, o->repack_cache, e);
     if (prepare_weights(m, fileno(file), drop, e, warning, wlen) && drop)
         drop_cached(fileno(file), map, map, 0); // (the rest: partial pages, readahead; mapped pages stay)
     mem_warn(m);

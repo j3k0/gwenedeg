@@ -2263,6 +2263,8 @@ static void usage(void) {
             "                      file is >= 1/4 of the RAM)\n"
             "  --repack[=LIST]     store the IQ3_XXS / IQ3_S weights as 4-bit codes at load (LIST: IQ3_S, IQ3_XXS; default\n"
             "                      all): bit-identical output, faster where compute-bound, more RAM (gwenedeg M --repack-info)\n"
+            "  --repack-cache <dir> disk-backed mmap cache for --repack weights (or GWENEDEG_REPACK_CACHE): instant warm\n"
+            "                      loads / model switches and file-backed pages instead of anonymous swap\n"
             "  --no-repack         weights as in the file (default)\n"
             "  --act256            one activation scale per 256 values (not 32): faster i-quant / K-quant prefill,\n"
             "                      slightly different results (the draft model too); default for files mostly of\n"
@@ -2330,6 +2332,7 @@ int serve_main(int argc, char **argv) {
     long long maxbody = 4 << 20;
     double timeout = 600, temp = 1.0, topp = 1.0, kv_mem = 0, mem = 0;
     int page_cache = 0, repack = 0; // (--repack[=LIST] / --no-repack: RqModelOpts.repack)
+    const char *repack_cache = NULL; // (--repack-cache <dir>: disk-backed mmap repack cache)
     int act256 = 0; // (--act256 / --no-act256: RqModelOpts.act256; 0: the file's choice)
     int fast_act = 0; // (--fast-act: opt-in 6-bit AVX2 prefill activation quant)
     const char *loop_adapter = NULL;
@@ -2352,6 +2355,7 @@ int serve_main(int argc, char **argv) {
         else if (!strcmp(f, "--name")) name = v;
         else if (!strcmp(f, "--loop-adapter")) loop_adapter = v;
         else if (!strcmp(f, "--loop-passes")) loop_passes = atoi(v);
+        else if (!strcmp(f, "--repack-cache")) repack_cache = v;
         else if (!strcmp(f, "-c") || !strcmp(f, "--ctx")) ctx = atoi(v);
         else if (!strcmp(f, "-k")) { if ((kv = rq_kv_parse(v)) < 0) usage(); }
         else if (!strcmp(f, "-b")) batch = atoi(v);
@@ -2428,11 +2432,13 @@ int serve_main(int argc, char **argv) {
     char err[512];
     // (positions up to -c: the default cap of 40,960 would clamp a larger -c; the memory check counts one sequence of -c
     // positions, the pool is bounded by --kv-mem)
+    if (repack == 0 && repack_cache) repack = RQ_REPACK_ALL;
     RqModelOpts mo = { ctx, 0, 0, mem, rq_kv_bits(kv), page_cache, ckpts, repack };
     mo.act256 = act256;
     mo.fast_act = fast_act;
     mo.loop_adapter = loop_adapter;
     mo.loop_passes = loop_passes;
+    mo.repack_cache = repack_cache;
     RqModel *m = rq_model_load(path, &mo, err, sizeof(err));
     if (!m) { fprintf(stderr, "%s\n", err); return 1; }
     if (repack > 0) rq_repack_note(m);

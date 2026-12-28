@@ -98,6 +98,8 @@ typedef struct Q4eModel {
     size_t buf_bytes;
     uint8_t *repack_buf;              // 64-byte aligned 16-row VNNI-tiled repacked weights (--repack)
     size_t repack_bytes;
+    void *repack_map;                 // optional file-backed mmap base (4 KiB header + repack_buf) when --repack-cache is used
+    size_t repack_map_bytes;
 
     // MTP block (blk.<n_layers> when nextn_predict_layers == 1)
     int has_mtp;

@@ -896,6 +896,7 @@ static void error_usage(void) {
     fprintf(stderr, "  --repack    store the IQ3_XXS / IQ3_S weights as 4-bit codes at load: lossless (bit-identical output), faster\n");
     fprintf(stderr, "              matmuls where compute-bound, +0.75 / +1.0 bit per such weight of RAM (AVX-512 builds)\n");
     fprintf(stderr, "  --repack=LIST  only these types: IQ3_S, IQ3_XXS (comma-separated)\n");
+    fprintf(stderr, "  --repack-cache <dir>  disk-backed mmap cache for --repack weights (or GWENEDEG_REPACK_CACHE)\n");
     fprintf(stderr, "  --no-repack weights as in the file (default)\n");
     fprintf(stderr, "  --act256    one activation scale per 256 values (not 32): faster i-quant / K-quant prefill, slightly\n");
     fprintf(stderr, "              different results; default for files mostly of those types (--no-act256: per 32)\n");
@@ -1170,6 +1171,7 @@ int main(int argc, char *argv[]) {
     int spec_sample = 0;        // --spec-sample: exact Leviathan speculative sampling when temperature > 0
     int mtp_vocab = -1;         // --mtp-vocab (-D mtp: RqMtpOpts.vocab; 0 all; -1: RQ_MTP_VOCAB_DEFAULT)
     int repack = 0, repack_info = 0; // --repack[=LIST] / --no-repack (-1): RqModelOpts.repack; --repack-info
+    const char *repack_cache = NULL; // --repack-cache <dir>: disk-backed mmap repack cache
     int act256 = 0;             // --act256 / --no-act256: RqModelOpts.act256 (0: the file's choice)
     int fast_act = 0;           // --fast-act: RqModelOpts.fast_act (opt-in 6-bit AVX2 prefill activation quant)
     int load_only = 0;          // --load-only: validate the model and tensor headers, then exit
@@ -1199,6 +1201,11 @@ int main(int argc, char *argv[]) {
         if (!strcmp(argv[i], "--loop-passes")) {
             if (i + 1 >= argc) error_usage();
             loop_passes = atoi(argv[i + 1]);
+            continue;
+        }
+        if (!strcmp(argv[i], "--repack-cache")) {
+            if (i + 1 >= argc) error_usage();
+            repack_cache = argv[i + 1];
             continue;
         }
         if (!strcmp(argv[i], "--repack") || !strcmp(argv[i], "--no-repack") || !strcmp(argv[i], "--repack-info") ||
@@ -1339,12 +1346,14 @@ int main(int argc, char *argv[]) {
 
     // the model (weights, tokenizer, templates); -m dequant: the weights only
     int dequant = strcmp(mode, "dequant") == 0;
+    if (repack == 0 && repack_cache) repack = RQ_REPACK_ALL;
     RqModelOpts o = { ctx_length, 0, dequant, mem, rq_kv_bits(kv_type), page_cache, 0, repack };
     o.act256 = act256;
     o.fast_act = fast_act;
     o.load_only = load_only;
     o.loop_adapter = loop_adapter;
     o.loop_passes = loop_passes;
+    o.repack_cache = repack_cache;
     if (repack_info) { // (the model loaded and timed with each choice in turn)
         repack_report(checkpoint_path, o);
         return 0;

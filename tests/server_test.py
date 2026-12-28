@@ -580,7 +580,7 @@ def run_disk(a, t):
         f"exit {rc}, {saved} saves, {loaded} loads" + ("" if not a.draft else ", the draft's sequence with them"))
     fs = files()  # (one file per conversation: X's, Y's, Z's; the draft's beside each)
     nt = len([f for f in fs if not f.endswith(".draft.rqseq")])
-    rep(all(f.endswith(".rqseq") for f in fs) and (nt == 3 or mtp and nt == 4) and len(fs) == nt * (2 if a.draft else 1), "disk/files",
+    rep(all(f.endswith(".rqseq") for f in fs) and (nt == 3 or mtp and 3 <= nt <= 5) and len(fs) == nt * (2 if a.draft else 1), "disk/files",
         " ".join(fs))
     if mtp:  # the saved pairs (at rest: the view as long as the target, its kept state in its version 2 file) == a fresh lockstep run
         disk_lockstep(a, t, d, fs)

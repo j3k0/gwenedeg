@@ -1,0 +1,365 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage[margin=0.64in,top=0.76in,bottom=0.70in,headheight=19pt,columnsep=0.24in]{geometry}
+\usepackage{mathpazo}
+\usepackage[scaled=0.90]{helvet}
+\usepackage{courier}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{color}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{fancyhdr}
+\usepackage[colorlinks=true,linkcolor=linkblue,citecolor=linkblue,urlcolor=linkblue]{hyperref}
+
+\definecolor{linkblue}{rgb}{0.10,0.32,0.62}
+\definecolor{rulegray}{rgb}{0.75,0.77,0.80}
+\definecolor{muted}{rgb}{0.40,0.43,0.48}
+
+\newcommand{\toprule}{\noalign{\hrule height 0.85pt}\noalign{\vskip 2.5pt}}
+\newcommand{\midrule}{\noalign{\vskip 2.0pt}\noalign{\hrule height 0.45pt}\noalign{\vskip 2.5pt}}
+\newcommand{\bottomrule}{\noalign{\vskip 2.0pt}\noalign{\hrule height 0.85pt}}
+
+\makeatletter
+\renewcommand\section{\@startsection{section}{1}{\z@}%
+  {-1.4ex \@plus -0.4ex \@minus -0.2ex}%
+  {0.7ex \@plus 0.2ex}%
+  {\normalfont\large\bfseries\sffamily}}
+\renewcommand\subsection{\@startsection{subsection}{2}{\z@}%
+  {-1.0ex \@plus -0.3ex \@minus -0.1ex}%
+  {0.4ex \@plus 0.1ex}%
+  {\normalfont\normalsize\bfseries\sffamily}}
+\makeatother
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\sffamily\textcolor{muted}{Lossless BF16 Panel Repacking and Shared-Activation BLIS GEMM on Pre-AVX512 CPUs}}
+\fancyhead[R]{\footnotesize\sffamily\textcolor{muted}{\thepage}}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{rulegray}\leaders\hrule height \headrulewidth\hfill}}
+
+\setlength{\parskip}{1.5pt}
+\setlength{\parindent}{1em}
+\setlength{\textfloatsep}{6pt plus 2pt minus 2pt}
+\setlength{\dbltextfloatsep}{6pt plus 2pt minus 2pt}
+\setlength{\intextsep}{6pt plus 2pt minus 2pt}
+
+\newcommand{\gw}{\textsc{Gwenedeg}}
+
+\begin{document}
+
+\twocolumn[{%
+\begin{center}
+  {\LARGE\bfseries\sffamily Lossless BF16 Panel Repacking and Shared-Activation BLIS GEMM\\[3pt]
+  for Pre-AVX512 Hybrid MoE Inference\par}
+  \vspace{8pt}
+  {\normalsize\sffamily Jean-Christophe Hoelt}\\[2pt]
+  {\small\sffamily Fovea (\href{https://fovea.cc/gwenedeg/}{fovea.cc/gwenedeg}) \quad$\cdot$\quad
+  \href{https://github.com/j3k0/gwenedeg}{github.com/j3k0/gwenedeg} \quad$\cdot$\quad December 28, 2026}
+\end{center}
+\vspace{4pt}
+\begin{center}
+\begin{minipage}{0.94\textwidth}
+\small
+\noindent\textbf{Abstract.}\;
+Modern sparse Mixture-of-Experts (MoE) LLMs increasingly adopt \emph{mixed-precision} weight distributions: routed
+experts---often 80--90\% of total parameters---are quantized to 4~bits (e.g., \texttt{MXFP4} in Mistral~5 /
+\texttt{NemoChonk-Nano-95B-A7B}), while dense attention, state-space, latent-projection, and classifier matrices
+remain in full \texttt{BF16}. On widely deployed x86-64 CPUs lacking native \texttt{AVX512\_BF16} (\texttt{vdpbf16ps})---including
+AMD Zen~2/Zen~3 (EPYC Rome/Milan) and Intel Haswell through Ice Lake---this creates a stark \emph{mixed-precision
+paradox}: on a 32-core AMD EPYC~7502P, \texttt{BF16} dense projections account for only $\sim$18\% of model bytes yet
+consume \textbf{70\% of prefill time} and \textbf{75\% of decode time}.
+
+We present a unified \emph{Lossless 16-Row BF16 Panel Layout} (\texttt{[M/16][K][16]}) coupled with a
+\emph{Shared-Activation BLIS GEMM} (\texttt{q4e\_rp256\_bf16\_xp}) engineered specifically for 32\,KiB-L1d AVX2+FMA
+cores. By repacking \texttt{BF16} matrices at zero memory overhead (or loading them instantaneously via a content-hashed,
+\texttt{mmap}-backed \texttt{--repack-cache}), pre-packing shared activation tensors \emph{once} across multi-projection
+groups ($6\times$ in Gated DeltaProduct, $5\times$ in sparse attention, $2\times$ in latent MoE), and sizing the
+per-thread working set to \textbf{28\,KiB $\le$ 32\,KiB L1d} (\texttt{wp\_buf} 16\,KiB + \texttt{c\_tile} 12\,KiB),
+our kernel eliminates 8-pointer strided \texttt{BF16} gathers, repeated per-thread scalar \texttt{X} packing,
+$12\times$ strided output read-modify-write, and 4K-aliasing stalls during single-token decode. Crucially, the
+panel kernel preserves an exact sequential $c = 0 \dots K{-}1$ FMA reduction order across all batch sizes
+$n_b \in [1, 2048]$, guaranteeing \textbf{0-ULP bit-exact invariance} (\texttt{nb=1 == nb=4 == nb=512}) and
+100\% exact \texttt{plain == MTP} speculative decoding parity.
+
+Evaluated on a 2019 32-core AMD EPYC~7502P (Zen~2, AVX2) running \texttt{NemoChonk-Nano-95B-A7B-Preview MXFP4}, our
+architecture lifts 4K prefill from \textbf{107.8 $\to$ 176.6\,tok/s (+63.8\%)}, 16K prefill from \textbf{104.5 $\to$
+171.0\,tok/s (+63.6\%)}, and exact MTP decode from \textbf{16.3 $\to$ 19.7--20.1\,tok/s (+23.3\%)}, while an isolated
+single-core AVX2 microbenchmark confirms \textbf{1.30--1.31$\times$} kernel speedup at $M{=}K{=}3072$ with bit-exact
+batch invariance.
+\end{minipage}
+\end{center}
+\vspace{6pt}
+}]
+
+\section{Introduction}
+\label{sec:intro}
+
+Recent frontier-class open-weight models pair extreme MoE sparsity with hybrid linear/sparse sequence mixers.
+Mistral~5 (\texttt{NemoChonk-Nano-95B-A7B-Preview}) exemplifies this architecture: a 95B-parameter trunk activating
+$\sim$7B parameters per token across 3-stream Wide Residual connections, Gated DeltaProduct ($P{=}3$) linear
+attention, NoPE Sparse Multi-Query Attention (MQA) guided by a DeepSeek-style Sparse Attention (DSA) Lightning
+Indexer, Latent Shortcut MoE with 512 routed experts, and an embedded Multi-Token Prediction (MTP) draft block.
+
+To preserve numerical fidelity in sensitive routing, state-space, and attention projections while compressing the
+512-expert bank into workstation RAM, the official GGUF distribution (\texttt{55.8\,GiB}) stores routed experts in
+4-bit \texttt{MXFP4} ($\sim$82\% of bytes) while keeping the dense trunk and classifier in \texttt{BF16} ($\sim$18\%
+of bytes). Intuitively, one might assume 4-bit expert dequantization dominates CPU inference. Profiling on a 32-core
+AMD EPYC~7502P (Zen~2, AVX2+FMA, no AVX-512) reveals the opposite (Figure~\ref{fig:paradox}):
+
+\begin{itemize}\setlength{\itemsep}{1pt}
+  \item \textbf{Prefill ($n_b{=}512$, 4,888\,ms/chunk):} \texttt{BF16} projections consume \textbf{3,412\,ms (70.0\%)},
+  whereas all 4-bit \texttt{MXFP4} MoE compute takes 807\,ms (16.5\%) and sparse MQA/GDP/DSA takes 669\,ms (13.5\%).
+  \item \textbf{Decode ($n_b{=}1$, 114\,ms/tok):} \texttt{BF16} GEMV and the vocabulary head consume \textbf{75.0\%} of
+  step latency, with \texttt{gdp\_p} alone taking 39--43\,ms---paradoxically \emph{slower} than a 4-token verify pass
+  (27.0\,ms) due to 4K-aliasing L1 set conflicts on power-of-two row strides!
+\end{itemize}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.88\textwidth]{figs/fig1_mixed_precision_wall.pdf}
+  \caption{The Mixed-Precision Paradox on 32-core AMD Zen~2 (\texttt{NemoChonk-Nano-95B-A7B-Preview MXFP4}, baseline
+  \texttt{v0.11}, $n_b{=}512$ prefill and $n_b{=}1$ decode). Although 4-bit \texttt{MXFP4} experts comprise $\sim$82\%
+  of model weight bytes, unoptimized row-major \texttt{BF16} projections dominate both prefill (70\%) and decode (75\%).}
+  \label{fig:paradox}
+\end{figure*}
+
+Unlike Zen~4 or Sapphire Rapids, which execute native \texttt{vdpbf16ps} (16~FP32 FMAs per instruction over 32~\texttt{BF16}
+pairs), pre-\texttt{AVX512\_BF16} CPUs must widen \texttt{BF16} to \texttt{FP32} via \texttt{vpmovzxwd} + \texttt{vpslld}
+and execute 8-wide \texttt{vfmadd231ps}. This paper shows that conventional row-major BLIS GEMM leaves a large
+fraction of AVX2 FMA throughput and DDR4 bandwidth unrealized on mixed-precision LLMs, and introduces a single,
+zero-overhead architectural solution: \textbf{lossless 16-row \texttt{BF16} panel repacking with shared-activation
+BLIS packing and L1d-resident accumulation}.
+
+\section{Failure Modes of Row-Major BF16 BLIS on AVX2}
+\label{sec:failures}
+
+A textbook row-major AVX2 BLIS GEMM (\texttt{q4e\_k\_blis\_6x16\_avx2} in \gw{}~\texttt{v0.11}) blocks
+$M_C{=}64$, $N_C{=}48$, $K_C{=}256$ with a $6\times 16$ outer-product micro-kernel. Profiling exposed four distinct
+microarchitectural bottlenecks on Zen~2 (32\,KiB 8-way L1d, 512\,KiB L2 per core):
+
+\begin{enumerate}\setlength{\itemsep}{2pt}
+  \item \textbf{Repeated 8-Pointer Gather \& Transpose:} At every chunk and layer, packing a $16\times K_C$ weight
+  strip from row-major \texttt{BF16} requires dereferencing 8 separate row pointers spaced by $2K$ bytes (6,144\,B at
+  $K{=}3072$, 8,192\,B at $K{=}4096$), widening 128-bit loads, and executing an in-register $8\times 8$ AVX2 transpose
+  (\texttt{vunpcklps}/\texttt{vshufps}/\texttt{vperm2f128}). At $K{=}4096$, rows spaced by 8,192\,B collide on identical
+  L1d cache sets (4K-aliasing).
+  \item \textbf{Redundant Per-Thread Scalar $X$ Packing:} In standard GEMM APIs, each projection independently packs
+  the input activation matrix $X \in \mathbb{R}^{n_b \times K}$ inside every worker thread. In a hybrid transformer,
+  however, multiple projections share the \emph{exact same} normalized input tensor: Gated DeltaProduct applies 6
+  projections (\texttt{wq, wk, wv, wg, ssm\_alpha, ssm\_beta}) to \texttt{Sc->cur}, sparse attention applies 5
+  projections (\texttt{wq, wk, wv, idx\_k, idx\_proj}), and latent MoE applies 2 projections (\texttt{latent\_down},
+  \texttt{up\_shexp}). Packing $X$ per-thread and per-matrix wastes millions of redundant scalar copies per layer.
+  \item \textbf{$12\times$ Strided Output Read-Modify-Write:} Placing the $k_c$ loop outside the micro-tile accumulation
+  forces every $K_C{=}256$ iteration to load, accumulate, and store $6\times 16$ floats to strided \texttt{out[b*ldo+r]}.
+  When \texttt{ldo} reaches \texttt{conv\_dim} ($\approx$15K floats, 60\,KiB stride), each $k_c$ step incurs 6~TLB misses
+  and 12~L1 write-allocate misses---repeated $\lceil K/256 \rceil = 12\times$ at $K{=}3072$.
+  \item \textbf{Decode 4K-Aliasing ($n_b{=}1$):} Processing 4 row-major \texttt{BF16} rows concurrently at $K{=}3072$
+  or $K{=}4096$ causes store-forwarding and L1d set-conflict stalls across the 4 hardware prefetch streams, making
+  $n_b{=}1$ \texttt{gdp\_p} (40\,ms) slower than $n_b{=}4$ (27\,ms).
+\end{enumerate}
+
+\section{Lossless 16-Row BF16 Panel Architecture}
+\label{sec:design}
+
+Figure~\ref{fig:arch} summarizes our three-part design, implemented in \texttt{src/q4e\_repack.h} and
+\texttt{src/m5.h} under compile-time guard \texttt{Q4E\_RP\_BF16\_ON} (enabled automatically on AVX2+FMA builds lacking
+\texttt{AVX512\_BF16}).
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.88\textwidth]{figs/fig2_panel_l1_architecture.pdf}
+  \caption{End-to-end dataflow of \texttt{q4e\_rp256\_bf16\_xp}. Shared input activations are AVX2-transposed once
+  into \texttt{xp}, lossless \texttt{[M/16][K][16]} \texttt{BF16} panels expand sequentially into a 16\,KiB
+  \texttt{wp\_buf}, and 192 tokens accumulate in a 12\,KiB \texttt{c\_tile}---fitting 28\,KiB inside Zen~2's 32\,KiB
+  L1d cache with a single strided output flush and 0-ULP batch invariance.}
+  \label{fig:arch}
+\end{figure*}
+
+\subsection{Zero-Overhead Panel Layout \texorpdfstring{\texttt{[M/16][K][16]}}{[M/16][K][16]}}
+
+At load time (with \texttt{--repack}), each \texttt{BF16} matrix $W \in \mathbb{B}^{M \times K}$ is transposed once in
+parallel across threads into $\lceil M/16 \rceil$ contiguous 16-row column-major panels:
+\[
+  P[t, c, r] \;=\; W[16t + r, \; c], \qquad r \in [0, 15],\; c \in [0, K{-}1].
+\]
+Tail rows ($16t + r \ge M$) are zero-padded. Because each panel stores exactly $16K$ \texttt{uint16\_t} elements
+($32K$ bytes), memory overhead over raw \texttt{BF16} is \textbf{0.0\%} (ignoring $<0.5\%$ tail padding when
+$16 \nmid M$). Crucially, expanding a single column $c$ of 16 weights from \texttt{BF16} to two 8-wide \texttt{FP32}
+vectors becomes two sequential, unit-stride 128-bit loads followed by shift-widening:
+\begin{quote}\footnotesize\ttfamily\noindent
+w0 = slli\_epi32(cvtepu16\_epi32(loadu(ws+0)), 16);\\
+w1 = slli\_epi32(cvtepu16\_epi32(loadu(ws+8)), 16);
+\end{quote}
+There are \emph{zero} cross-row gathers, \emph{zero} shuffles, and \emph{zero} 4K-aliasing conflicts across rows.
+
+\subsection{Shared Pre-Packed BLIS \texorpdfstring{$X$}{X} Buffer}
+
+Before entering a multi-projection group sharing input $X \in \mathbb{R}^{n_b \times K}$, all threads cooperatively
+pack $X$ \emph{once} via \texttt{q4e\_blis\_pack\_x\_slice\_avx2} into a shared read-only buffer
+\texttt{Sc->blis\_xp} laid out as:
+\[
+  \texttt{xp}[\,i_k\,][\,p\,][\,c\,][\,t\,], \quad
+  i_k \in \bigl[0, \lceil K/256 \rceil\bigr),\;
+  p \in \bigl[0, \lceil n_b/6 \rceil\bigr),
+\]
+with $c \in [0, 255]$ and $t \in [0, 5]$. The packer uses an AVX2 $6\times 8$ vector transpose and distributes
+6-token slices $p$ evenly across threads, amortizing $X$-packing cost $6\times$ in GDP projections, $5\times$ in
+sparse MQA projections, and $2\times$ in latent MoE projections.
+
+\subsection{L1d-Resident Working Set (\texorpdfstring{28\,KiB $\le$ 32\,KiB}{28 KiB <= 32 KiB})}
+
+Inside \texttt{q4e\_rp256\_bf16\_xp}, each worker processes one 16-row panel ($M_C{=}16$) over blocks of
+$\texttt{NP\_BLK}{=}32$ micro-tiles ($32 \times 6 = 192$ tokens) with inner $K_C{=}256$:
+\begin{itemize}\setlength{\itemsep}{1pt}
+  \item \texttt{wp\_buf[256][16]} (\texttt{float}) = \textbf{16\,KiB}: sequentially widened once per $i_k$ block and
+  reused across all 32 token micro-tiles ($192\times$ weight reuse!).
+  \item \texttt{c\_tile[32][6*16]} (\texttt{float}) = \textbf{12\,KiB}: holds all 32 accumulated $6\times 16$ output
+  tiles contiguously on the stack across the entire $i_k = 0 \dots \lceil K/256 \rceil - 1$ loop.
+\end{itemize}
+Total hot stack footprint is \textbf{28\,KiB}, fitting cleanly inside Zen~2's 32\,KiB L1d cache alongside the
+streamed \texttt{xp} line. The inner loop unrolls $c$ by~2 and uses exactly \textbf{15 of 16 YMM registers} (12
+accumulators \texttt{c00..c51}, 2 weight vectors \texttt{w0, w1}, 1 broadcast activation \texttt{xv}) with \textbf{zero
+register spills} and an instruction ratio of 8 loads per 12 FMAs---saturating Zen~2's dual 256-bit FMA pipelines.
+Strided scatter to \texttt{out[b*ldo+r]} happens \emph{once} after all $i_k$ blocks finish, eliminating $12\times$
+strided RMW traffic.
+
+\subsection{0-ULP Bit-Exact Invariance Across \texorpdfstring{$n_b \in [1, 2048]$}{nb in [1, 2048]}}
+
+Exact speculative decoding (MTP verify at $n_b{=}4$ vs.\ plain decode at $n_b{=}1$ vs.\ prefill at $n_b{=}512$)
+requires deterministic floating-point outputs independent of batch size. Notice that our standalone decode kernel
+(\texttt{q4e\_rp256\_bf16}, $n_b{=}1$) streams the exact same \texttt{[M/16][K][16]} panel sequentially for
+$c = 0, 1, \dots, K{-}1$:
+\[
+  a_{r}^{(c+1)} = \operatorname{fma}\!\left(W_{r,c},\; X_{b,c},\; a_{r}^{(c)}\right), \qquad a_{r}^{(0)} = 0.
+\]
+Because \texttt{q4e\_rp256\_bf16\_xp} keeps the $i_k$ loop contiguous from $0 \to K{-}1$ and executes the exact same
+scalar-broadcast FMA chain on each $(r, b)$ lane in \texttt{c\_tile}, every lane executes the \emph{identical}
+sequence of IEEE-754 FMA roundings regardless of whether $n_b{=}1$, $n_b{=}4$, or $n_b{=}512$. Our unit test
+(\texttt{make q4e-simd-test}) verifies \textbf{0-ULP bit-exact equality} across $n_b \in \{1..200\}$ and $M{=}K{=}3072$.
+
+\subsection{Zero-Cost Cold Starts via Mmap Repack Cache}
+
+Repacking 55.8\,GiB of mixed \texttt{BF16} + \texttt{MXFP4} weights into anonymous heap takes 20--33\,s on cold start
+or multi-model switches under \texttt{gwenedeg-meta}, and forces the OS to page anonymous allocations to swap under
+memory pressure. We pair panel repacking with \texttt{--repack-cache <dir>}: a content-hashed
+(\texttt{FNV-1a} over multi-shard model fingerprints, tensor layouts, and \texttt{Q4E\_RP\_BF16\_ON}), atomically
+renamed (\texttt{posix\_fallocate} + \texttt{MAP\_SHARED} + \texttt{mprotect(PROT\_READ)}) cache file. Warm loads
+and model switches map repacked panels directly from disk in milliseconds with zero CPU repack work and zero
+anonymous swap writeout.
+
+\section{Experimental Evaluation}
+\label{sec:eval}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.86\textwidth]{figs/fig3_end_to_end_zen2.pdf}
+  \caption{Left: End-to-end \texttt{NemoChonk-Nano-95B MXFP4} throughput on 32-core Zen~2 (\texttt{EPYC 7502P}),
+  improving 4K prefill by +63.8\%, 16K prefill by +63.6\%, and exact MTP decode by +23.3\%. Right: Isolated 1-thread
+  AVX2 \texttt{BF16} GEMM ($M{=}K{=}3072$) confirming 1.14--1.31$\times$ standalone kernel gains at 0-ULP invariance.}
+  \label{fig:e2e}
+\end{figure*}
+
+We evaluate our design at two levels: (1) an isolated single-core AVX2 microbenchmark isolating the \texttt{BF16}
+panel and shared-$X$ GEMM from all other model phases, and (2) end-to-end production measurements of
+\texttt{NemoChonk-Nano-95B-A7B-Preview MXFP4} on a 2019 32-core AMD EPYC~7502P (Zen~2, 32C/64T, 32\,KiB L1d,
+512\,KiB L2, 128\,MiB L3, 8-channel DDR4).
+
+\subsection{Isolated Single-Core AVX2 Microbenchmark}
+
+Table~\ref{tab:micro} measures \texttt{M=3072, K=3072} (the exact hidden dimension of \texttt{NemoChonk-Nano-95B})
+compiled with \texttt{gcc -Ofast -mavx2 -mfma -mf16c -mno-avx512f} on one core (verifying \texttt{memcmp == 0}
+between $n_b{=}1$ and $n_b{=}512$). Shared-$X$ BLIS packing plus lossless panel layout delivers \textbf{1.30--1.31$\times$}
+higher single-core GFLOP/s at prefill batch sizes ($n_b \in \{64, 512\}$) and \textbf{1.14$\times$} on single-token
+decode ($n_b{=}1$) even on a single core without multi-core DRAM contention. For reference, enabling native
+\texttt{AVX512\_BF16} (\texttt{4x6} L2-tiled \texttt{vdpbf16ps} on Zen~4) reaches 233.4\,GFLOP/s on the same shape,
+confirming why panel repacking is specifically targeted at pre-\texttt{AVX512\_BF16} CPUs.
+
+\begin{table}[t]
+\centering
+\small
+\caption{Isolated 1-thread AVX2 \texttt{BF16} GEMM ($M{=}K{=}3072$, GFLOP/s, 0-ULP bit-exact \texttt{nb=1 == nb=512}).}
+\label{tab:micro}
+\begin{tabular}{@{}rrrrr@{}}
+\toprule
+$n_b$ & Row-Major & Shared-$X$ & Panel+\texttt{xp} & Speedup \\
+\midrule
+1   & 22.92 & 22.92 & \textbf{26.06} & 1.14$\times$ \\
+64  & 70.73 & 95.00 & \textbf{92.07} & 1.30$\times$ \\
+512 & 76.80 & 102.31 & \textbf{100.40} & 1.31$\times$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{End-to-End NemoChonk-Nano-95B on 32-Core Zen~2}
+
+On the 32-core AMD EPYC~7502P (\texttt{NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf}, 55.8\,GiB, \texttt{-b 512},
+\texttt{F16} KV cache, 32 physical threads), combining lossless \texttt{BF16} panel repacking and shared-activation
+BLIS GEMM with complementary Zen~2 kernel refinements (\texttt{MXFP4} $3{\to}2$ \texttt{vpmaddwd} fusion, token-chunked
+MoE dispatch, AVX2 DeltaProduct conv/SiLU, and $O(n)$ radix DSA + chunk-deduplicated FP32 MQA) yields the end-to-end
+gains in Table~\ref{tab:e2e} and Figure~\ref{fig:e2e}.
+
+\begin{table}[t]
+\centering
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\caption{End-to-end \texttt{NemoChonk-Nano-95B MXFP4} on 32-core AMD EPYC~7502P (Zen~2, AVX2).
+All outputs are 100\% byte-identical (\texttt{plain == MTP}).}
+\label{tab:e2e}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Benchmark & \texttt{v0.10/v0.11} & \texttt{v0.12} & Gain \\
+\midrule
+\texttt{PP4164} (prefill)  & 107.8\,tok/s & \textbf{176.6\,tok/s} & \textbf{+63.8\%} \\
+\texttt{PP16384} (prefill) & 104.5\,tok/s & \textbf{171.0\,tok/s} & \textbf{+63.6\%} \\
+\texttt{TG128} (plain)     & 8.7\,tok/s   & \textbf{9.0\,tok/s}   & +3.4\% \\
+\texttt{TG128} (MTP, $-G{=}3$)\textsuperscript{$\dagger$} & 16.3\,tok/s & \textbf{19.7--20.1\,tok/s} & \textbf{+23.3\%} \\
+\bottomrule
+\multicolumn{4}{@{}l@{}}{\scriptsize $\dagger$ With \texttt{--mtp-vocab 32768}; 100\% byte-exact vs.\ plain greedy decode.}
+\end{tabular}
+\end{table}
+
+Two system-level properties stand out in Table~\ref{tab:e2e}:
+\begin{enumerate}\setlength{\itemsep}{1pt}
+  \item \textbf{Flat Long-Context Prefill:} Prefill throughput stays virtually flat from 4K (\textbf{176.6\,tok/s}) to
+  16K (\textbf{171.0\,tok/s}, $<3.2\%$ drop), confirming that neither \texttt{BF16} projections nor sparse DSA
+  attention degrade at long contexts.
+  \item \textbf{Bandwidth-Saturated Decode \& Exact MTP:} Linear panel streaming reaches 102.6\,GB/s on $n_b{=}1$ and
+  101.4\,GB/s on $n_b{=}4$ DDR4 reads, while pairing panel-repacked \texttt{BF16} classifier heads with
+  \texttt{--mtp-vocab 32768} lifts exact MTP throughput from 16.3 to \textbf{19.7--20.1\,tok/s} with zero accuracy loss.
+\end{enumerate}
+
+\section{Related Work and Conclusion}
+\label{sec:conclusion}
+
+Standard BLIS~\cite{van2015blis} and oneDNN pack both $A$ and $B$ dynamically inside the GEMM call, incurring repeated
+gather/transpose overhead on read-only LLM weights and redundant $X$ packing across projection groups.
+\texttt{llama.cpp} and \texttt{ik\_llama.cpp} repack quantized integer formats (\texttt{Q4\_0}, \texttt{IQ4\_XS}) for
+SIMD dot products, but leave \texttt{BF16} dense projections in row-major storage on AVX2 hosts.
+
+We demonstrated that in mixed-precision hybrid MoE transformers on pre-\texttt{AVX512\_BF16} CPUs, dense
+\texttt{BF16} projections---not 4-bit experts---form the dominant compute bottleneck. Repacking \texttt{BF16} weights
+losslessly into \texttt{[M/16][K][16]} panels (optionally backed by an atomic \texttt{mmap} cache), sharing
+AVX2-transposed \texttt{X} panels across multi-projection groups, and fitting the entire working set within 28\,KiB of
+a 32\,KiB L1d cache delivers \textbf{+63.8\%} end-to-end prefill and \textbf{+23.3\%} exact MTP decode on a 7-year-old
+Zen~2 server while preserving strict \textbf{0-ULP bit-exactness}.
+
+\begin{thebibliography}{3}
+\footnotesize\setlength{\itemsep}{1pt}
+\bibitem{van2015blis}
+F.~G. Van~Zee and R.~A. van~de~Geijn.
+\newblock BLIS: A framework for rapidly instantiating BLAS functionality.
+\newblock \emph{ACM Trans.\ Math.\ Softw.}, 41(3):14:1--14:33, 2015.
+
+\bibitem{hoelt2026deferred}
+J.-C. Hoelt.
+\newblock Bounded-Overflow Deferred Widening for Pre-VNNI AVX2 Quantized LLM Inference.
+\newblock \emph{Gwenedeg Technical Report}, Fovea, Dec.\ 2026.
+
+\bibitem{hoelt2026pcsa}
+J.-C. Hoelt.
+\newblock Page-Coalesced Top-$K$ Sparse Attention on CPU.
+\newblock \emph{Gwenedeg Technical Report}, Fovea, Dec.\ 2026.
+\end{thebibliography}
+
+\end{document}

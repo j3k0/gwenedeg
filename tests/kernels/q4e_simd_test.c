@@ -275,7 +275,13 @@ int main(void) {
     };
     const int n_rp = (int)(sizeof(rp_types) / sizeof(rp_types[0]));
     const int rp_rows = 20;
-    printf("Testing %d repacked VNNI-tiled types on %s (nrows=%d, k=%d)...\n", n_rp, backend, rp_rows, k);
+    const int rp_nbs[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 70 };
+    const int n_rp_nbs = (int)(sizeof(rp_nbs) / sizeof(rp_nbs[0]));
+    float *x_rp = malloc(70 * (size_t)k * sizeof(float));
+    memcpy(x_rp, x, 12 * (size_t)k * sizeof(float));
+    for (int i = 12 * k; i < 70 * k; i++)
+        x_rp[i] = ((float)(int)(rng_u32() % 2001) - 1000.0f) * 0.001f;
+    printf("Testing %d repacked VNNI-tiled types on %s (nrows=%d, k=%d, nb=1..70)...\n", n_rp, backend, rp_rows, k);
     for (int ti = 0; ti < n_rp; ti++) {
         int type = rp_types[ti].type;
         size_t rb = type_row_bytes(type, k);
@@ -288,28 +294,33 @@ int main(void) {
         float ref_w[20 * 512];
         for (int r = 0; r < rp_rows; r++) ref_dequant_row(type, w + (size_t)r * rb, k, ref_w + (size_t)r * k);
 
-        double worst_cos = 1.0, worst_rel = 0.0;
-        float out_nb1[20], out_nb12[12 * 20];
-        int det_ok = 1;
-        for (int ni = 0; ni < 4; ni++) {
-            int nb = nbs[ni];
-            float out_simd[12 * 20], out_ref[12 * 20];
+        // Compute single-token (nb=1) reference for all 70 rows to verify 0-ULP batch invariance across nb=1..70
+        float out_b1_all[70 * 20];
+        for (int b = 0; b < 70; b++) {
             Q4E_QINV();
-            int ok = q4e_rp_dispatch(type, kp, k, x, k, out_simd, rp_rows, nb, 0, rp_rows);
+            if (!q4e_rp_dispatch(type, kp, k, x_rp + (size_t)b * k, k, out_b1_all + (size_t)b * rp_rows, rp_rows, 1, 0, rp_rows)) {
+                printf("  FAIL %-10s nb=1 row=%d: q4e_rp_dispatch returned 0!\n", rp_types[ti].name, b);
+                fail++;
+            }
+        }
+
+        double worst_cos = 1.0, worst_rel = 0.0;
+        int det_ok = 1;
+        for (int ni = 0; ni < n_rp_nbs; ni++) {
+            int nb = rp_nbs[ni];
+            float out_simd[70 * 20], out_ref[70 * 20];
+            Q4E_QINV();
+            int ok = q4e_rp_dispatch(type, kp, k, x_rp, k, out_simd, rp_rows, nb, 0, rp_rows);
             if (!ok) {
                 printf("  FAIL %-10s nb=%d: q4e_rp_dispatch returned 0!\n", rp_types[ti].name, nb);
                 fail++;
                 continue;
             }
-            if (nb == 1) memcpy(out_nb1, out_simd, sizeof(out_nb1));
-            if (nb == 12) {
-                memcpy(out_nb12, out_simd, sizeof(out_nb12));
-                if (memcmp(out_nb1, out_nb12, sizeof(out_nb1)) != 0) det_ok = 0;
-            }
+            if (memcmp(out_b1_all, out_simd, (size_t)nb * rp_rows * sizeof(float)) != 0) det_ok = 0;
             for (int b = 0; b < nb; b++) {
                 for (int r = 0; r < rp_rows; r++) {
                     double s = 0.0;
-                    for (int c = 0; c < k; c++) s += (double)ref_w[(size_t)r * k + c] * (double)x[(size_t)b * k + c];
+                    for (int c = 0; c < k; c++) s += (double)ref_w[(size_t)r * k + c] * (double)x_rp[(size_t)b * k + c];
                     out_ref[(size_t)b * rp_rows + r] = (float)s;
                 }
             }
@@ -331,6 +342,7 @@ int main(void) {
         free(kp);
         free(w);
     }
+    free(x_rp);
 
     // Stress-test Q8_0/rp across multiple K-chunks (k=2048, ng=64 > G_BLK=32) and T-blocks (nb=1,2,3,5,35,64)
     {

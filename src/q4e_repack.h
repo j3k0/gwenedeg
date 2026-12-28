@@ -619,6 +619,33 @@ static inline __attribute__((always_inline)) void q4e_rp512_iq4_tile(
     const uint8_t *tile_base, int nsb, int nrows, const Q4eQxView *V, int t0, int bn,
     float *out_base, int ldo, __m512i lut, int32_t bias, const int NC) {
     const __m512i m0f = _mm512_set1_epi8(0x0f);
+    if (NC == 1) {
+        const int8_t *qx = V->qx + (size_t)t0 * V->qx_stride;
+        const float *sx = V->sx + (size_t)t0 * V->sx_stride;
+        const int32_t *s32 = V->sumx32 + (size_t)t0 * V->s32_stride;
+        __m512 val = _mm512_setzero_ps();
+        for (int s = 0; s < nsb; s++) {
+            const uint8_t *o = tile_base + (size_t)s * Q4E_RP_TILE_IQ4_XS;
+            __m512i I = _mm512_setzero_si512();
+            for (int g = 0; g < 8; g++) {
+                const uint8_t *gp = o + 192 + (size_t)g * 256;
+                int gg = (s << 3) + g;
+                __m512i p0 = _mm512_set1_epi32(-bias * s32[gg]), p1 = _mm512_setzero_si512();
+                const int8_t *xg = qx + (size_t)gg * 32;
+                for (int c = 0; c < 4; c++) {
+                    __m512i q = _mm512_load_si512((const void *)(gp + (size_t)c * 64));
+                    p0 = _mm512_dpbusd_epi32(p0, _mm512_shuffle_epi8(lut, _mm512_and_si512(q, m0f)), q4e_rp_bc4_512(xg + c * 8));
+                    p1 = _mm512_dpbusd_epi32(p1, _mm512_shuffle_epi8(lut, _mm512_and_si512(_mm512_srli_epi16(q, 4), m0f)), q4e_rp_bc4_512(xg + c * 8 + 4));
+                }
+                __m512i S = _mm512_cvtepi8_epi32(_mm_loadu_si128((const __m128i *)(o + 64 + (size_t)g * 16)));
+                I = _mm512_add_epi32(I, _mm512_mullo_epi32(_mm512_add_epi32(p0, p1), S));
+            }
+            __m512 D = _mm512_load_ps((const float *)o);
+            val = _mm512_fmadd_ps(_mm512_cvtepi32_ps(I), _mm512_mul_ps(D, _mm512_set1_ps(sx[s])), val);
+        }
+        q4e_rp_store16_512(out_base + (size_t)t0 * ldo, val, nrows);
+        return;
+    }
     const int8_t *qxp[8];
     const float *sxp[8];
     const int32_t *sum32p[8];
@@ -701,21 +728,25 @@ static void q4e_rp512_iq4_qx(const uint8_t *kp, int k, const Q4eQxView *V, float
     }
     const int nsb = k >> 8;
     const size_t tb = (size_t)nsb * Q4E_RP_TILE_IQ4_XS;
-    for (int r = i0; r < i1; r += 16) {
-        int nrows = i1 - r < 16 ? i1 - r : 16;
-        const uint8_t *tile = kp + (size_t)(r >> 4) * tb;
-        float *ob = out + r;
-        int t0 = 0;
-        for (; t0 + 7 < nb; t0 += 8)
-            q4e_rp512_iq4_tile(tile, nsb, nrows, V, t0, 8, ob, ldo, lut, bias, 8);
-        int rem = nb - t0;
-        if (rem >= 4) {
-            q4e_rp512_iq4_tile(tile, nsb, nrows, V, t0, 4, ob, ldo, lut, bias, 4);
-            t0 += 4; rem -= 4;
+    const size_t wbytes = (size_t)((i1 - i0 + 15) >> 4) * tb;
+    const int TB = (nb > 64 && wbytes <= 262144) ? 64 : (nb >= 768 ? 512 : nb);
+    for (int b0 = 0; b0 < nb; b0 += TB) {
+        int b1 = b0 + TB < nb ? b0 + TB : nb;
+        for (int r = i0; r < i1; r += 16) {
+            int nrows = i1 - r < 16 ? i1 - r : 16;
+            const uint8_t *tile = kp + (size_t)(r >> 4) * tb;
+            float *ob = out + r;
+            int t0 = b0;
+            for (; t0 + 4 < b1; t0 += 8) {
+                int bn = b1 - t0 < 8 ? b1 - t0 : 8;
+                q4e_rp512_iq4_tile(tile, nsb, nrows, V, t0, bn, ob, ldo, lut, bias, 8);
+            }
+            int rem = b1 - t0;
+            if (rem == 1) q4e_rp512_iq4_tile(tile, nsb, nrows, V, t0, 1, ob, ldo, lut, bias, 1);
+            else if (rem == 2) q4e_rp512_iq4_tile(tile, nsb, nrows, V, t0, 2, ob, ldo, lut, bias, 2);
+            else if (rem == 3) q4e_rp512_iq4_tile(tile, nsb, nrows, V, t0, 3, ob, ldo, lut, bias, 3);
+            else if (rem == 4) q4e_rp512_iq4_tile(tile, nsb, nrows, V, t0, 4, ob, ldo, lut, bias, 4);
         }
-        if (rem == 1) q4e_rp512_iq4_tile(tile, nsb, nrows, V, t0, 1, ob, ldo, lut, bias, 1);
-        else if (rem == 2) q4e_rp512_iq4_tile(tile, nsb, nrows, V, t0, 2, ob, ldo, lut, bias, 2);
-        else if (rem == 3) q4e_rp512_iq4_tile(tile, nsb, nrows, V, t0, 3, ob, ldo, lut, bias, 3);
     }
 }
 
@@ -792,21 +823,25 @@ static void q4e_rp512_iq16_qx(const uint8_t *kp, int k, const Q4eQxView *V, floa
     int32_t bias = is_iq1m ? 9 : 43;
     const int nsb = k >> 8;
     const size_t tb = (size_t)nsb * Q4E_RP_TILE_IQ16;
-    for (int r = i0; r < i1; r += 16) {
-        int nrows = i1 - r < 16 ? i1 - r : 16;
-        const uint8_t *tile = kp + (size_t)(r >> 4) * tb;
-        float *ob = out + r;
-        int t0 = 0;
-        for (; t0 + 7 < nb; t0 += 8)
-            q4e_rp512_iq16_tile(tile, nsb, nrows, V, t0, 8, ob, ldo, lut, bias, 8);
-        int rem = nb - t0;
-        if (rem >= 4) {
-            q4e_rp512_iq16_tile(tile, nsb, nrows, V, t0, 4, ob, ldo, lut, bias, 4);
-            t0 += 4; rem -= 4;
+    const size_t wbytes = (size_t)((i1 - i0 + 15) >> 4) * tb;
+    const int TB = (nb > 64 && wbytes <= 262144) ? 64 : (nb >= 768 ? 512 : nb);
+    for (int b0 = 0; b0 < nb; b0 += TB) {
+        int b1 = b0 + TB < nb ? b0 + TB : nb;
+        for (int r = i0; r < i1; r += 16) {
+            int nrows = i1 - r < 16 ? i1 - r : 16;
+            const uint8_t *tile = kp + (size_t)(r >> 4) * tb;
+            float *ob = out + r;
+            int t0 = b0;
+            for (; t0 + 4 < b1; t0 += 8) {
+                int bn = b1 - t0 < 8 ? b1 - t0 : 8;
+                q4e_rp512_iq16_tile(tile, nsb, nrows, V, t0, bn, ob, ldo, lut, bias, 8);
+            }
+            int rem = b1 - t0;
+            if (rem == 1) q4e_rp512_iq16_tile(tile, nsb, nrows, V, t0, 1, ob, ldo, lut, bias, 1);
+            else if (rem == 2) q4e_rp512_iq16_tile(tile, nsb, nrows, V, t0, 2, ob, ldo, lut, bias, 2);
+            else if (rem == 3) q4e_rp512_iq16_tile(tile, nsb, nrows, V, t0, 3, ob, ldo, lut, bias, 3);
+            else if (rem == 4) q4e_rp512_iq16_tile(tile, nsb, nrows, V, t0, 4, ob, ldo, lut, bias, 4);
         }
-        if (rem == 1) q4e_rp512_iq16_tile(tile, nsb, nrows, V, t0, 1, ob, ldo, lut, bias, 1);
-        else if (rem == 2) q4e_rp512_iq16_tile(tile, nsb, nrows, V, t0, 2, ob, ldo, lut, bias, 2);
-        else if (rem == 3) q4e_rp512_iq16_tile(tile, nsb, nrows, V, t0, 3, ob, ldo, lut, bias, 3);
     }
 }
 
@@ -815,6 +850,36 @@ static inline __attribute__((always_inline)) void q4e_rp512_q4k_tile(
     const uint8_t *tile_base, int nsb, int nrows, const Q4eQxView *V, int t0, int bn,
     float *out_base, int ldo, const int NC) {
     const __m512i m0f = _mm512_set1_epi8(0x0f);
+    if (NC == 1) {
+        const int8_t *qx = V->qx + (size_t)t0 * V->qx_stride;
+        const float *sx = V->sx + (size_t)t0 * V->sx_stride;
+        const int32_t *s32 = V->sumx32 + (size_t)t0 * V->s32_stride;
+        __m512 val = _mm512_setzero_ps();
+        for (int s = 0; s < nsb; s++) {
+            const uint8_t *o = tile_base + (size_t)s * Q4E_RP_TILE_Q4_K;
+            __m512i I = _mm512_setzero_si512(), M = _mm512_setzero_si512();
+            for (int g = 0; g < 8; g++) {
+                const uint8_t *gp = o + 384 + (size_t)g * 256;
+                int gg = (s << 3) + g;
+                __m512i p0 = _mm512_setzero_si512(), p1 = _mm512_setzero_si512();
+                const int8_t *xg = qx + (size_t)gg * 32;
+                for (int c = 0; c < 4; c++) {
+                    __m512i q = _mm512_load_si512((const void *)(gp + (size_t)c * 64));
+                    p0 = _mm512_dpbusd_epi32(p0, _mm512_and_si512(q, m0f), q4e_rp_bc4_512(xg + c * 8));
+                    p1 = _mm512_dpbusd_epi32(p1, _mm512_and_si512(_mm512_srli_epi16(q, 4), m0f), q4e_rp_bc4_512(xg + c * 8 + 4));
+                }
+                __m512i S = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(o + 128 + (size_t)g * 16)));
+                __m512i Mn = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(o + 256 + (size_t)g * 16)));
+                I = _mm512_add_epi32(I, _mm512_mullo_epi32(_mm512_add_epi32(p0, p1), S));
+                M = _mm512_add_epi32(M, _mm512_mullo_epi32(Mn, _mm512_set1_epi32(s32[gg])));
+            }
+            __m512 xsv = _mm512_set1_ps(sx[s]);
+            val = _mm512_fmadd_ps(_mm512_cvtepi32_ps(I), _mm512_mul_ps(_mm512_load_ps((const float *)o), xsv), val);
+            val = _mm512_fnmadd_ps(_mm512_cvtepi32_ps(M), _mm512_mul_ps(_mm512_load_ps((const float *)(o + 64)), xsv), val);
+        }
+        q4e_rp_store16_512(out_base + (size_t)t0 * ldo, val, nrows);
+        return;
+    }
     const int8_t *qxp[8];
     const float *sxp[8];
     const int32_t *sum32p[8];
@@ -888,30 +953,70 @@ static void q4e_rp512_q4k_qx(const uint8_t *kp, int k, const Q4eQxView *V, float
                              int nb, int i0, int i1) {
     const int nsb = k >> 8;
     const size_t tb = (size_t)nsb * Q4E_RP_TILE_Q4_K;
-    for (int r = i0; r < i1; r += 16) {
-        int nrows = i1 - r < 16 ? i1 - r : 16;
-        const uint8_t *tile = kp + (size_t)(r >> 4) * tb;
-        float *ob = out + r;
-        int t0 = 0;
-        for (; t0 + 7 < nb; t0 += 8)
-            q4e_rp512_q4k_tile(tile, nsb, nrows, V, t0, 8, ob, ldo, 8);
-        int rem = nb - t0;
-        if (rem >= 4) {
-            q4e_rp512_q4k_tile(tile, nsb, nrows, V, t0, 4, ob, ldo, 4);
-            t0 += 4; rem -= 4;
+    const size_t wbytes = (size_t)((i1 - i0 + 15) >> 4) * tb;
+    const int TB = (nb > 64 && wbytes <= 262144) ? 64 : (nb >= 768 ? 512 : nb);
+    for (int b0 = 0; b0 < nb; b0 += TB) {
+        int b1 = b0 + TB < nb ? b0 + TB : nb;
+        for (int r = i0; r < i1; r += 16) {
+            int nrows = i1 - r < 16 ? i1 - r : 16;
+            const uint8_t *tile = kp + (size_t)(r >> 4) * tb;
+            float *ob = out + r;
+            int t0 = b0;
+            for (; t0 + 4 < b1; t0 += 8) {
+                int bn = b1 - t0 < 8 ? b1 - t0 : 8;
+                q4e_rp512_q4k_tile(tile, nsb, nrows, V, t0, bn, ob, ldo, 8);
+            }
+            int rem = b1 - t0;
+            if (rem == 1) q4e_rp512_q4k_tile(tile, nsb, nrows, V, t0, 1, ob, ldo, 1);
+            else if (rem == 2) q4e_rp512_q4k_tile(tile, nsb, nrows, V, t0, 2, ob, ldo, 2);
+            else if (rem == 3) q4e_rp512_q4k_tile(tile, nsb, nrows, V, t0, 3, ob, ldo, 3);
+            else if (rem == 4) q4e_rp512_q4k_tile(tile, nsb, nrows, V, t0, 4, ob, ldo, 4);
         }
-        if (rem == 1) q4e_rp512_q4k_tile(tile, nsb, nrows, V, t0, 1, ob, ldo, 1);
-        else if (rem == 2) q4e_rp512_q4k_tile(tile, nsb, nrows, V, t0, 2, ob, ldo, 2);
-        else if (rem == 3) q4e_rp512_q4k_tile(tile, nsb, nrows, V, t0, 3, ob, ldo, 3);
     }
 }
 
-// ---- AVX-512 VNNI: Q5_K (2944B 16x256 tile, 16 x NC register-blocked, mask-add high bit!)
+// ---- AVX-512 VNNI: Q5_K (2944B 16x256 tile, 16 x NC register-blocked, vpmovm2b high bit!)
 static inline __attribute__((always_inline)) void q4e_rp512_q5k_tile(
     const uint8_t *tile_base, int nsb, int nrows, const Q4eQxView *V, int t0, int bn,
     float *out_base, int ldo, const int NC) {
     const __m512i m0f = _mm512_set1_epi8(0x0f);
     const __m512i b16 = _mm512_set1_epi8(16);
+    if (NC == 1) {
+        const int8_t *qx = V->qx + (size_t)t0 * V->qx_stride;
+        const float *sx = V->sx + (size_t)t0 * V->sx_stride;
+        const int32_t *s32 = V->sumx32 + (size_t)t0 * V->s32_stride;
+        __m512 val = _mm512_setzero_ps();
+        for (int s = 0; s < nsb; s++) {
+            const uint8_t *o = tile_base + (size_t)s * Q4E_RP_TILE_Q5_K;
+            const uint64_t *qhp = (const uint64_t *)(o + 2432);
+            __m512i I = _mm512_setzero_si512(), M = _mm512_setzero_si512();
+            for (int g = 0; g < 8; g++) {
+                const uint8_t *gp = o + 384 + (size_t)g * 256;
+                const uint64_t *qhg = qhp + (size_t)g * 8;
+                int gg = (s << 3) + g;
+                __m512i p0 = _mm512_setzero_si512(), p1 = _mm512_setzero_si512();
+                const int8_t *xg = qx + (size_t)gg * 32;
+                for (int c = 0; c < 4; c++) {
+                    __m512i q = _mm512_load_si512((const void *)(gp + (size_t)c * 64));
+                    __m512i lo = _mm512_and_si512(q, m0f);
+                    __m512i hi = _mm512_and_si512(_mm512_srli_epi16(q, 4), m0f);
+                    __m512i w0 = _mm512_or_si512(lo, _mm512_and_si512(_mm512_movm_epi8((__mmask64)qhg[2 * c]),     b16));
+                    __m512i w1 = _mm512_or_si512(hi, _mm512_and_si512(_mm512_movm_epi8((__mmask64)qhg[2 * c + 1]), b16));
+                    p0 = _mm512_dpbusd_epi32(p0, w0, q4e_rp_bc4_512(xg + c * 8));
+                    p1 = _mm512_dpbusd_epi32(p1, w1, q4e_rp_bc4_512(xg + c * 8 + 4));
+                }
+                __m512i S = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(o + 128 + (size_t)g * 16)));
+                __m512i Mn = _mm512_cvtepu8_epi32(_mm_loadu_si128((const __m128i *)(o + 256 + (size_t)g * 16)));
+                I = _mm512_add_epi32(I, _mm512_mullo_epi32(_mm512_add_epi32(p0, p1), S));
+                M = _mm512_add_epi32(M, _mm512_mullo_epi32(Mn, _mm512_set1_epi32(s32[gg])));
+            }
+            __m512 xsv = _mm512_set1_ps(sx[s]);
+            val = _mm512_fmadd_ps(_mm512_cvtepi32_ps(I), _mm512_mul_ps(_mm512_load_ps((const float *)o), xsv), val);
+            val = _mm512_fnmadd_ps(_mm512_cvtepi32_ps(M), _mm512_mul_ps(_mm512_load_ps((const float *)(o + 64)), xsv), val);
+        }
+        q4e_rp_store16_512(out_base + (size_t)t0 * ldo, val, nrows);
+        return;
+    }
     const int8_t *qxp[8];
     const float *sxp[8];
     const int32_t *sum32p[8];
@@ -989,8 +1094,9 @@ static void q4e_rp512_q5k_qx(const uint8_t *kp, int k, const Q4eQxView *V, float
                              int nb, int i0, int i1) {
     const int nsb = k >> 8;
     const size_t tb = (size_t)nsb * Q4E_RP_TILE_Q5_K;
-    // L2-tile tokens (TB=512 -> ~1 MiB activations stay hot across many weight tiles on large prefill!)
-    const int TB = (nb >= 768 && (i1 - i0) >= 256) ? 512 : nb;
+    // L2-tile tokens: TB=64 when weight slice fits in L2 (MoE), TB=512 for large dense projections!
+    const size_t wbytes = (size_t)((i1 - i0 + 15) >> 4) * tb;
+    const int TB = (nb > 64 && wbytes <= 262144) ? 64 : ((nb >= 768 && (i1 - i0) >= 256) ? 512 : nb);
     for (int b0 = 0; b0 < nb; b0 += TB) {
         int b1 = b0 + TB < nb ? b0 + TB : nb;
         for (int r = i0; r < i1; r += 16) {
@@ -998,16 +1104,15 @@ static void q4e_rp512_q5k_qx(const uint8_t *kp, int k, const Q4eQxView *V, float
             const uint8_t *tile = kp + (size_t)(r >> 4) * tb;
             float *ob = out + r;
             int t0 = b0;
-            for (; t0 + 7 < b1; t0 += 8)
-                q4e_rp512_q5k_tile(tile, nsb, nrows, V, t0, 8, ob, ldo, 8);
-            int rem = b1 - t0;
-            if (rem >= 4) {
-                q4e_rp512_q5k_tile(tile, nsb, nrows, V, t0, 4, ob, ldo, 4);
-                t0 += 4; rem -= 4;
+            for (; t0 + 4 < b1; t0 += 8) {
+                int bn = b1 - t0 < 8 ? b1 - t0 : 8;
+                q4e_rp512_q5k_tile(tile, nsb, nrows, V, t0, bn, ob, ldo, 8);
             }
+            int rem = b1 - t0;
             if (rem == 1) q4e_rp512_q5k_tile(tile, nsb, nrows, V, t0, 1, ob, ldo, 1);
             else if (rem == 2) q4e_rp512_q5k_tile(tile, nsb, nrows, V, t0, 2, ob, ldo, 2);
             else if (rem == 3) q4e_rp512_q5k_tile(tile, nsb, nrows, V, t0, 3, ob, ldo, 3);
+            else if (rem == 4) q4e_rp512_q5k_tile(tile, nsb, nrows, V, t0, 4, ob, ldo, 4);
         }
     }
 }
@@ -1095,21 +1200,25 @@ static void q4e_rp512_q6k_qx(const uint8_t *kp, int k, const Q4eQxView *V, float
                              int nb, int i0, int i1) {
     const int nsb = k >> 8;
     const size_t tb = (size_t)nsb * Q4E_RP_TILE_Q6_K;
-    for (int r = i0; r < i1; r += 16) {
-        int nrows = i1 - r < 16 ? i1 - r : 16;
-        const uint8_t *tile = kp + (size_t)(r >> 4) * tb;
-        float *ob = out + r;
-        int t0 = 0;
-        for (; t0 + 7 < nb; t0 += 8)
-            q4e_rp512_q6k_tile(tile, nsb, nrows, V, t0, 8, ob, ldo, 8);
-        int rem = nb - t0;
-        if (rem >= 4) {
-            q4e_rp512_q6k_tile(tile, nsb, nrows, V, t0, 4, ob, ldo, 4);
-            t0 += 4; rem -= 4;
+    const size_t wbytes = (size_t)((i1 - i0 + 15) >> 4) * tb;
+    const int TB = (nb > 64 && wbytes <= 262144) ? 64 : (nb >= 768 ? 512 : nb);
+    for (int b0 = 0; b0 < nb; b0 += TB) {
+        int b1 = b0 + TB < nb ? b0 + TB : nb;
+        for (int r = i0; r < i1; r += 16) {
+            int nrows = i1 - r < 16 ? i1 - r : 16;
+            const uint8_t *tile = kp + (size_t)(r >> 4) * tb;
+            float *ob = out + r;
+            int t0 = b0;
+            for (; t0 + 4 < b1; t0 += 8) {
+                int bn = b1 - t0 < 8 ? b1 - t0 : 8;
+                q4e_rp512_q6k_tile(tile, nsb, nrows, V, t0, bn, ob, ldo, 8);
+            }
+            int rem = b1 - t0;
+            if (rem == 1) q4e_rp512_q6k_tile(tile, nsb, nrows, V, t0, 1, ob, ldo, 1);
+            else if (rem == 2) q4e_rp512_q6k_tile(tile, nsb, nrows, V, t0, 2, ob, ldo, 2);
+            else if (rem == 3) q4e_rp512_q6k_tile(tile, nsb, nrows, V, t0, 3, ob, ldo, 3);
+            else if (rem == 4) q4e_rp512_q6k_tile(tile, nsb, nrows, V, t0, 4, ob, ldo, 4);
         }
-        if (rem == 1) q4e_rp512_q6k_tile(tile, nsb, nrows, V, t0, 1, ob, ldo, 1);
-        else if (rem == 2) q4e_rp512_q6k_tile(tile, nsb, nrows, V, t0, 2, ob, ldo, 2);
-        else if (rem == 3) q4e_rp512_q6k_tile(tile, nsb, nrows, V, t0, 3, ob, ldo, 3);
     }
 }
 
@@ -1117,6 +1226,26 @@ static void q4e_rp512_q6k_qx(const uint8_t *kp, int k, const Q4eQxView *V, float
 static inline __attribute__((always_inline)) void q4e_rp512_q8_0_tile(
     const uint8_t *tile_base, int ng, int nrows, const Q4eQxView *V, int t0, int bn,
     float *out_base, int ldo, const int NC) {
+    if (NC == 1) {
+        const int8_t *qx = V->qx + (size_t)t0 * V->qx_stride;
+        const float *sx = V->sx + (size_t)t0 * V->sx_stride;
+        const int32_t *s32 = V->sumx32 + (size_t)t0 * V->s32_stride;
+        __m512 val = _mm512_setzero_ps();
+        for (int g = 0; g < ng; g++) {
+            const uint8_t *o = tile_base + (size_t)g * Q4E_RP_TILE_Q8_0;
+            const uint8_t *wup = o + 64;
+            __m512i p0 = _mm512_set1_epi32(-128 * s32[g]), p1 = _mm512_setzero_si512();
+            const int8_t *xg = qx + (size_t)g * 32;
+            for (int c = 0; c < 8; c += 2) {
+                p0 = _mm512_dpbusd_epi32(p0, _mm512_load_si512((const void *)(wup + (size_t)c * 64)), q4e_rp_bc4_512(xg + c * 4));
+                p1 = _mm512_dpbusd_epi32(p1, _mm512_load_si512((const void *)(wup + (size_t)(c + 1) * 64)), q4e_rp_bc4_512(xg + c * 4 + 4));
+            }
+            val = _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_add_epi32(p0, p1)),
+                                  _mm512_mul_ps(_mm512_load_ps((const float *)o), _mm512_set1_ps(sx[g])), val);
+        }
+        q4e_rp_store16_512(out_base + (size_t)t0 * ldo, val, nrows);
+        return;
+    }
     const int8_t *qxp[12];
     const float *sxp[12];
     const int32_t *sum32p[12];
@@ -1200,16 +1329,15 @@ static int q4e_rp512_q8_0_kslice(const uint8_t *kp, int k, int tile_idx, int g0,
         int tbn = nb - tb0 < 32 ? nb - tb0 : 32;
         memset(acc, 0, (size_t)tbn * 16 * sizeof(float));
         int to = 0;
-        for (; to + 8 <= tbn; to += 8)
-            q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, 8, acc, to, 8);
-        int rem = tbn - to;
-        if (rem >= 4) {
-            q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, 4, acc, to, 4);
-            to += 4; rem -= 4;
+        for (; to + 4 < tbn; to += 8) {
+            int bn = tbn - to < 8 ? tbn - to : 8;
+            q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, bn, acc, to, 8);
         }
+        int rem = tbn - to;
         if (rem == 1) q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, 1, acc, to, 1);
         else if (rem == 2) q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, 2, acc, to, 2);
         else if (rem == 3) q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, 3, acc, to, 3);
+        else if (rem == 4) q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, 4, acc, to, 4);
         for (int t = 0; t < tbn; t++)
             memcpy(out + (size_t)(tb0 + t) * ldo, acc[t], (size_t)nrows * sizeof(float));
     }
@@ -1226,16 +1354,15 @@ static void q4e_rp512_q8_0_qx(const uint8_t *kp, int k, const Q4eQxView *V, floa
             const uint8_t *tile = kp + (size_t)(r >> 4) * tb;
             float *ob = out + r;
             int t0 = 0;
-            for (; t0 + 7 < nb; t0 += 8)
-                q4e_rp512_q8_0_tile(tile, ng, nrows, V, t0, 8, ob, ldo, 8);
-            int rem = nb - t0;
-            if (rem >= 4) {
-                q4e_rp512_q8_0_tile(tile, ng, nrows, V, t0, 4, ob, ldo, 4);
-                t0 += 4; rem -= 4;
+            for (; t0 + 4 < nb; t0 += 8) {
+                int bn = nb - t0 < 8 ? nb - t0 : 8;
+                q4e_rp512_q8_0_tile(tile, ng, nrows, V, t0, bn, ob, ldo, 8);
             }
+            int rem = nb - t0;
             if (rem == 1) q4e_rp512_q8_0_tile(tile, ng, nrows, V, t0, 1, ob, ldo, 1);
             else if (rem == 2) q4e_rp512_q8_0_tile(tile, ng, nrows, V, t0, 2, ob, ldo, 2);
             else if (rem == 3) q4e_rp512_q8_0_tile(tile, ng, nrows, V, t0, 3, ob, ldo, 3);
+            else if (rem == 4) q4e_rp512_q8_0_tile(tile, ng, nrows, V, t0, 4, ob, ldo, 4);
         }
         return;
     }
@@ -1253,16 +1380,15 @@ static void q4e_rp512_q8_0_qx(const uint8_t *kp, int k, const Q4eQxView *V, floa
             for (int g0 = 0; g0 < ng; g0 += G_BLK) {
                 int g1 = g0 + G_BLK < ng ? g0 + G_BLK : ng;
                 int to = 0;
-                for (; to + 8 <= tbn; to += 8)
-                    q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, 8, acc, to, 8);
-                int rem = tbn - to;
-                if (rem >= 4) {
-                    q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, 4, acc, to, 4);
-                    to += 4; rem -= 4;
+                for (; to + 4 < tbn; to += 8) {
+                    int bn = tbn - to < 8 ? tbn - to : 8;
+                    q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, bn, acc, to, 8);
                 }
+                int rem = tbn - to;
                 if (rem == 1) q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, 1, acc, to, 1);
                 else if (rem == 2) q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, 2, acc, to, 2);
                 else if (rem == 3) q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, 3, acc, to, 3);
+                else if (rem == 4) q4e_rp512_q8_0_kchunk(tile, g0, g1, V, tb0 + to, 4, acc, to, 4);
             }
             for (int t = 0; t < tbn; t++)
                 q4e_rp_store16_512(ob + (size_t)(tb0 + t) * ldo, _mm512_load_ps(acc[t]), nrows);
@@ -1325,25 +1451,26 @@ static void q4e_rp512_mxfp4_qx(const uint8_t *kp, int k, const Q4eQxView *V, flo
                                int nb, int i0, int i1) {
     const int ng = k >> 5;
     const size_t tb = (size_t)ng * Q4E_RP_TILE_MXFP4;
-    for (int r = i0; r < i1; r += 16) {
-        int nrows = i1 - r < 16 ? i1 - r : 16;
-        const uint8_t *tile = kp + (size_t)(r >> 4) * tb;
-        float *ob = out + r;
-        int t0 = 0;
-        for (; t0 + 11 < nb; t0 += 12)
-            q4e_rp512_mxfp4_tile(tile, ng, nrows, V, t0, 12, ob, ldo, 12);
-        int rem = nb - t0;
-        if (rem >= 8) {
-            q4e_rp512_mxfp4_tile(tile, ng, nrows, V, t0, 8, ob, ldo, 8);
-            t0 += 8; rem -= 8;
+    const size_t wbytes = (size_t)((i1 - i0 + 15) >> 4) * tb;
+    const int TB = (nb > 96 && wbytes <= 262144) ? 96 : (nb >= 768 ? 512 : nb);
+    for (int b0 = 0; b0 < nb; b0 += TB) {
+        int b1 = b0 + TB < nb ? b0 + TB : nb;
+        for (int r = i0; r < i1; r += 16) {
+            int nrows = i1 - r < 16 ? i1 - r : 16;
+            const uint8_t *tile = kp + (size_t)(r >> 4) * tb;
+            float *ob = out + r;
+            int t0 = b0;
+            for (; t0 + 8 < b1; t0 += 12) {
+                int bn = b1 - t0 < 12 ? b1 - t0 : 12;
+                q4e_rp512_mxfp4_tile(tile, ng, nrows, V, t0, bn, ob, ldo, 12);
+            }
+            int rem = b1 - t0;
+            if (rem >= 5) q4e_rp512_mxfp4_tile(tile, ng, nrows, V, t0, rem, ob, ldo, 8);
+            else if (rem == 1) q4e_rp512_mxfp4_tile(tile, ng, nrows, V, t0, 1, ob, ldo, 1);
+            else if (rem == 2) q4e_rp512_mxfp4_tile(tile, ng, nrows, V, t0, 2, ob, ldo, 2);
+            else if (rem == 3) q4e_rp512_mxfp4_tile(tile, ng, nrows, V, t0, 3, ob, ldo, 3);
+            else if (rem == 4) q4e_rp512_mxfp4_tile(tile, ng, nrows, V, t0, 4, ob, ldo, 4);
         }
-        if (rem >= 4) {
-            q4e_rp512_mxfp4_tile(tile, ng, nrows, V, t0, 4, ob, ldo, 4);
-            t0 += 4; rem -= 4;
-        }
-        if (rem == 1) q4e_rp512_mxfp4_tile(tile, ng, nrows, V, t0, 1, ob, ldo, 1);
-        else if (rem == 2) q4e_rp512_mxfp4_tile(tile, ng, nrows, V, t0, 2, ob, ldo, 2);
-        else if (rem == 3) q4e_rp512_mxfp4_tile(tile, ng, nrows, V, t0, 3, ob, ldo, 3);
     }
 }
 

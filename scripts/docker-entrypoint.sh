@@ -105,7 +105,7 @@ if [ "${1:-}" = "list-models" ]; then
     cat <<'EOF'
 Built-in auto-download model shortcuts (cached in /models):
   qwen4-35b-a3b-q4t   fovea-cc/Qwen4-35B-A3B-Q4T-GGUF Q4T-v1 (20.2 GiB trunk + 20.3 GiB SSD Engram, MTP, 128K q8-dot)
-  qwen4-35b-a3b-q3t   fovea-cc/Qwen4-35B-A3B-Q4T-GGUF Q3T-v1 (~16.5 GiB trunk + shared 20.3 GiB SSD Engram, MTP, 128K q8-dot)
+  qwen4-35b-a3b-q3t   fovea-cc/Qwen4-35B-A3B-Q4T-GGUF Q3T-v1 (16.86 GiB trunk + shared 20.27 GiB SSD Engram, MTP, 128K q8-dot)
   qwen3-0.6b          unsloth/Qwen3-0.6B-GGUF Q8_0 (639 MB)
   qwen3.5-0.8b        unsloth/Qwen3.5-0.8B-GGUF Q8_0 (812 MB)
   qwen3.5-4b          unsloth/Qwen3.5-4B-GGUF Q8_0 (4.5 GB)

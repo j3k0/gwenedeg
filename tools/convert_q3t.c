@@ -81,32 +81,48 @@ static int type_row_bytes(uint32_t type, uint64_t ne0, uint64_t *rb_out) {
     return 0;
 }
 
-static int should_convert(const char *name, uint64_t nlen, uint32_t n_dims,
-                          const uint64_t ne[4], uint32_t type, int mode) {
-    /* mode:
-     *   0 = --moe-only (default): 3D MoE experts <= 4-bit (keeps Q5_K/Q6_K/Q8_0, e.g. blk.40 MTP!)
-     *   1 = --moe-all           : ALL quantized 3D MoE experts (including Q5_K/Q8_0)
-     *   2 = --all               : all quantized 2D/3D matmul tensors (excluding embd & output.weight) */
-    if (mode == 0 || mode == 1) {
-        if (n_dims != 3) return 0;
-    } else {
-        if (n_dims != 2 && n_dims != 3) return 0;
-    }
-    if ((ne[0] % 64) != 0) return 0;
-    int is_q = (type == GGML_Q4_0 || type == GGML_Q4_1 || type == GGML_Q5_0 || type == GGML_Q5_1 ||
-                type == GGML_Q8_0 || type == GGML_Q4T ||
-                (type >= GGML_Q2_K && type <= GGML_Q6_K) || iq_type((int)type));
-    if (!is_q) return 0;
-    if (mode == 0 && (type == GGML_Q8_0 || type == GGML_Q6_K || type == GGML_Q5_K ||
-                      type == GGML_Q5_0 || type == GGML_Q5_1))
-        return 0;
+static int is_fp_input(uint32_t type) {
+    return type == GGML_BF16 || type == GGML_F16 || type == GGML_F32;
+}
 
+/* Returns: 0 = copy verbatim, 1 = convert to GGML_Q3T, 2 = quantize 2D FP trunk to GGML_Q8_0 */
+static int select_action(const char *name, uint64_t nlen, uint32_t n_dims,
+                         const uint64_t ne[4], uint32_t type,
+                         int mode, int keep_mtp, int trunk_q8) {
+    /* mode:
+     *   0 = --moe-only (default): 3D MoE experts (<=4-bit or BF16/F16/F32; keeps Q5_K/Q6_K/Q8_0)
+     *   1 = --moe-all           : ALL 3D MoE experts (quantized or BF16/F16/F32)
+     *   2 = --all               : all 2D/3D matmul tensors (excluding embd & output.weight) */
     char nbuf[256];
     size_t cl = nlen < sizeof(nbuf) - 1 ? (size_t)nlen : sizeof(nbuf) - 1;
     memcpy(nbuf, name, cl);
     nbuf[cl] = '\0';
     if (strstr(nbuf, "embd") != NULL) return 0;
     if (strcmp(nbuf, "output.weight") == 0) return 0;
+    if (keep_mtp && strncmp(nbuf, "blk.40.", 7) == 0) return 0;
+
+    int is_q = (type == GGML_Q4_0 || type == GGML_Q4_1 || type == GGML_Q5_0 || type == GGML_Q5_1 ||
+                type == GGML_Q8_0 || type == GGML_Q4T ||
+                (type >= GGML_Q2_K && type <= GGML_Q6_K) || iq_type((int)type));
+    int is_fp = is_fp_input(type);
+
+    /* Optional --trunk-q8: quantize 2D BF16/F16/F32 dense trunk weights (excluding routers/conv/ple) to Q8_0 */
+    if (trunk_q8 && n_dims == 2 && is_fp && (ne[0] % 32) == 0 && ne[0] >= 256 && ne[1] >= 64 &&
+        strstr(nbuf, "gate_inp") == NULL && strstr(nbuf, "ple_") == NULL &&
+        strstr(nbuf, "conv") == NULL && strstr(nbuf, "norm") == NULL) {
+        if (mode != 2) return 2;
+    }
+
+    if (mode == 0 || mode == 1) {
+        if (n_dims != 3) return 0;
+    } else {
+        if (n_dims != 2 && n_dims != 3) return 0;
+    }
+    if ((ne[0] % 64) != 0) return 0;
+    if (!is_q && !is_fp) return 0;
+    if (mode == 0 && (type == GGML_Q8_0 || type == GGML_Q6_K || type == GGML_Q5_K ||
+                      type == GGML_Q5_0 || type == GGML_Q5_1))
+        return 0;
     return 1;
 }
 
@@ -116,6 +132,20 @@ static void dequant_any_row(uint32_t type, const uint8_t *src_slice, size_t rb, 
         return;
     }
     const uint8_t *row = src_slice + (size_t)r * rb;
+    if (type == GGML_F32) {
+        memcpy(y, row, (size_t)k * sizeof(float));
+        return;
+    }
+    if (type == GGML_BF16) {
+        const uint16_t *h = (const uint16_t *)row;
+        for (int j = 0; j < k; j++) y[j] = bf16_f32(h[j]);
+        return;
+    }
+    if (type == GGML_F16) {
+        const uint16_t *h = (const uint16_t *)row;
+        for (int j = 0; j < k; j++) y[j] = fp16_to_f32(h[j]);
+        return;
+    }
     if (type == GGML_Q8_0) {
         for (int g = 0; g < k / 32; g++) {
             const uint8_t *b = row + (size_t)g * 34;
@@ -360,6 +390,41 @@ static void convert_slice_to_q3t(uint32_t type, const uint8_t *src_slice, size_t
     *sq_ref_out += tot_ref;
 }
 
+static void convert_slice_to_q8_0(uint32_t type, const uint8_t *src_slice, size_t rb,
+                                  int d, int k, uint8_t *dst) {
+    int ng = k / 32;
+    size_t out_rb = (size_t)ng * Q8_0_BLOCK;
+    #pragma omp parallel for schedule(static) if (d >= 64)
+    for (int r = 0; r < d; r++) {
+        float ybuf[32768];
+        dequant_any_row(type, src_slice, rb, r, k, ybuf);
+        uint8_t *orow = dst + (size_t)r * out_rb;
+        for (int g = 0; g < ng; g++) {
+            const float *yg = ybuf + (size_t)g * 32;
+            float amax = 0.0f;
+            for (int j = 0; j < 32; j++) {
+                float a = fabsf(yg[j]);
+                if (a > amax) amax = a;
+            }
+            uint8_t *ob = orow + (size_t)g * Q8_0_BLOCK;
+            if (amax == 0.0f) {
+                memset(ob, 0, Q8_0_BLOCK);
+                continue;
+            }
+            float sc = amax / 127.0f;
+            uint16_t h = q4t_f32_to_f16(sc);
+            memcpy(ob, &h, 2);
+            float inv = 127.0f / amax;
+            for (int j = 0; j < 32; j++) {
+                int v = (int)lroundf(yg[j] * inv);
+                if (v > 127) v = 127;
+                if (v < -127) v = -127;
+                ob[2 + j] = (uint8_t)(int8_t)v;
+            }
+        }
+    }
+}
+
 typedef struct {
     const char *name;
     uint64_t name_len;
@@ -396,17 +461,21 @@ static void write_zeros(FILE *f, size_t n) {
 int main(int argc, char **argv) {
     int mode = 0; /* 0 = --moe-only (default), 1 = --moe-all, 2 = --all */
     int use_lloyd = 1;
+    int keep_mtp = 0;
+    int trunk_q8 = 0;
     const char *in_path = NULL, *out_path = NULL;
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--moe-only") == 0) { mode = 0; continue; }
         if (strcmp(argv[i], "--moe-all") == 0)  { mode = 1; continue; }
         if (strcmp(argv[i], "--all") == 0)      { mode = 2; continue; }
         if (strcmp(argv[i], "--no-lloyd") == 0) { use_lloyd = 0; continue; }
+        if (strcmp(argv[i], "--keep-mtp") == 0) { keep_mtp = 1; continue; }
+        if (strcmp(argv[i], "--trunk-q8") == 0) { trunk_q8 = 1; continue; }
         if (!in_path) in_path = argv[i];
         else if (!out_path) out_path = argv[i];
     }
     if (!in_path || !out_path) {
-        fprintf(stderr, "Usage: %s [--moe-only|--moe-all|--all] [--no-lloyd] <input.gguf> <output.q3t.gguf>\n", argv[0]);
+        fprintf(stderr, "Usage: %s [--moe-only|--moe-all|--all] [--keep-mtp] [--trunk-q8] [--no-lloyd] <input.gguf> <output.q3t.gguf>\n", argv[0]);
         return 1;
     }
     double t_start = now_sec();
@@ -489,11 +558,14 @@ int main(int argc, char **argv) {
             ts[i].in_slice = rb * ts[i].ne[1];
             ts[i].in_size = ts[i].in_slice * ts[i].ne[2] * ts[i].ne[3];
         }
-        ts[i].convert = should_convert(ts[i].name, ts[i].name_len, ts[i].n_dims, ts[i].ne, ts[i].in_type, mode);
-        if (ts[i].convert) {
+        ts[i].convert = select_action(ts[i].name, ts[i].name_len, ts[i].n_dims, ts[i].ne, ts[i].in_type, mode, keep_mtp, trunk_q8);
+        if (ts[i].convert == 1) {
             ts[i].out_type = GGML_Q3T;
             uint64_t slice_sz = q3t_tensor_bytes((int)ts[i].ne[1], (int)ts[i].ne[0]);
             ts[i].out_size = slice_sz * ts[i].ne[2];
+        } else if (ts[i].convert == 2) {
+            ts[i].out_type = GGML_Q8_0;
+            ts[i].out_size = (ts[i].ne[0] / 32ull) * Q8_0_BLOCK * ts[i].ne[1];
         } else {
             ts[i].out_type = ts[i].in_type;
             ts[i].out_size = ts[i].in_size;
@@ -504,17 +576,19 @@ int main(int argc, char **argv) {
     uint32_t out_align = in_align >= 64 ? in_align : 64;
     uint64_t out_n_kv = has_align ? n_kv : (n_kv + 1);
     uint64_t cur_off = 0;
-    uint64_t n_conv = 0;
+    uint64_t n_conv = 0, n_q8 = 0;
     for (uint64_t i = 0; i < n_t; i++) {
         cur_off = (cur_off + out_align - 1) & ~(uint64_t)(out_align - 1);
         ts[i].out_off = cur_off;
         cur_off += ts[i].out_size;
-        if (ts[i].convert) n_conv++;
+        if (ts[i].convert == 1) n_conv++;
+        else if (ts[i].convert == 2) n_q8++;
     }
 
     printf("convert_q3t: %s -> %s\n", in_path, out_path);
-    printf("  tensors: %llu total, %llu converting to GGML_Q3T (3.50 bpw, align=%u, threads=%d)\n",
-           (unsigned long long)n_t, (unsigned long long)n_conv, out_align, omp_get_max_threads());
+    printf("  tensors: %llu total, %llu -> GGML_Q3T (3.50 bpw), %llu -> Q8_0 (align=%u, threads=%d)\n",
+           (unsigned long long)n_t, (unsigned long long)n_conv, (unsigned long long)n_q8,
+           out_align, omp_get_max_threads());
 
     FILE *out = fopen(out_path, "wb");
     if (!out) { fprintf(stderr, "open %s: %s\n", out_path, strerror(errno)); return 1; }
@@ -570,8 +644,19 @@ int main(int argc, char **argv) {
             written_data = ts[i].out_off;
         }
         const uint8_t *src = map + in_data_off + ts[i].in_off;
-        if (!ts[i].convert) {
+        if (ts[i].convert == 0) {
             write_all(out, src, (size_t)ts[i].in_size);
+        } else if (ts[i].convert == 2) {
+            int k = (int)ts[i].ne[0];
+            int d = (int)ts[i].ne[1];
+            size_t out_sz = (size_t)ts[i].out_size;
+            if (out_sz > buf_cap) {
+                free(q3t_buf);
+                buf_cap = (out_sz + 63) & ~(size_t)63;
+                q3t_buf = (uint8_t *)aligned_alloc(64, buf_cap);
+            }
+            convert_slice_to_q8_0(ts[i].in_type, src, (size_t)ts[i].in_rb, d, k, q3t_buf);
+            write_all(out, q3t_buf, out_sz);
         } else {
             int k = (int)ts[i].ne[0];
             int d = (int)ts[i].ne[1];

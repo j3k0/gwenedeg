@@ -38,13 +38,18 @@ docker build --target meta -t gwenedeg-meta .
 The `runtime` image includes built-in shortcuts that automatically download (resumable, cached in `/models`) and launch ready-tuned models:
 
 ```bash
-# Download and serve Qwen4-35B-A3B Q4T (experimental; format may change before v1.1)
+# Download and serve Qwen4-35B-A3B Q4T (or Q3T for ~25% smaller trunk & faster decode)
 # with --repack, 128K q8-dot KV cache, and exact MTP speculative decoding:
 docker run --rm -p 8080:8080 \
   -v gwenedeg-models:/models \
   jeko/gwenedeg serve qwen4-35b-a3b-q4t
 
-# List all built-in shortcuts (qwen4-35b-a3b-q4t, qwen3-0.6b, qwen3.5-0.8b, qwen3.5-4b):
+# Lower-memory / faster 3.50-bpw Q3T-v1 variant (reuses Q4T Shard 2 Engram if present):
+docker run --rm -p 8080:8080 \
+  -v gwenedeg-models:/models \
+  jeko/gwenedeg serve qwen4-35b-a3b-q3t
+
+# List all built-in shortcuts (qwen4-35b-a3b-q4t, qwen4-35b-a3b-q3t, qwen3-0.6b, qwen3.5-0.8b, qwen3.5-4b):
 docker run --rm jeko/gwenedeg list-models
 
 # One-shot CLI with auto-download:

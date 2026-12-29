@@ -4,6 +4,7 @@ license: apache-2.0
 tags:
   - gguf
   - q4t
+  - q3t
   - gwenedeg
   - qwen4
   - cpu-inference
@@ -11,21 +12,35 @@ tags:
   - avx2
 ---
 
-# Qwen4-35B-A3B — Gwenedeg `Q4T` (v1)
+# Qwen4-35B-A3B — Gwenedeg `Q4T` & `Q3T` (v1)
 
-**SIMD-native pre-tiled 4-bit LUT quantization (`GGML_Q4T = 200`)** of **Qwen4-35B-A3B**, built specifically for **[Gwenedeg](https://fovea.cc/gwenedeg/)**.
+**SIMD-native pre-tiled 4-bit (`GGML_Q4T = 200`, 4.50 bpw) and 3-bit (`GGML_Q3T = 201`, 3.50 bpw) LUT quantizations** of **Qwen4-35B-A3B**, built specifically for **[Gwenedeg](https://fovea.cc/gwenedeg/)**.
 
-> **Experimental:** `Q4T-v1` is an experimental Gwenedeg format in v1.0 and may change before v1.1. Keep the source weights and conversion recipe so files can be regenerated.
+> **Experimental:** `Q4T-v1` and `Q3T-v1` are experimental Gwenedeg formats and may change before v1.1. Keep the source weights and conversion recipe so files can be regenerated.
 
-> **Compatibility note:** This GGUF uses Gwenedeg's `GGML_Q4T` (`type = 200`, version 1) pre-tiled tensor format for **0 ms load-time repacking** and **1-instruction `vpshufb` unpack** on both AVX-512 VNNI and AVX2+F16C. It requires **[Gwenedeg](https://fovea.cc/gwenedeg/)** (stock `llama.cpp` will report unknown tensor type `200`).
+> **Compatibility note:** These GGUFs use Gwenedeg's `GGML_Q4T` (`type = 200`) and `GGML_Q3T` (`type = 201`, requires **Gwenedeg v0.13+**) pre-tiled tensor formats for **0 ms load-time MoE repacking** on both AVX-512 VNNI and AVX2+F16C. Stock `llama.cpp` will report unknown tensor type `200`/`201`.
+
+## Variants (Published Alongside, Sharing Shard 2)
+
+| Variant | Shard 1 Size | Active RSS | Best For | Docker Shortcut |
+|---|---:|---:|---|---|
+| **`Q4T-v1`** (4.50 bpw MoE, `Q8_0` trunk) | **20.23 GiB** | ~20 GiB | 32+ GiB dedicated RAM, highest fidelity | `qwen4-35b-a3b-q4t` |
+| **`Q3T-v1`** (3.50 bpw MoE, from `BF16`, `Q8_0` trunk) | **~16.0 GiB** | **~11.9 GiB** | 24–32 GiB laptops/servers (zero swap, 1.14–1.50× faster MoE verify) | `qwen4-35b-a3b-q3t` |
+
+Both variants share the same Shard 2 Engram n-gram lookup table (demand-paged from NVMe SSD); symlink or copy Shard 2 alongside Shard 1 matching its filename prefix (`-00002-of-00002.gguf`).
 
 ## Quick Start
 
 ### Docker (auto-downloads and serves)
 
 ```sh
+# 4-bit Q4T (32+ GiB RAM)
 docker run --rm -p 8080:8080 -v gwenedeg-models:/models \
   jeko/gwenedeg serve qwen4-35b-a3b-q4t
+
+# 3-bit Q3T (24–32 GiB RAM, requires v0.13+)
+docker run --rm -p 8080:8080 -v gwenedeg-models:/models \
+  jeko/gwenedeg serve qwen4-35b-a3b-q3t
 ```
 
 ### Native CLI ([fovea.cc/gwenedeg](https://fovea.cc/gwenedeg/))

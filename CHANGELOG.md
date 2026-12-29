@@ -7,6 +7,59 @@ and the README can be updated without re-measuring anything.
 Numbers live in [README.md](README.md#headline-numbers) (current, one set) and [BENCHMARKS.md](BENCHMARKS.md) (every
 table, labelled with its release). Measurements and setups behind a figure are linked from each.
 
+## v0.13 — 2026-12-29
+
+New **`Q3T` (`GGML_Q3T = 201`)** 3.50-bpw SIMD-native Dual-LUT ternary-offset 3-bit MoE weight format (**−40% RSS**,
+**0.8–3.4 s** load, **1.14–1.50×** faster than `Q4T` in speculative verify), **adaptive probability-mass MoE pruning**
+(`--moe-mass` / `--moe-min-k` / `--moe-k`), **single-pass AVX-512 VNNI speculative-verify kernels** (`nb=5..7`),
+**disk-backed `--repack-cache`**, **Mistral 5 AVX-512 VNNI/BF16 kernels**, and two new single-advancement research
+papers (`Paper 4` and `Paper 5`).
+
+- **`Q3T` (`GGML_Q3T = 201`) 3.50-bpw Dual-LUT SIMD-native MoE format (`207f775`, `src/q3t_kern.h`, `tools/convert_q3t.c`, `docs/q3t-format.md`):**
+  - 448-byte (`7 × 64B` cache-line-aligned) `[8×128]` super-tile: `2×` FP16 row scales (`32 B`) + `4×` 2-bit-packed
+    sub-block scales (`32 B`) + `128 B` 1-bit high-bit mask (`hbits`) + `256 B` 2-bit low-bit quads (`lbits`).
+  - Dual-LUT AVX-512 VNNI (`vpternlogd(0xEA)` + `vpshufb` + `vpdpbusd`), AVX2+F16C, and scalar reference kernels with
+    0-ULP bit-exact parity (`0x357d69fb53d9dc56`). Compile-time unrolled `BN=4` / `BN=8` lane-aliased verify kernels
+    eliminate ZMM spills (`+41.5%` at `nb=5`, `+61.1%` at `nb=7`), outperforming `Q4T` at every batch size on Zen 4
+    (`nb=1`: `874` vs `843` GOPS; `nb=5`: `1,509` vs `1,329` GOPS [1.14×]; `nb=7`: `2,242` vs `1,499` GOPS [1.50×];
+    `nb=16`: `3,007` GOPS; `nb=64`: `3,761` GOPS).
+  - Offline converter `tools/convert_q3t.c` (`make convert-q3t`) supporting `BF16`, `F16`, `F32`, `Q8_0`, and all
+    standard GGML 3–6 bit formats, with `--moe-only`, `--trunk-q8` (quantizes 2D BF16/F16/F32 dense trunk projections to
+    `Q8_0`), `--keep-mtp` (keeps `blk.40` full-precision), and multi-threaded MSE-optimal scale search.
+  - Added `qwen4-35b-a3b-q3t` Docker auto-download shortcut (`scripts/docker-entrypoint.sh`, sharing Shard 2 Engram
+    with `qwen4-35b-a3b-q4t`) and full format docs (`docs/q3t-format.md`, `docs/hf-q4t-model-card.md`).
+  - **Measured on Zen 4 AVX-512 VNNI (`devbox3`, 16-vCPU Genoa VM, `Qwen4-35B-A3B` converted to `Q3T`, `-k q8-dot`, 100% 0-ULP `plain == MTP`):**
+    - `Q3T --repack` (dense trunk only): **3.4 s** load, **11.89 GiB** RSS (**−40.3%** vs `19.93 GiB` `IQ4_XS --repack`),
+      **564.4 tok/s** `PP580`, **49.7 tok/s** `MTP-G4` (40-layer `nb=5` forward: **46.33 ms**).
+    - `Q3T mmap` (zero-repack): **0.8 s** load, **11.31 GiB** RSS, **42.5 tok/s** `MTP-G4`.
+- **Adaptive probability-mass MoE pruning & lock-free sync / page-cache fixes (`207f775`, `src/q4e.h`, `src/model.c`, `src/main.c`):**
+  - Added `--moe-mass M` (nucleus probability-mass truncation per token), `--moe-min-k K` (floor), and `--moe-k K`
+    (static cap) for Qwen4's 256-expert top-8 MoE. On WikiText-2 / reasoning text, `--moe-mass 0.88` achieves **−0.05% ΔPPL**
+    (`KL=0.0496`) vs static `--moe-k 6` (`+4.50% ΔPPL`, `KL=0.1303`) and `--moe-k 4` (`+33.83% ΔPPL`).
+  - Replaced mutable `Sc->exp_off[E]` / `Sc->topk_id[]` reads in `PH_BEGIN` with immutable per-application
+    `Sc->layer_n_grp[a_idx]` and `Sc->layer_k_eff[a_idx]`, fixing a lagging-thread work-stealing race/deadlock under
+    variable expert counts (verified 10/10 deterministic).
+  - Removed a redundant whole-file `drop_cached(fd, map, map, 0)` call in `src/model.c` that evicted directly-`mmap`'d
+    `Q3T`/`Q4T` expert weights back to SSD after dense-trunk `--repack`.
+- **AVX-512 VNNI `q4e` verify & prequant speedups (`04b2230`, `src/q4e.h`, `src/q4e_kern.h`):**
+  - Single-pass `nb=5..7` AVX-512 VNNI kernels for `IQ4_XS` / `Q8_0` / `Q4T` (`acc[5..7][4]`, removing split-pass overhead
+    during MTP speculative verification), 2-accumulator `nb=1` decode, L2-aware `TB=64/512` tiling, and zero-barrier
+    `wso` / `wo` / `hc_head` / `blk.40` prequant fusions.
+  - Fixed `nb>=16` K-tiled FP32 router parity to match single-token decode within 0–1 ULP.
+- **Disk-backed `--repack-cache` (`1bc1d45`, `src/model.c`, `src/main.c`):**
+  - Added `--repack-cache <dir>` to cache `--repack` weight panels as `mmap`'d files on disk for instant cold restarts
+    with zero repack latency, and fixed `mtp_disk` file existence check.
+- **Mistral 5 (`nemochonk`) AVX-512 VNNI/BF16 kernels (`d13ef07`, `src/m5.h`, `src/q4e_kern.h`, `src/q4e_repack.h`):**
+  - Added native AVX-512 `4×6` BF16 GEMM, 12-column `MXFP4` VNNI kernel, and 16-wide AVX-512 DSA indexer, MQA, and
+    Gated DeltaProduct kernels.
+- **Research papers & benchmark cards (`1e2298b`, `99f4834`, `5bf1863`, `8929f04`, `207f775`):**
+  - Added `Paper 4` (`docs/papers/bf16-panel-blis-avx2`) and `Paper 5` (`docs/papers/q3t-dual-lut-moe`), both with
+    zero-dependency VectorPDF figure generators (`gen_figures.py`).
+  - Refreshed `docs/img/` overview and benchmark cards to lead with MTP decode speed and explicitly label Zen 4 vs 2019 Zen 2 hosts.
+- **Verified:** `make gwenedeg`, `make generic`, `make portable` (all 4 ISA tiers `v2`/`v3`/`v4-vnni`/`v4-bf16`, 0 warnings),
+  `make convert-q3t` (0 warnings + synthetic BF16 → Q3T / `--trunk-q8` / `--keep-mtp` roundtrip), `make q3t-test`,
+  `make q4t-test`, `make q4e-simd-test`, `make mxfp4-test`, `make m5-synth-test`, and `sh -n scripts/docker-entrypoint.sh`.
+
 ## v0.12 — 2026-12-27
 
 Major **Mistral 5 (`nemochonk`, `NemoChonk-Nano-95B-A7B-Preview` `MXFP4`)** Zen 2 / AVX2 optimization breakthrough

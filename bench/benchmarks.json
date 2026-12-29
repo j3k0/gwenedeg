@@ -727,7 +727,7 @@
     },
     "amd_zen2": {
      "estimated": true,
-     "basis": "Anchored to measured 8-core Zen 2 repacked IQ3_XXS (87.0 pp) and the AVX2 IQ3_XXS kernel (+21.5% b64, +12% b1)",
+     "basis": "Anchored to measured 8-core Zen 2 repacked IQ3_XXS (87.0 pp) and the AVX2 IQ3_XXS kernel",
      "prefill_tok_s": 105,
      "prefill_fast_act_tok_s": 106,
      "decode_tok_s": 11.0,

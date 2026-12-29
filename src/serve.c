@@ -2265,6 +2265,9 @@ static void usage(void) {
             "                      all): bit-identical output, faster where compute-bound, more RAM (gwenedeg M --repack-info)\n"
             "  --repack-cache <dir> disk-backed mmap cache for --repack weights (or GWENEDEG_REPACK_CACHE): instant warm\n"
             "                      loads / model switches and file-backed pages instead of anonymous swap\n"
+            "  --moe-k <K>         opt-in MoE active expert cap (1..n_used; default 0 = full)\n"
+            "  --moe-mass <p>      opt-in adaptive MoE cumulative router probability mass pruning (0..1; default 0 = off)\n"
+            "  --moe-min-k <K>     minimum active experts kept under --moe-mass (default 2)\n"
             "  --no-repack         weights as in the file (default)\n"
             "  --act256            one activation scale per 256 values (not 32): faster i-quant / K-quant prefill,\n"
             "                      slightly different results (the draft model too); default for files mostly of\n"
@@ -2335,6 +2338,8 @@ int serve_main(int argc, char **argv) {
     const char *repack_cache = NULL; // (--repack-cache <dir>: disk-backed mmap repack cache)
     int act256 = 0; // (--act256 / --no-act256: RqModelOpts.act256; 0: the file's choice)
     int fast_act = 0; // (--fast-act: opt-in 6-bit AVX2 prefill activation quant)
+    int moe_k = 0, moe_min_k = 0;
+    float moe_mass = 0.0f;
     const char *loop_adapter = NULL;
     int loop_passes = 0;
     int topk = 0, samp_given = 0; // (RQ_SAMPLING_* given: else the model's values, if any)
@@ -2356,6 +2361,9 @@ int serve_main(int argc, char **argv) {
         else if (!strcmp(f, "--loop-adapter")) loop_adapter = v;
         else if (!strcmp(f, "--loop-passes")) loop_passes = atoi(v);
         else if (!strcmp(f, "--repack-cache")) repack_cache = v;
+        else if (!strcmp(f, "--moe-k")) moe_k = atoi(v);
+        else if (!strcmp(f, "--moe-mass")) moe_mass = (float)atof(v);
+        else if (!strcmp(f, "--moe-min-k")) moe_min_k = atoi(v);
         else if (!strcmp(f, "-c") || !strcmp(f, "--ctx")) ctx = atoi(v);
         else if (!strcmp(f, "-k")) { if ((kv = rq_kv_parse(v)) < 0) usage(); }
         else if (!strcmp(f, "-b")) batch = atoi(v);
@@ -2439,6 +2447,9 @@ int serve_main(int argc, char **argv) {
     mo.loop_adapter = loop_adapter;
     mo.loop_passes = loop_passes;
     mo.repack_cache = repack_cache;
+    mo.moe_k = moe_k;
+    mo.moe_mass = moe_mass;
+    mo.moe_min_k = moe_min_k;
     RqModel *m = rq_model_load(path, &mo, err, sizeof(err));
     if (!m) { fprintf(stderr, "%s\n", err); return 1; }
     if (repack > 0) rq_repack_note(m);

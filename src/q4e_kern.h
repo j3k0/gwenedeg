@@ -14,6 +14,7 @@
 #define GWENEDEG_Q4E_KERN_H
 
 #include "q4t_kern.h"
+#include "q3t_kern.h"
 
 #ifndef MXFP4_BLOCK
 enum { GGML_MXFP4 = 39 };
@@ -3638,7 +3639,8 @@ static void q4e_k_iq1_m(const uint8_t *wb, size_t rb, int k, const float *x, int
 
 static inline int q4e_k_qx_mode(int type, int k) {
     if (!q4e_vnni_enabled() || k > Q4E_VNNI_MAXK) return 0;
-    if (((type == GGML_Q8_0 || type == GGML_MXFP4) && (k & 31) == 0) || (type == GGML_Q4T && (k & 63) == 0)) return 32;
+    if (((type == GGML_Q8_0 || type == GGML_MXFP4) && (k & 31) == 0) ||
+        ((type == GGML_Q4T || type == GGML_Q3T) && (k & 63) == 0)) return 32;
     if ((k & 255) == 0 && (type == GGML_Q6_K || type == GGML_Q5_K || type == GGML_Q4_K || type == GGML_IQ4_XS)) return 256;
     return 0;
 }
@@ -3678,11 +3680,27 @@ static void q4e_k_q4t(const uint8_t *wb, int k, const float *x, int ldx,
     }
 }
 
+static void q4e_k_q3t(const uint8_t *wb, int k, const float *x, int ldx,
+                      float *out, int ldo, int nb, int i0, int i1) {
+    for (int p0 = 0; p0 < nb; p0 += Q4E_VNNI_CAP) {
+        int pn = nb - p0 < Q4E_VNNI_CAP ? nb - p0 : Q4E_VNNI_CAP;
+        const Q4eQxCache *C = q4e_k_get_qx32(x + (size_t)p0 * ldx, ldx, k, pn);
+        Q4eQxView V = q4e_qx_view_from_cache(C);
+        q3t_matmul_rows_i0i1(wb, k, V.qx, V.qx_stride, V.sx, V.sx_stride, V.sumx32,
+                             out + (size_t)p0 * ldo, ldo, pn, i0, i1);
+    }
+}
+
 static inline int q4e_k_dispatch_qx(int type, const uint8_t *wb, size_t rb, int k,
                                     const Q4eQxView *V, float *out, int ldo, int nb, int i0, int i1) {
     if (!q4e_vnni_enabled() || k > Q4E_VNNI_MAXK) return 0;
     if (type == GGML_Q4T && (k & 63) == 0) {
         q4t_matmul_rows_i0i1(wb, k, V->qx, V->qx_stride, V->sx, V->sx_stride, V->sumx32,
+                             out, ldo, nb, i0, i1);
+        return 1;
+    }
+    if (type == GGML_Q3T && (k & 63) == 0) {
+        q3t_matmul_rows_i0i1(wb, k, V->qx, V->qx_stride, V->sx, V->sx_stride, V->sumx32,
                              out, ldo, nb, i0, i1);
         return 1;
     }
@@ -4602,6 +4620,7 @@ static inline int q4e_k_dispatch(int type, const uint8_t *wb, size_t rb, int k, 
     if (type == GGML_BF16 && (k & 31) == 0) { q4e_k_mat_bf16(wb, rb, k, x, ldx, out, ldo, nb, i0, i1); return 1; }
     if (k > Q4E_VNNI_MAXK) return 0;
     if (type == GGML_Q4T && (k & 63) == 0) { q4e_k_q4t(wb, k, x, ldx, out, ldo, nb, i0, i1); return 1; }
+    if (type == GGML_Q3T && (k & 63) == 0) { q4e_k_q3t(wb, k, x, ldx, out, ldo, nb, i0, i1); return 1; }
     if ((k & 31) == 0) {
         if (type == GGML_Q8_0)   { q4e_k_q8_0(wb, rb, k, x, ldx, out, ldo, nb, i0, i1); return 1; }
         if (type == GGML_Q4_0)   { q4e_k_q4(0, wb, rb, k, x, ldx, out, ldo, nb, i0, i1); return 1; }
@@ -4662,7 +4681,7 @@ static inline int q4e_k_dispatch_qx(int type, const uint8_t *wb, size_t rb, int 
 static inline int q4e_k_dispatch(int type, const uint8_t *wb, size_t rb, int k, const float *x, int ldx,
                                  float *out, int ldo, int nb, int i0, int i1) {
     (void)rb;
-    if (type == GGML_Q4T && (k & 63) == 0) {
+    if ((type == GGML_Q4T || type == GGML_Q3T) && (k & 63) == 0) {
         Q4tAct A;
         q4t_act_alloc(&A, nb, k);
         for (int t = 0; t < nb; t++)
@@ -4670,8 +4689,12 @@ static inline int q4e_k_dispatch(int type, const uint8_t *wb, size_t rb, int k, 
                                  A.qx + (size_t)t * A.qx_stride,
                                  A.sx + (size_t)t * A.ng_stride,
                                  A.sumx32 + (size_t)t * A.ng_stride);
-        q4t_matmul_rows_i0i1(wb, k, A.qx, A.qx_stride, A.sx, A.ng_stride, A.sumx32,
-                             out, ldo, nb, i0, i1);
+        if (type == GGML_Q4T)
+            q4t_matmul_rows_i0i1(wb, k, A.qx, A.qx_stride, A.sx, A.ng_stride, A.sumx32,
+                                 out, ldo, nb, i0, i1);
+        else
+            q3t_matmul_rows_i0i1(wb, k, A.qx, A.qx_stride, A.sx, A.ng_stride, A.sumx32,
+                                 out, ldo, nb, i0, i1);
         q4t_act_free(&A);
         return 1;
     }

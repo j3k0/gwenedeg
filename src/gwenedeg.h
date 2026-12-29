@@ -100,6 +100,9 @@ typedef struct {
                         // slightly lossy; ignored on AVX-512 VNNI / NEON / generic builds)
     const char *repack_cache; // optional directory for disk-backed mmap repack cache (gwenedeg --repack-cache <dir>
                               // or GWENEDEG_REPACK_CACHE): eliminates cold repack time & anonymous swap on q4e / m5
+    int moe_k;          // opt-in MoE active expert cap (gwenedeg --moe-k <K>; 0 = model default n_used)
+    float moe_mass;     // opt-in adaptive MoE cumulative router mass threshold (gwenedeg --moe-mass <0..1>; 0 = off)
+    int moe_min_k;      // floor on active experts when --moe-mass is active (gwenedeg --moe-min-k <K>; 0 = default 2)
 } RqModelOpts;
 enum { RQ_REPACK_ALL = 1, RQ_REPACK_IQ3_S = 2, RQ_REPACK_IQ3_XXS = 4 };
 

@@ -8,6 +8,7 @@
 #include "q4e_model.h"     // Qwen3.8-Flash-Next (arch qwen4exp): the q4e_* loader below
 #include "m5_model.h"      // Mistral 5 / NemoChonk (arch nemochonk): the m5_* loader below
 #include "q4t_kern.h"      // Q4T header validation at load
+#include "q3t_kern.h"      // Q3T header validation at load
 #define Q4E_REPACK_PACK_ONLY
 #include "q4e_repack.h"    // lossless 16-row VNNI-tiled repackers for qwen4exp (--repack)
 #undef Q4E_REPACK_PACK_ONLY
@@ -849,7 +850,8 @@ static int q4e_mat_opt(RqModel *m, QuantizedTensor *dst, const char *name, int d
     }
     int fp = fp_type((int)t->type);
     if (!fp && t->type != GGML_Q8_0 && t->type != GGML_Q4_0 && t->type != GGML_Q4_1 &&
-        t->type != GGML_Q5_0 && t->type != GGML_Q5_1 && t->type != GGML_MXFP4 && t->type != GGML_Q4T &&
+        t->type != GGML_Q5_0 && t->type != GGML_Q5_1 && t->type != GGML_MXFP4 &&
+        t->type != GGML_Q4T && t->type != GGML_Q3T &&
         (t->type < GGML_Q2_K || t->type > GGML_Q6_K) && !iq_type((int)t->type)) {
         char msg[200];
         snprintf(msg, sizeof(msg), "tensor %%s has unsupported ggml type %u for qwen4exp", t->type);
@@ -863,6 +865,14 @@ static int q4e_mat_opt(RqModel *m, QuantizedTensor *dst, const char *name, int d
         for (int i = 0; i < (e ? e : 1); i++)
             if (!q4t_header_ok(t->data + (size_t)i * slice, (uint32_t)d, (uint32_t)k))
                 gguf_fail(g, "tensor %s: invalid Q4T header (magic/version/shape/flags/LUT/reserved)", name);
+    }
+    if (t->type == GGML_Q3T) {
+        if (!strcmp(name, "token_embd.weight"))
+            gguf_fail(g, "tensor %s: Q3T is not supported for embeddings", name);
+        size_t slice = q3t_tensor_bytes(d, k);
+        for (int i = 0; i < (e ? e : 1); i++)
+            if (!q3t_header_ok(t->data + (size_t)i * slice, (uint32_t)d, (uint32_t)k))
+                gguf_fail(g, "tensor %s: invalid Q3T header (magic/version/shape/flags/LUT/reserved)", name);
     }
     dst->b = t->data;
     dst->type = (int)t->type;
@@ -1049,7 +1059,7 @@ static void q4e_weights(RqModel *m, int copy) {
         const GgufTensor *pt = gguf_tensor(g, "per_layer_token_embd.weight");
         if (!pt || pt->n_dims != 2 || pt->ne[0] != (uint64_t)q->ple_head_dim || (int64_t)pt->ne[1] < q->ple_rows)
             gguf_fail(g, "tensor per_layer_token_embd.weight missing or wrong shape%s", NULL);
-        if (pt->type == GGML_Q4T) gguf_fail(g, "tensor per_layer_token_embd.weight: Q4T is not supported for embeddings%s", NULL);
+        if (pt->type == GGML_Q4T || pt->type == GGML_Q3T) gguf_fail(g, "tensor per_layer_token_embd.weight: Q4T/Q3T is not supported for embeddings%s", NULL);
         q->ple_rows = (int64_t)pt->ne[1];
         q->ple_embd.b = pt->data;
         q->ple_embd.type = (int)pt->type;
@@ -1661,8 +1671,9 @@ static void q4e_rp_run_pack(RqModel *m, int fd, int drop, const Q4eRpItem *items
                 drop_cached(fd, m->gguf.map, it->qt->b, src_tot);
         }
     }
-    if (drop && fd >= 0)
-        drop_cached(fd, m->gguf.map, m->gguf.map, 0);
+    /* Note: do NOT call drop_cached(..., 0) on the whole file here — every repacked tensor
+     * already dropped its exact source range above, while directly-mmap'd tensors (Q3T/Q4T
+     * pre-tiled weights, F32 routers, norms, embeddings) must remain hot in the page cache! */
 }
 
 static void q4e_rp_execute(RqModel *m, uint32_t arch, int fd, int drop, const char *cache_dir,
@@ -3370,6 +3381,9 @@ static void load_model(RqModel *m, const char *path, const RqModelOpts *o, Loade
     if (m->trl)
         trl_tab_init();
     m->repack = o->repack > 0 ? o->repack : 0;
+    m->moe_k = o->moe_k > 0 ? o->moe_k : 0;
+    m->moe_mass = (o->moe_mass > 0.0f && o->moe_mass < 1.0f) ? o->moe_mass : 0.0f;
+    m->moe_min_k = o->moe_min_k > 0 ? o->moe_min_k : 2;
     {
         int want_fa = o->fast_act;
         if (want_fa == 0) {
@@ -3631,6 +3645,13 @@ static void mtp_build(RqModel *v, const RqMtpOpts *o, MtpLoader *ld) {
         vq->buf = NULL;
         vq->buf_bytes = 0;
         vq->read_mapped = 0;
+        v->moe_k = t->moe_k;
+        v->moe_mass = t->moe_mass;
+        v->moe_min_k = t->moe_min_k;
+        {
+            const char *emk = rq_getenv("GWENEDEG_MTP_MOE_K");
+            if (emk && emk[0]) { int mk = atoi(emk); if (mk > 0) v->moe_k = mk; }
+        }
         v->hdim = t->hdim;
         if (!forward_model_init(v)) load_fail(e, "%s: qwen4exp MTP block of an unsupported shape", path);
         v->cls_n[0] = V;

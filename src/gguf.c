@@ -126,11 +126,12 @@ void gguf_parse(Gguf *g) {
         }
         t->type = gguf_u32(g, &pos, what);
         t->off = gguf_u64(g, &pos, what);
-        if (t->type == GGML_Q4T) {
+        if (t->type == GGML_Q4T || t->type == GGML_Q3T) {
             if (t->n_dims >= 2 && t->n_dims <= 3 && (t->ne[0] % 64) == 0) {
                 uint64_t mt = (t->ne[1] + 15ull) / 16ull;
                 uint64_t kt = t->ne[0] / 64ull;
-                t->size = (64ull + mt * kt * 576ull) * t->ne[2];
+                uint64_t tbytes = (t->type == GGML_Q4T) ? 576ull : 448ull;
+                t->size = (64ull + mt * kt * tbytes) * t->ne[2];
             } else {
                 t->size = UINT64_MAX;
             }

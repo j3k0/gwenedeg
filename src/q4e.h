@@ -78,6 +78,8 @@ typedef struct Q4eScratch {
     int   *exp_off;   // [n_experts + 1]
     int   *act_exp;   // [n_experts] active expert ids
     int   *layer_n_act_exp; // [n_apps_cap] immutable per-application active expert count
+    int   *layer_n_grp;     // [n_apps_cap] immutable per-application grouped routed rows (nb > 1)
+    int   *layer_k_eff;     // [n_apps_cap] immutable per-application active top-k count (nb == 1)
     int   *grp_tok;   // [nb * n_used] token index b for each grouped entry
     int   *bs_to_grp; // [nb * n_used] maps (b * n_used + slot) -> grouped entry index
     float *moe_xin;   // [nb * n_used, dim] gathered inputs in expert-grouped order
@@ -129,7 +131,7 @@ static void q4e_scratch_free(Q4eScratch *S) {
     free(S->qsa_k_f32); free(S->qsa_v_f32);
     free(S->router_lg); free(S->topk_id); free(S->topk_w); free(S->sh_gw);
     free(S->moe_h); free(S->sh_h);
-    free(S->exp_cnt); free(S->exp_off); free(S->act_exp); free(S->layer_n_act_exp); free(S->grp_tok); free(S->bs_to_grp);
+    free(S->exp_cnt); free(S->exp_off); free(S->act_exp); free(S->layer_n_act_exp); free(S->layer_n_grp); free(S->layer_k_eff); free(S->grp_tok); free(S->bs_to_grp);
     free(S->moe_xin); free(S->moe_yout);
     free(S->thr_tmp); free(S->thr_kv); free(S->hc_thr_buf); free(S->hc_inj_part);
     free(S->sh_qx); free(S->sh_sx); free(S->sh_sum8); free(S->sh_sum16); free(S->sh_sum32);
@@ -215,6 +217,8 @@ static Q4eScratch *q4e_scratch_ensure(RqCtx *c, int nb) {
     S->layer_qsa_n_uniq = calloc((size_t)S->n_apps_cap, sizeof(int));
     S->layer_qsa_pool_mode = calloc((size_t)S->n_apps_cap, sizeof(int));
     S->layer_n_act_exp = calloc((size_t)S->n_apps_cap, sizeof(int));
+    S->layer_n_grp = calloc((size_t)S->n_apps_cap, sizeof(int));
+    S->layer_k_eff = calloc((size_t)S->n_apps_cap, sizeof(int));
 
     S->router_lg = malloc((size_t)nb * S->n_experts * sizeof(float));
     S->topk_id   = malloc((size_t)nb * S->n_used * sizeof(int));
@@ -284,7 +288,7 @@ static Q4eScratch *q4e_scratch_ensure(RqCtx *c, int nb) {
         !S->qkv || !S->z || !S->alpha || !S->beta || !S->dn_out ||
         !S->q_full || !S->k_cur || !S->v_cur || !S->att_out || !S->idx_q || !S->idx_k_tmp || !S->qsa_sel || !S->qsa_nsel ||
         !S->qsa_part_acc || !S->qsa_part_ml ||
-        !S->layer_qsa_n_uniq || !S->layer_qsa_pool_mode || !S->layer_n_act_exp ||
+        !S->layer_qsa_n_uniq || !S->layer_qsa_pool_mode || !S->layer_n_act_exp || !S->layer_n_grp || !S->layer_k_eff ||
         !S->router_lg || !S->topk_id || !S->topk_w || !S->sh_gw || !S->moe_h || !S->sh_h ||
         !S->exp_cnt || !S->exp_off || !S->act_exp || !S->grp_tok || !S->bs_to_grp ||
         !S->moe_xin || !S->moe_yout ||
@@ -306,6 +310,8 @@ static void q4e_prepare_qsa_bufs(Q4eScratch *Sc, const RqModel *m, const RqSeq *
         memset(Sc->layer_qsa_n_uniq, 0, (size_t)Sc->n_apps_cap * sizeof(int));
         memset(Sc->layer_qsa_pool_mode, 0, (size_t)Sc->n_apps_cap * sizeof(int));
         memset(Sc->layer_n_act_exp, 0, (size_t)Sc->n_apps_cap * sizeof(int));
+        memset(Sc->layer_n_grp, 0, (size_t)Sc->n_apps_cap * sizeof(int));
+        memset(Sc->layer_k_eff, 0, (size_t)Sc->n_apps_cap * sizeof(int));
     }
     if (q->idx_kpool <= 0) return;
     const int kpool = q->idx_kpool;
@@ -593,9 +599,10 @@ static inline float q4e_softplus(float x) {
 }
 
 #include "q4t_kern.h"
+#include "q3t_kern.h"
 
 static inline size_t q4e_row_bytes(int type, int k) {
-    if (type == GGML_Q4T)    return 0;
+    if (type == GGML_Q4T || type == GGML_Q3T) return 0;
     if (type == GGML_F16)    return (size_t)k * 2;
     if (type == GGML_Q4_0)   return (size_t)(k / 32) * 18;
     if (type == GGML_Q4_1)   return (size_t)(k / 32) * 20;
@@ -609,6 +616,8 @@ static inline size_t q4e_row_bytes(int type, int k) {
 static inline const uint8_t *q4e_expert_rows(const QuantizedTensor *t, int rpe, int k, int e) {
     if (t->type == GGML_Q4T)
         return t->b + (size_t)e * q4t_tensor_bytes(rpe, k);
+    if (t->type == GGML_Q3T)
+        return t->b + (size_t)e * q3t_tensor_bytes(rpe, k);
     return t->b + (size_t)e * rpe * q4e_row_bytes(t->type, k);
 }
 
@@ -972,6 +981,14 @@ static inline void q4e_mat_raw(int type, const uint8_t *wb, size_t rb, int k, co
     if (type == GGML_Q4T) {
         for (int i = i0; i < i1; i++) {
             q4t_dequant_row(wb, i, k, tmp);
+            for (int t = 0; t < nb; t++)
+                out[(size_t)t * ldo + i] = rq_dot16(tmp, x + (size_t)t * ldx, k);
+        }
+        return;
+    }
+    if (type == GGML_Q3T) {
+        for (int i = i0; i < i1; i++) {
+            q3t_dequant_row(wb, i, k, tmp);
             for (int t = 0; t < nb; t++)
                 out[(size_t)t * ldo + i] = rq_dot16(tmp, x + (size_t)t * ldx, k);
         }
@@ -7149,6 +7166,26 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                 }
                 float inv_w = wsum > 0.0f ? (1.0f / wsum) : 1.0f;
                 for (int k = 0; k < K_u; k++) ws[k] *= inv_w;
+                if (m->moe_k > 0 || m->moe_mass > 0.0f) {
+                    int k_cap = (m->moe_k > 0 && m->moe_k < K_u) ? m->moe_k : K_u;
+                    int k_eff = k_cap;
+                    if (m->moe_mass > 0.0f) {
+                        int kmin = m->moe_min_k > 0 ? m->moe_min_k : 2;
+                        if (kmin > k_cap) kmin = k_cap;
+                        float cum = 0.0f;
+                        for (int k = 0; k < k_cap; k++) {
+                            cum += ws[k];
+                            if (k + 1 >= kmin && cum >= m->moe_mass) { k_eff = k + 1; break; }
+                        }
+                    }
+                    if (k_eff < K_u) {
+                        float ks = 0.0f;
+                        for (int k = 0; k < k_eff; k++) ks += ws[k];
+                        float inv_k = ks > 0.0f ? (1.0f / ks) : 1.0f;
+                        for (int k = 0; k < k_eff; k++) ws[k] *= inv_k;
+                        for (int k = k_eff; k < K_u; k++) { ids[k] = -1; ws[k] = 0.0f; }
+                    }
+                }
             }
             if (gu_qmode == 32) {
                 int32_t *s32 = (Q4E_Q8_NEEDS_SUM32 || gu_gw->type != GGML_Q8_0) ? Sc->sh_sum32 : NULL;
@@ -7161,8 +7198,10 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
             if (nb > 1) {
                 memset(Sc->exp_cnt, 0, (size_t)E * sizeof(int));
                 for (int b = 0; b < nb; b++)
-                    for (int slot = 0; slot < K_u; slot++)
-                        Sc->exp_cnt[Sc->topk_id[(size_t)b * K_u + slot]]++;
+                    for (int slot = 0; slot < K_u; slot++) {
+                        int e = Sc->topk_id[(size_t)b * K_u + slot];
+                        if (e >= 0) Sc->exp_cnt[e]++;
+                    }
                 int nact = 0, pos = 0;
                 for (int e = 0; e < E; e++) {
                     Sc->exp_off[e] = pos;
@@ -7174,10 +7213,12 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                 }
                 Sc->exp_off[E] = pos;
                 Sc->layer_n_act_exp[a_idx] = nact;
+                Sc->layer_n_grp[a_idx] = pos;
                 for (int b = 0; b < nb; b++) {
                     const float *xb = Sc->cur + (size_t)b * D;
                     for (int slot = 0; slot < K_u; slot++) {
                         int e = Sc->topk_id[(size_t)b * K_u + slot];
+                        if (e < 0) { Sc->bs_to_grp[(size_t)b * K_u + slot] = -1; continue; }
                         int gi = Sc->exp_off[e] + Sc->exp_cnt[e]++;
                         Sc->grp_tok[gi] = b;
                         Sc->bs_to_grp[(size_t)b * K_u + slot] = gi;
@@ -7189,7 +7230,7 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                     // For small MTP verify batches (nb <= 8), gather moe_qx right here -> saves 40 barriers/pass!
                     const int qxs = D + 64, sxs = D >> 5, s16s = D >> 4, s32s = D >> 5;
                     const int copy_s32 = (gu_qmode == 256 || Q4E_Q8_NEEDS_SUM32 || gu_gw->type != GGML_Q8_0);
-                    for (int gi = 0; gi < nb * K_u; gi++) {
+                    for (int gi = 0; gi < pos; gi++) {
                         int b = Sc->grp_tok[gi];
                         memcpy(Sc->moe_qx + (size_t)gi * qxs, Sc->sh_qx + (size_t)b * qxs, (size_t)D * sizeof(int8_t));
                         memcpy(Sc->moe_sx + (size_t)gi * sxs, Sc->sh_sx + (size_t)b * sxs, (size_t)sxs * sizeof(float));
@@ -7199,13 +7240,18 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                             memcpy(Sc->moe_sum32 + (size_t)gi * s32s, Sc->sh_sum32 + (size_t)b * s32s, (size_t)s32s * sizeof(int32_t));
                     }
                 }
+            } else {
+                int ke = 0;
+                while (ke < K_u && Sc->topk_id[ke] >= 0) ke++;
+                Sc->layer_k_eff[a_idx] = ke;
             }
             PH_END
 
             if (gu_qmode && nb > 8) {
                 const int qxs = D + 64, sxs = D >> 5, s16s = D >> 4, s32s = D >> 5;
                 const int copy_s32 = (gu_qmode == 256 || Q4E_Q8_NEEDS_SUM32 || gu_gw->type != GGML_Q8_0);
-                PH_BEGIN(nb * K_u, 1)
+                const int n_grp_g = Sc->layer_n_grp[a_idx];
+                PH_BEGIN(n_grp_g, 1)
                 for (int gi = lo; gi < hi; gi++) {
                     int b = Sc->grp_tok[gi];
                     memcpy(Sc->moe_qx + (size_t)gi * qxs, Sc->sh_qx + (size_t)b * qxs, (size_t)D * sizeof(int8_t));
@@ -7232,9 +7278,10 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
             Q4E_PT(7); // hc_ffn + moe_route + pack
             if (nb == 1) {
                 // Fast single-token decode path: separate balanced shared-expert phase avoids Q8_0 tail-imbalance.
+                const int k_eff = Sc->layer_k_eff[a_idx];
                 const int n_exp_blks = (I + 15) / 16;
                 const int n_sh_blks = (Is + 15) / 16;
-                const int routed_items = K_u * n_exp_blks;
+                const int routed_items = k_eff * n_exp_blks;
                 Q4eQxView sh_qx_1 = q4e_sh_qx_view(Sc, D);
                 PH_BEGIN(n_sh_blks, 1)
                 for (int blk = lo; blk < hi; blk++) {
@@ -7322,7 +7369,7 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                 float *out = Sc->blk_out;
                 float sgw = Sc->sh_gw[0];
                 for (int i = i0; i < i1; i++) out[i] *= sgw;
-                for (int slot = 0; slot < K_u; slot++) {
+                for (int slot = 0; slot < k_eff; slot++) {
                     int e = Sc->topk_id[slot];
                     float w = Sc->topk_w[slot];
                     const uint8_t *db = q4e_expert_rows(&L->down_exps, D, I, e);
@@ -7417,11 +7464,12 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                 PH_END_NOEPI
 
                 Q4E_PT(8); // moe_gu
+                const int n_grp = Sc->layer_n_grp[a_idx];
                 const int dn_qmode = (nb >= 2) ? q4e_mat_qx_mode(&L->down_exps, I) : 0;
                 const int sh_dn_qmode = (nb >= 2 && Is <= Sc->sh_qx_k) ? q4e_mat_qx_mode(&L->sh_down, Is) : 0;
                 Q4eQxView sh_dn_qx = q4e_sh_qx_view(Sc, Is);
                 if (dn_qmode || sh_dn_qmode) {
-                    const int n_moe_rows = dn_qmode ? nb * K_u : 0;
+                    const int n_moe_rows = dn_qmode ? n_grp : 0;
                     const int n_sh_rows = sh_dn_qmode ? nb : 0;
                     PH_BEGIN(n_moe_rows + n_sh_rows, 1)
                     if (dn_qmode && lo < n_moe_rows) {
@@ -7485,6 +7533,7 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                             float *out = Sc->blk_out + (size_t)b * D + j0;
                             for (int slot = 0; slot < K_u; slot++) {
                                 int gi = Sc->bs_to_grp[(size_t)b * K_u + slot];
+                                if (gi < 0) break;
                                 float w = Sc->topk_w[(size_t)b * K_u + slot];
                                 const float *yo = yloc + (size_t)gi * 128;
                                 for (int j = 0; j < jn; j++) out[j] += w * yo[j];
@@ -7541,7 +7590,7 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                 Q4E_PT(9); // moe_dn
                 PH_BEGIN(nb, 1)
 #if defined(__AVX512F__) && !defined(GWENEDEG_GENERIC)
-                if (K_u == 8 && (D & 15) == 0) {
+                if (K_u == 8 && n_grp == nb * K_u && (D & 15) == 0) {
                     // 8-slot register-fused AVX-512 scatter: 9x less blk_out traffic + prefetch scattered moe_yout rows!
                     for (int b = lo; b < hi; b++) {
                         float *out = Sc->blk_out + (size_t)b * D;
@@ -7583,9 +7632,16 @@ static int q4e_pass(RqCtx *c, RqSeq *s, const int *tokens, int nb, float *logits
                     for (int i = 0; i < D; i++) out[i] *= sgw;
                     for (int slot = 0; slot < K_u; slot++) {
                         int gi = Sc->bs_to_grp[(size_t)b * K_u + slot];
+                        if (gi < 0) break;
                         float w = Sc->topk_w[(size_t)b * K_u + slot];
                         const float *yo = Sc->moe_yout + (size_t)gi * D;
-                        for (int i = 0; i < D; i++) out[i] += w * yo[i];
+                        int i = 0;
+#if defined(__AVX512F__) && !defined(GWENEDEG_GENERIC)
+                        __m512 vw = _mm512_set1_ps(w);
+                        for (; i + 16 <= D; i += 16)
+                            _mm512_storeu_ps(out + i, _mm512_fmadd_ps(vw, _mm512_loadu_ps(yo + i), _mm512_loadu_ps(out + i)));
+#endif
+                        for (; i < D; i++) out[i] += w * yo[i];
                     }
                 }
                 PH_END_NOEPI

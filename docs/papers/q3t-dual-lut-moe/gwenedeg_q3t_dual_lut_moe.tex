@@ -1,0 +1,447 @@
+\documentclass[10pt,twocolumn,letterpaper]{article}
+
+\usepackage[margin=0.64in,top=0.76in,bottom=0.70in,headheight=19pt,columnsep=0.24in]{geometry}
+\usepackage{mathpazo}
+\usepackage[scaled=0.90]{helvet}
+\usepackage{courier}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{color}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{fancyhdr}
+\usepackage[colorlinks=true,linkcolor=linkblue,citecolor=linkblue,urlcolor=linkblue]{hyperref}
+
+\definecolor{linkblue}{rgb}{0.10,0.32,0.62}
+\definecolor{rulegray}{rgb}{0.75,0.77,0.80}
+\definecolor{muted}{rgb}{0.40,0.43,0.48}
+
+\newcommand{\toprule}{\noalign{\hrule height 0.85pt}\noalign{\vskip 2.5pt}}
+\newcommand{\midrule}{\noalign{\vskip 2.0pt}\noalign{\hrule height 0.45pt}\noalign{\vskip 2.5pt}}
+\newcommand{\bottomrule}{\noalign{\vskip 2.0pt}\noalign{\hrule height 0.85pt}}
+
+\makeatletter
+\renewcommand\section{\@startsection{section}{1}{\z@}%
+  {-1.4ex \@plus -0.4ex \@minus -0.2ex}%
+  {0.7ex \@plus 0.2ex}%
+  {\normalfont\large\bfseries\sffamily}}
+\renewcommand\subsection{\@startsection{subsection}{2}{\z@}%
+  {-1.0ex \@plus -0.3ex \@minus -0.1ex}%
+  {0.4ex \@plus 0.1ex}%
+  {\normalfont\normalsize\bfseries\sffamily}}
+\makeatother
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\sffamily\textcolor{muted}{Q3T: Dual-LUT Ternary-Logic 3-Bit Pre-Tiled Quantization for Zero-Repack MoE CPU Inference}}
+\fancyhead[R]{\footnotesize\sffamily\textcolor{muted}{\thepage}}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{rulegray}\leaders\hrule height \headrulewidth\hfill}}
+
+\setlength{\parskip}{1.5pt}
+\setlength{\parindent}{1em}
+\setlength{\textfloatsep}{6pt plus 2pt minus 2pt}
+\setlength{\dbltextfloatsep}{6pt plus 2pt minus 2pt}
+\setlength{\intextsep}{6pt plus 2pt minus 2pt}
+
+\newcommand{\gw}{\textsc{Gwenedeg}}
+
+\begin{document}
+
+\twocolumn[{%
+\begin{center}
+  {\LARGE\bfseries\sffamily Q3T: Dual-LUT Ternary-Logic 3-Bit Pre-Tiled Quantization\\[3pt]
+  and Adaptive Mass Pruning for Zero-Repack Hybrid MoE CPU Inference\par}
+  \vspace{8pt}
+  {\normalsize\sffamily Jean-Christophe Hoelt}\\[2pt]
+  {\small\sffamily Fovea (\href{https://fovea.cc/gwenedeg/}{fovea.cc/gwenedeg}) \quad$\cdot$\quad
+  \href{https://github.com/j3k0/gwenedeg}{github.com/j3k0/gwenedeg} \quad$\cdot$\quad December 29, 2026}
+\end{center}
+\vspace{4pt}
+\begin{center}
+\begin{minipage}{0.94\textwidth}
+\small
+\noindent\textbf{Abstract.}\;
+Sparse Mixture-of-Experts (MoE) language models with 256 routed experts per layer---such as
+\texttt{Qwen4-35B-A3B} (32.2B MoE weights across 40 layers plus a 3.5B dense hybrid DeltaNet/QSA trunk)---hit a dual
+\emph{capacity and bandwidth wall} on 30\,GiB CPU-only servers. Standard 4-bit GGML formats (\texttt{IQ4\_XS},
+\texttt{Q4\_K}) require load-time repacking into SIMD-friendly anonymous RAM ($\sim$19.9--23.6\,GiB peak RSS,
+12.3\,s startup), pushing shared 30\,GiB hosts into swap while spending 36--46\% of Multi-Token Prediction (MTP)
+speculative verify latency streaming routed expert weights from DRAM. Existing 3-bit GGML formats
+(\texttt{Q3\_K}, \texttt{IQ3\_XXS}) reduce file size but rely on complex bit-sliced unpacking or multi-table lookups
+that sacrifice SIMD throughput unless repacked back into anonymous RAM.
+
+We introduce \textbf{\texttt{Q3T}} (\texttt{GGML\_Q3T = 201}), a 3.50\,bpw SIMD-native pre-tiled 3-bit weight format
+(\texttt{16$\times$64} tile = \texttt{448\,B} = 7 cache lines) engineered for direct \texttt{mmap} streaming with
+\emph{zero load-time MoE repack}. Its core algorithmic primitive is \textbf{Dual-LUT Ternary-Logic Unpacking}:
+by storing high bits byte-aligned across 8 sub-chunks (\texttt{qh[64]}) and constructing two 16-byte \texttt{vpshufb}
+tables (\texttt{lut\_b2} reading bit~2 while ignoring bit~3, and \texttt{lut\_b3} reading bit~3 while ignoring bit~2),
+a single pair extraction \texttt{hp = (qh >> sh) \& 0x0C} serves two consecutive sub-chunks via
+\texttt{vpternlogd(raw, 0x03, hp, 0xEA)} + \texttt{vpshufb}---reducing each 512-weight group to \textbf{3 cache-line
+loads} ($-25\%$ vs.\ \texttt{Q4T}), zero mask registers, zero horizontal reductions, and \textbf{0-ULP bit-exact
+parity} across AVX-512 VNNI, AVX2+F16C, scalar, and all batch sizes $n_b \in [1, 512]$. Paired with zero-spill
+lane-aliased \texttt{BN=4/8} verify microkernels, multi-start Lloyd-Max quantization (15.70\,dB mean SQNR), and an
+orthogonal opt-in \textbf{Adaptive Cumulative-Mass Expert Pruning} (\texttt{--moe-mass}) with immutable
+per-application synchronization counts under lock-free work-stealing, \texttt{Q3T} beats 4-bit \texttt{Q4T} across
+every batch size (\textbf{1.14$\times$} at $n_b{=}5$, \textbf{1.50$\times$} at $n_b{=}7$: 2,242\,GOPS) and lifts
+live \texttt{Qwen4-35B-A3B} on a 16-vCPU Zen~4 host from \textbf{458.4 $\to$ 564.4\,tok/s} prefill (+23.1\%),
+\textbf{41.8 $\to$ 49.7\,tok/s} exact MTP-G4 code decode (+18.9\%), and \textbf{86.69 $\to$ 46.33\,ms} 40-layer
+verify latency while cutting peak RSS by \textbf{40.3\%} (19.93 $\to$ 11.89\,GiB) and startup by \textbf{3.6--15.4$\times$}
+with 100\% 0-ULP \texttt{plain == MTP} parity.
+\end{minipage}
+\end{center}
+\vspace{6pt}
+}]
+
+\section{Introduction}
+\label{sec:intro}
+
+Self-hosted CPU inference of frontier sparse MoE models faces a structural tension between memory capacity, startup
+latency, and SIMD execution efficiency. Consider \texttt{Qwen4-35B-A3B-UD-IQ4\_XS} on a 16-vCPU, 30\,GiB RAM AMD EPYC
+Genoa (Zen~4) server that also runs background application services leaving $\sim$20\,GiB of available RAM. Its
+weights are split into two shards: Shard~2 (11\,GiB) holds the \texttt{per\_layer\_token\_embd} n-gram table
+(\texttt{MADV\_RANDOM} paged on demand), while Shard~1 (19.11\,GiB) contains 3.5\,GiB of high-precision dense trunk
+weights (\texttt{Q5\_K}/\texttt{Q6\_K}/\texttt{Q8\_0}) and 15.6\,GiB of routed MoE experts
+(\texttt{blk.0..39.ffn\_\{gate,up,down\}\_exps.weight}: 80 \texttt{IQ4\_XS} and 40 \texttt{Q4\_K} 3D tensors,
+32.21B parameters).
+
+To achieve competitive AVX-512 VNNI (\texttt{vpdpbusd}) throughput, engines typically repack GGML super-blocks at
+load time into 16-row SIMD tiles (\texttt{--repack}). On \texttt{Qwen4-35B-A3B}, however, load-time repacking of all
+120 MoE expert tensors allocates $\sim$19.9\,GiB of anonymous RAM and takes \textbf{12.3\,s} per process launch,
+exceeding the host's clean RAM headroom and inducing intermittent swap thrashing during speculative verification
+($n_b{=}5$ verify latency fluctuates from 56.6\,ms to 86.7\,ms). Conversely, skipping \texttt{--repack} keeps RSS low
+(13.96\,GiB) but collapses prefill and decode throughput due to strided super-block dequantization.
+
+Pre-tiled 4-bit formats such as \texttt{Q4T} (4.50\,bpw, 576\,B per \texttt{16$\times$64} tile) eliminate load-time
+repacking, yet expanding 32.21B MoE weights from 4.25\,bpw \texttt{IQ4\_XS} to 4.50\,bpw \texttt{Q4T} \emph{increases}
+MoE footprint to 18.12\,GB (+3.5\,GB dense trunk = 21.6\,GB), still overflowing a 20\,GiB RAM budget. Moving routed
+experts to 3-bit precision solves the capacity wall---shrinking 32.21B MoE weights to $\sim$13.1\,GiB---but existing
+3-bit formats (\texttt{Q3\_K}, \texttt{IQ3\_XXS}, \texttt{IQ3\_S}) pack weights into 256-element super-blocks with
+multi-stage bit-slicing, sign bitmasks, or 9-bit codebook indices that incur heavy AVX-512/AVX2 unpack overhead
+unless repacked at load time.
+
+We resolve both walls simultaneously with two complementary techniques implemented in \gw{}:
+\begin{enumerate}\setlength{\itemsep}{1pt}
+  \item \textbf{\texttt{Q3T} (\texttt{GGML\_Q3T = 201}):} A 3.50\,bpw pre-tiled 3-bit weight format
+  (\texttt{16$\times$64} = 448\,B = 7 cache lines) with \emph{Dual-LUT Ternary-Logic Unpacking}, zero-spill
+  lane-aliased \texttt{BN=4/8} single-pass verify kernels, and multi-start Lloyd-Max quantization. It streams
+  directly via \texttt{mmap} with 0\,ms MoE repack, zero anonymous MoE RAM, 1.14--1.50$\times$ higher microkernel
+  throughput than 4-bit \texttt{Q4T}, and 0-ULP cross-ISA bit-exactness.
+  \item \textbf{Adaptive Cumulative-Mass Expert Pruning (\texttt{--moe-mass}):} An orthogonal opt-in runtime
+  pruner that retains the minimal sorted top-$K$ prefix capturing cumulative router mass $\tau_m$, achieving
+  $-0.05\%$ $\Delta$PPL and 2.6$\times$ lower KL divergence than static top-6 pruning, backed by an immutable
+  per-application synchronization invariant that eliminates a subtle lock-free work-stealing race/deadlock.
+\end{enumerate}
+
+\section{The Q3T Format and Dual-LUT Microkernels}
+\label{sec:q3t}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.96\textwidth]{figs/fig1_q3t_datapath.pdf}
+  \caption{(a) Exact 448-byte (7 cache-line) on-disk geometry of a \texttt{Q3tTile} covering 16 output rows $\times$
+  64 input columns (two 32-weight groups with per-32 FP16 scales). (b) Dual-LUT ternary-logic unpacking on AVX-512
+  VNNI: a single 2-bit pair extraction \texttt{hp = (qh << 2) \& 0x0C} serves two consecutive sub-chunks via
+  \texttt{vpternlogd(0xEA)} and \texttt{vpshufb} against complementary 16-byte tables \texttt{lut\_b2} and
+  \texttt{lut\_b3}. Identical bytes execute natively on AVX2+F16C with 0-ULP bit-exact parity.}
+  \label{fig:datapath}
+\end{figure*}
+
+\subsection{Cache-Line-Aligned 448-Byte Tile Geometry}
+
+Each \texttt{Q3T} matrix (or 3D expert slice) begins with a 64-byte aligned \texttt{Q3tHeader} containing magic
+bytes \texttt{"Q3T\textbackslash 0"}, version~1, flags, \texttt{nrows}, \texttt{ncols}, an 8-entry signed
+\texttt{int8} codebook \texttt{lut[8]} with entries in $[-127, +127]$ (strictly forbidding $-128$ to prevent
+\texttt{int8} negation overflow on AVX2), and 40 zero-verified reserved bytes. Following the header are
+$\lceil M/16 \rceil \times \lceil K/64 \rceil$ contiguous \texttt{Q3tTile} structures (Figure~\ref{fig:datapath}a):
+\begin{itemize}\setlength{\itemsep}{1pt}
+  \item \textbf{CL~0 (64\,B):} \texttt{d0[16]} (32\,B) and \texttt{d1[16]} (32\,B), IEEE-754 FP16 scales for
+  Group~0 (cols $0\dots 31$) and Group~1 (cols $32\dots 63$). Per-32 FP16 scaling matches \gw{}'s existing
+  \texttt{mode~32} symmetric \texttt{int8} activation quantization (\texttt{q4e\_k\_prequant32}), avoiding any
+  extra activation pass and yielding substantially higher 3-bit SQNR than coarse 256-weight super-blocks.
+  \item \textbf{CL~1--2 (128\,B):} \texttt{ql0[2][64]}, storing the low 2~bits of all 512 weights in Group~0.
+  At byte offset \texttt{pos = rm*4 + lane} ($r_m \in [0,15]$, $\text{lane} \in [0,3]$), \texttt{ql0[0][pos]} packs
+  sub-chunks $s \in \{0,1,2,3\}$ at bit offsets $0, 2, 4, 6$, and \texttt{ql0[1][pos]} packs $s \in \{4,5,6,7\}$.
+  \item \textbf{CL~3 (64\,B):} \texttt{qh0[64]}, storing the high 1~bit (MSB, bit~2 of the 3-bit index) of all 512
+  weights in Group~0, packed \emph{byte-aligned}: bit $s \in [0,7]$ of \texttt{qh0[rm*4 + lane]} is the high bit of
+  weight $(r_m, 4s + \text{lane})$.
+  \item \textbf{CL~4--6 (192\,B):} Identical \texttt{ql1[2][64]} and \texttt{qh1[64]} layout for Group~1.
+\end{itemize}
+Total tile size is $64 + 192 + 192 = \mathbf{448\text{\,bytes}}$ ($7 \times 64$\,B cache lines = \textbf{3.50\,bpw}),
+22.2\% smaller than \texttt{Q4T} (576\,B) and $\sim$26--30\% smaller than repacked \texttt{IQ4\_XS}/\texttt{Q4\_K}.
+
+\subsection{Dual-LUT Ternary-Logic Unpacking}
+
+A naive 3-bit AVX-512 kernel stores high bits as eight \texttt{uint64\_t} bitmasks (\texttt{\_\_mmask64}) and merges
+them via \texttt{kmovq} + \texttt{vpaddb\{k\}}. While fast on AVX-512, bitmask-packed high bits are expensive to
+expand into byte lanes on AVX2 CPUs lacking \texttt{\_\_mmask64} registers. Conversely, storing \texttt{qh}
+byte-aligned normally requires a shift, mask (\texttt{\& 0x04}), and OR per sub-chunk---3 vector ops for every 64
+weights.
+
+We observe that \texttt{vpshufb} indexes a \textbf{16-entry} table (4~bits), whereas a 3-bit codebook only uses 8
+entries. We exploit the unused fourth index bit by constructing two complementary 16-byte shuffle tables from the
+8-entry codebook $L[0\dots 7]$:
+\begin{align}
+  \texttt{lut\_b2}[i] &= L\big[\,(i \bmod 4) + 4 \cdot ((i \gg 2) \,\&\, 1)\,\big], \label{eq:lutb2}\\
+  \texttt{lut\_b3}[i] &= L\big[\,(i \bmod 4) + 4 \cdot ((i \gg 3) \,\&\, 1)\,\big]. \label{eq:lutb3}
+\end{align}
+Here \texttt{lut\_b2} treats bit~2 as the 3-bit MSB and is invariant to bit~3, while \texttt{lut\_b3} treats bit~3
+as the MSB and is invariant to bit~2. Consequently, extracting a 2-bit pair from \texttt{qh} into bits $[3{:}2]$
+serves \emph{two} consecutive sub-chunks $s = 2k$ and $s = 2k+1$ (Figure~\ref{fig:datapath}b):
+\begin{align*}
+  \texttt{hp}_0 &= (\texttt{qh} \ll 2) \,\&\, \texttt{0x0C} \quad (\text{bit }2=h_0,\ \text{bit }3=h_1), \\
+  \texttt{hp}_1 &= \texttt{qh} \,\&\, \texttt{0x0C}         \quad (\text{bit }2=h_2,\ \text{bit }3=h_3), \\
+  \texttt{hp}_2 &= (\texttt{qh} \gg 2) \,\&\, \texttt{0x0C} \quad (\text{bit }2=h_4,\ \text{bit }3=h_5), \\
+  \texttt{hp}_3 &= (\texttt{qh} \gg 4) \,\&\, \texttt{0x0C} \quad (\text{bit }2=h_6,\ \text{bit }3=h_7).
+\end{align*}
+Because 16-bit vector shifts (\texttt{vpsllw}/\texttt{vpsrlw}) can only leak cross-byte bits outside mask
+\texttt{0x0C}, every $\texttt{hp}_k$ has bits $7\dots 4$ and $1\dots 0$ guaranteed zero. On AVX-512 VNNI, combining
+low 2~bits and high pair reduces to a \textbf{single} ternary-logic instruction with truth table
+$\texttt{0xEA} \equiv (A \,\&\, B) \mid C$:
+\[
+  \texttt{idx}_s = \texttt{vpternlogd}(\texttt{raw}_s,\, \texttt{0x03},\, \texttt{hp}_{\lfloor s/2 \rfloor},\, \texttt{0xEA}),
+\]
+followed immediately by \texttt{vpshufb(lut\_b2/b3, idx\_s)}. Because bit~7 of $\texttt{idx}_s$ is always 0,
+\texttt{vpshufb} never triggers its sign-zeroing path.
+
+For a full 512-weight group (16 rows $\times$ 32 cols), \texttt{Q3T} executes only \textbf{3 aligned 64\,B loads}
+(\texttt{ql[0]}, \texttt{ql[1]}, \texttt{qh}) versus 4 loads in \texttt{Q4T}, uses zero mask registers, and performs
+zero horizontal reductions (the K-interleaved 4-byte row layout maps directly to 16 independent \texttt{int32} lanes
+in \texttt{vpdpbusd}). On AVX-512 VNNI, codebook entries are biased by $+128$ (\texttt{lut[i] \textasciicircum{} 0x80})
+for unsigned-by-signed \texttt{vpdpbusd}, subtracting $128 \cdot \text{sumx32}[g]$ once per 32-weight group. On
+AVX2+F16C, the exact same on-disk bytes use signed/magnitude table pairs (\texttt{li8\_b2/b3}, \texttt{labs\_b2/b3})
+with \texttt{vpmaddubsw($|w|$, sign($x, w$))} $\to$ \texttt{vpmaddwd($\cdot, 1$)}; since $|w| \le 127$ and
+$|x| \le 127$, pairwise products satisfy $2 \cdot 127^2 = 32{,}258 \le 32{,}767$ (overflow-free), yielding
+\textbf{0-ULP bit-exact identity} across AVX-512 VNNI, AVX2+F16C, and scalar reference code.
+
+\subsection{Zero-Spill Lane-Aliased Verify Kernels}
+
+During MTP speculative decoding with draft lengths $G{=}4$ ($n_b{=}5$) and $G{=}6$ ($n_b{=}7$), standard power-of-two
+microkernels (\texttt{b4+b1} or \texttt{b4+b2+b1}) stream every expert tile 2--3$\times$ from DRAM. Conversely,
+handling variable $n_b \in [2,7]$ with a runtime loop bound (\texttt{for (t=0; t<bn; t++)}) prevents GCC from
+register-allocating \texttt{ia[8]} and \texttt{f\_acc[8]}, spilling 16 ZMM vectors to the stack and degrading
+$n_b{=}7$ throughput to 1,391.8\,GOPS (Figure~\ref{fig:micro}b).
+
+Instead, we instantiate only \emph{two} compact compile-time-unrolled microkernels---\texttt{BN=4} (handling
+$\text{rem} \in [2,4]$) and \texttt{BN=8} (handling full 8-token strips and $\text{rem} \in [5,7]$)---plus a
+2-accumulator (\texttt{pa + pb}) \texttt{nb=1} GEMV strip. Unused lanes ($t \ge \text{bn}$) alias token~0's
+activation pointers (\texttt{bi = b0 + (t < bn ? t : 0)}) and are omitted only in the final store loop
+(\texttt{t < bn}). All 16 accumulators stay pinned in ZMM registers with zero stack spills and minimal L1i footprint,
+boosting \texttt{Q3T} at $n_b{=}5$ by \textbf{+41.5\%} (1,066 $\to$ 1,509\,GOPS) and at $n_b{=}7$ by \textbf{+61.1\%}
+(1,392 $\to$ 2,242\,GOPS, \textbf{1.50$\times$} faster than \texttt{Q4T}). An outer L2-aware token blocking factor
+($\text{TB}{=}64$ for slices $\le$256\,KiB such as MoE experts; $\text{TB}{=}512$ for dense matrices) preserves L2
+residency during long prefill.
+
+\section{Quantization and Page-Cache Residency}
+\label{sec:quant}
+
+\subsection{Per-Tensor Lloyd-Max and Multi-Start Scale Search}
+
+With only 8 discrete levels, naive per-group quantization ($d = \max|y| / 127$) wastes dynamic range whenever a
+single outlier pushes the remaining 31 weights onto the innermost levels ($\pm 14$). Our streaming multi-threaded
+converter (\texttt{tools/convert\_q3t.c}) applies a two-stage optimization per tensor:
+\begin{enumerate}\setlength{\itemsep}{1pt}
+  \item \textbf{Per-tensor 8-level Lloyd-Max codebook:} Sampling up to 131,072 group-amax-normalized weights across
+  all slices of a 3D expert tensor, we run 20 iterations of 1D $k$-means initialized from the Gaussian Lloyd-Max
+  centroids $\{-127, -79, -45, -14, +14, +45, +79, +127\}$, then rescale and enforce strictly increasing \texttt{int8}
+  levels in $[-127, +127]$.
+  \item \textbf{Multi-start least-squares FP16 scale search:} For each 32-weight group, we launch 3 initial scales
+  $\{0.72, 0.96, 1.18\} \times (\max|y| / \max|L|)$, run 4 iterations of exact coordinate descent
+  $d \leftarrow (\sum y_j q_j) / (\sum q_j^2)$, round $d$ to IEEE-754 FP16, and select the candidate minimizing exact
+  post-FP16 squared error $\sum (y_j - \hat{d} q_j)^2$.
+\end{enumerate}
+Converting all 120 routed MoE tensors of \texttt{Qwen4-35B-A3B-UD-IQ4\_XS} (32.21B weights, keeping the 3.5\,GiB
+dense trunk and \texttt{blk.40} MTP block verbatim at \texttt{Q5\_K}/\texttt{Q6\_K}/\texttt{Q8\_0}) finishes in
+\textbf{144.8\,s} on 16 Zen~4 threads, achieving \textbf{15.70\,dB mean SQNR} and shrinking Shard~1 from
+\textbf{19.11\,GiB $\to$ 15.98\,GiB} while symlinking Shard~2 (11\,GiB Engram PLE) with zero duplication.
+
+\subsection{Preserving Pre-Tiled Page Cache Under Hybrid Repack}
+
+In hybrid deployments (\texttt{Q3T} MoE experts + \texttt{--repack} for the 3.5\,GiB dense trunk), we uncovered a
+severe systems interaction in \texttt{src/model.c}: after repacking each dense tensor and dropping its source range
+with \texttt{madvise(MADV\_DONTNEED)} + \texttt{posix\_fadvise(POSIX\_FADV\_DONTNEED)}, the repacker executed a
+trailing whole-file \texttt{posix\_fadvise(fd, 0, 0, POSIX\_FADV\_DONTNEED)}. That single call silently evicted all
+13.1\,GiB of un-repacked \texttt{Q3T} experts back to SSD, causing 100-token prefill MoE latency to explode by
+\textbf{14$\times$} (81.6 $\to$ 1,115.5\,ms in \texttt{moe\_gu}). Removing the redundant whole-file eviction while
+retaining per-tensor range eviction immediately restored full RAM residency (zero swap, 3.4\,s total dense-only
+load time vs.\ 12.3\,s full repack).
+
+\section{Adaptive Mass Pruning and Lock-Free Concurrency}
+\label{sec:prune}
+
+Orthogonal to 3-bit expert compression, \texttt{Qwen4-35B-A3B} activates $K{=}8$ experts per token; across a 5-token
+MTP verify pass, the union of unique active experts expands to $\sim$28--32 per layer ($\sim$3.8$\times$ DRAM
+amplification). We implemented two opt-in deterministic pruning controls inside the router epilogue
+(\texttt{src/q4e.h}): a static top-$K$ cap (\texttt{--moe-k}) and \textbf{Adaptive Cumulative-Mass Pruning}
+(\texttt{--moe-mass} $\tau_m$, \texttt{--moe-min-k} $k_{\min}$). After sorting the top-8 normalized router weights
+$w_0 \ge w_1 \ge \dots \ge w_7$, adaptive pruning selects the smallest $k_{\text{eff}} \in [k_{\min}, K]$ such that
+$\sum_{j=0}^{k_{\text{eff}}-1} w_j \ge \tau_m$, renormalizes the kept prefix, and marks pruned slots with
+\texttt{ids[k] = -1}. High-entropy reasoning tokens automatically retain all 8 experts, while low-entropy syntax and
+boilerplate prune to 3--5 experts.
+
+\textbf{Lock-Free Work-Stealing Invariant.}
+Under \gw{}'s lock-free work-stealing thread pool (\texttt{RqSync}), worker threads synchronize across phases via
+\texttt{rq\_finish} ($\text{done} + \text{cnt} == \text{it.n}$) and \texttt{rq\_wait}. When all 8 experts are
+active, dynamic phase item counts (\texttt{routed\_items}, \texttt{n\_grp}) are constant across layers. Once
+adaptive pruning made $k_{\text{eff}}$ and $n_{\text{grp}}$ layer-dependent, reading them from single-layer scratch
+(\texttt{Sc->topk\_id}, \texttt{Sc->exp\_off[E]}) triggered both non-deterministic draft counts and a 16-thread
+\texttt{futex} deadlock: a briefly preempted worker lagging at layer $\ell$ could wake after threads $0\dots 14$ had
+already started layer $\ell{+}1$ and overwritten \texttt{exp\_off[E]}, causing the lagging thread to compute a
+mismatched \texttt{it.n}, steal phantom items from an already-completed phase, race with layer $\ell{+}1$, or miss
+the exact equality $\text{done} == \text{it.n}$. Storing both counts in immutable per-application arrays
+(\texttt{Sc->layer\_n\_grp[a\_idx]}, \texttt{Sc->layer\_k\_eff[a\_idx]}, mirroring \texttt{layer\_n\_act\_exp})
+eliminated the race completely: 10/10 repeated stress runs produced identical hashes, identical draft/accept counts
+(48 passes, 85 drafted, 47 accepted), and 0-ULP \texttt{plain == MTP} parity.
+
+\section{Evaluation}
+\label{sec:eval}
+
+All measurements were conducted on a 16-vCPU AMD EPYC Genoa (Zen~4, AVX-512 VNNI + BF16, 32\,MiB L3, 30\,GiB RAM,
+$\sim$20\,GiB available alongside host services) using GCC~14 (\texttt{-Ofast -march=native}), 16 threads,
+\texttt{-k q8-dot}, and deterministic greedy decoding (\texttt{-t 0}).
+
+\subsection{Isolated Microkernel Throughput and 0-ULP Parity}
+
+\begin{figure}[t]
+  \centering
+  \includegraphics[width=\columnwidth]{figs/fig2_microbench_q3t_vs_q4t.pdf}
+  \caption{(a) Isolated 16-thread AVX-512 VNNI sweep over 64 cold MoE experts (\texttt{512$\times$2048}, 29.4\,MB Q3T
+  vs.\ 37.8\,MB Q4T): \texttt{Q3T} outperforms 4-bit \texttt{Q4T} across all batch sizes, peaking at 3,761\,GOPS and
+  1.50$\times$ at $n_b{=}7$. (b) Eliminating runtime loop bounds via lane-aliased \texttt{BN=8} boosts $n_b{=}5$ by
+  +41.5\% and $n_b{=}7$ by +61.1\%.}
+  \label{fig:micro}
+\end{figure}
+
+Figure~\ref{fig:micro} evaluates \texttt{Q3T} side-by-side against \texttt{Q4T} over 64 cold \texttt{512$\times$2048}
+MoE experts (29.4\,MB vs.\ 37.8\,MB, exceeding L3 on \texttt{Q4T}) across $n_b \in \{1, 5, 7, 16, 64\}$. \texttt{Q3T}
+beats \texttt{Q4T} at every batch size: \textbf{873.7 vs.\ 845.7\,GOPS} (1.03$\times$) at $n_b{=}1$,
+\textbf{1,509.0 vs.\ 1,319.5\,GOPS} (\textbf{1.14$\times$}) at $n_b{=}5$ (MTP-G4),
+\textbf{2,242.1 vs.\ 1,490.4\,GOPS} (\textbf{1.50$\times$}) at $n_b{=}7$ (MTP-G6),
+\textbf{3,006.9 vs.\ 2,745.5\,GOPS} (1.10$\times$) at $n_b{=}16$, and
+\textbf{3,761.4 vs.\ 3,596.8\,GOPS} (1.05$\times$) at $n_b{=}64$. On our bit-exactness test suite covering shapes
+$\{19{\times}128, 64{\times}512, 512{\times}2048\}$, custom/default LUTs, unaligned row slices, and 13 batch sizes
+$n_b \in [1, 120]$, AVX-512 VNNI, AVX2+F16C, and scalar produce the exact same FNV-1a parity hash
+\texttt{0x357d69fb53d9dc56} (0-ULP difference).
+
+\subsection{Quality Pareto: Q3T and Adaptive Pruning}
+
+\begin{table}[t]
+\centering
+\caption{Quality evaluation on a 325-token mixed technical prose + C99 code corpus (\texttt{Qwen4-35B-A3B},
+$V{=}248{,}320$). Adaptive \texttt{--moe-mass} strictly dominates static \texttt{--moe-k}, and 3.50\,bpw \texttt{Q3T}
+outperforms static \texttt{--moe-k 6} on 4-bit weights.}
+\label{tab:quality}
+\scriptsize
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+\textbf{Configuration} & \textbf{PPL} & \textbf{$\Delta$PPL} & \textbf{Mean KL} & \textbf{Top-1} \\
+\midrule
+\texttt{UD-IQ4\_XS} ($K{=}8$, base)       & 6.0596 & $+0.00\%$  & 0.00000 & 100.0\% \\
+\texttt{UD-IQ4\_XS --moe-mass 0.95}       & 5.9825 & $-1.27\%$  & 0.01881 &  94.8\% \\
+\texttt{UD-IQ4\_XS --moe-mass 0.92}       & 6.0902 & $+0.51\%$  & 0.02884 &  92.6\% \\
+\texttt{UD-IQ4\_XS --moe-mass 0.88}       & 6.0569 & \textbf{$-$0.05\%} & \textbf{0.04959} & 90.5\% \\
+\texttt{UD-IQ4\_XS --moe-mass 0.85}       & 6.2944 & $+3.87\%$  & 0.07288 &  87.7\% \\
+\texttt{UD-IQ4\_XS --moe-mass 0.80}       & 6.3466 & $+4.74\%$  & 0.11637 &  86.8\% \\
+\midrule
+\texttt{UD-IQ4\_XS --moe-k 6} (static)    & 6.3321 & $+4.50\%$  & 0.13026 &  86.8\% \\
+\texttt{UD-IQ4\_XS --moe-k 5} (static)    & 6.6058 & $+9.01\%$  & 0.20447 &  81.5\% \\
+\texttt{UD-IQ4\_XS --moe-k 4} (static)    & 8.1093 & $+33.83\%$ & 0.38550 &  78.5\% \\
+\midrule
+\textbf{\texttt{Q3T} (3.50\,bpw, $K{=}8$)} & \textbf{6.2566} & \textbf{$+$3.25\%} & \textbf{0.09849} & \textbf{89.5\%} \\
+\texttt{Q3T --moe-mass 0.92}              & 6.2519 & $+3.17\%$  & 0.10849 &  87.7\% \\
+\texttt{Q3T --moe-mass 0.88}              & 6.3539 & $+4.86\%$  & 0.13041 &  87.4\% \\
+\texttt{Q3T --moe-k 6}                    & 6.4450 & $+6.36\%$  & 0.14893 &  86.2\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:quality} and Figure~\ref{fig:e2e}a report exact perplexity, $\Delta$PPL, mean KL divergence
+$D_{\text{KL}}(p_{\text{base}} \,\|\, p)$, and top-1 agreement against \texttt{UD-IQ4\_XS} ($K{=}8$) on a 325-token
+mixed systems-prose and C99 benchmark. Two findings stand out:
+\begin{itemize}\setlength{\itemsep}{1pt}
+  \item \textbf{Adaptive mass pruning dominates static top-$K$:} Static \texttt{--moe-k 6} degrades PPL by $+4.50\%$
+  (KL 0.1303) and \texttt{--moe-k 4} collapses ($+33.83\%$). In contrast, adaptive \texttt{--moe-mass 0.88} achieves
+  \textbf{$-0.05\%$ $\Delta$PPL} and \textbf{2.6$\times$ lower KL} (0.0496 vs.\ 0.1303) than static \texttt{--moe-k 6}.
+  \item \textbf{\texttt{Q3T} preserves strong fidelity at 3.50\,bpw:} Full-$K$ \texttt{Q3T} records $+3.25\%$ $\Delta$PPL
+  (KL 0.0985, 89.5\% top-1)---strictly \emph{better} than static 4-bit \texttt{--moe-k 6}---and stacking
+  \texttt{--moe-mass 0.92} onto \texttt{Q3T} incurs zero additional perplexity degradation ($+3.17\%$ $\Delta$PPL).
+\end{itemize}
+
+\subsection{Live End-to-End Qwen4-35B-A3B Benchmarks}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.96\textwidth]{figs/fig3_quality_and_e2e.pdf}
+  \caption{(a) Quality Pareto frontier on 325-token mixed prose+code: adaptive \texttt{--moe-mass} dominates static
+  \texttt{--moe-k}, and 3.50\,bpw \texttt{Q3T} beats static 4-bit \texttt{--moe-k 6}. (b) Live end-to-end
+  \texttt{Qwen4-35B-A3B} throughput and peak RSS on a 16-vCPU, 30\,GiB Zen~4 host: \texttt{v0.13 Q3T --repack}
+  achieves the fastest MTP-G4 decode (49.7\,tok/s) and prefill (564.4\,tok/s) while cutting RSS by 40.3\%.}
+  \label{fig:e2e}
+\end{figure*}
+
+\begin{table*}[t]
+\centering
+\caption{Live end-to-end \texttt{Qwen4-35B-A3B} evaluation on 16-vCPU AMD EPYC Genoa (30\,GiB RAM, best-of-2 runs
+per mode, 128-token C99 LRU code generation, 580-token prefill). \texttt{v0.13} includes single-pass
+\texttt{nb=5..7} VNNI kernels, 2-accumulator \texttt{nb=1} GEMV, zero-barrier prequant fusions, and the
+\texttt{nb>=16} FP32 router parity fix (resolving \texttt{v0.12}'s 1-ULP \texttt{-G 6} mismatch).}
+\label{tab:e2e}
+\footnotesize
+\begin{tabular}{@{}lrrrrrrrrl@{}}
+\toprule
+\textbf{Configuration} & \textbf{Load} & \textbf{RSS} & \textbf{PP580} & \textbf{Plain} & \textbf{MTP-G4} & \textbf{MTP-G6} & \textbf{40L $n_b{=}5$} & \textbf{G4 Acc} & \textbf{0-ULP} \\
+ & (s) & (GiB) & (tok/s) & (tok/s) & (tok/s) & (tok/s) & (ms) & (\%) & (\texttt{P==M}) \\
+\midrule
+\texttt{v0.12 IQ4\_XS --repack}           & 12.3 & 19.93 & 458.4 & 33.90 & 41.80 & 46.80 & 86.69 & 60.7 & \texttt{DIFF!} \\
+\texttt{v0.13 IQ4\_XS --repack}           & 12.3 & 19.93 & 544.4 & 32.90 & 45.40 & 41.40 & 56.64 & 60.7 & \texttt{EXACT} \\
+\texttt{v0.13 IQ4\_XS --repack m=0.88}    & 12.1 & 19.93 & 543.5 & 36.10 & 45.00 & 47.80 & 60.01 & 54.3 & \texttt{EXACT} \\
+\midrule
+\texttt{v0.13 Q3T mmap} (0\,ms repack)    & \textbf{0.8}  & \textbf{11.31} & 274.7 & 35.70 & 42.50 & 38.40 & 72.08 & 53.0 & \texttt{EXACT} \\
+\textbf{\texttt{v0.13 Q3T --repack} (dense)} & \textbf{3.4}  & \textbf{11.89} & \textbf{564.4} & 33.90 & \textbf{49.70} & 45.30 & \textbf{46.33} & 55.5 & \texttt{EXACT} \\
+\texttt{v0.13 Q3T --repack m=0.92}        & 3.5  & 11.91 & 496.7 & 36.60 & 46.30 & 44.10 & 47.93\textsuperscript{$\dagger$} & 59.6 & \texttt{EXACT} \\
+\texttt{v0.13 Q3T --repack K=6}           & 3.7  & \textbf{10.99} & \textbf{586.7} & \textbf{39.00} & 46.60 & 41.20 & 52.13 & 58.6 & \texttt{EXACT} \\
+\bottomrule
+\multicolumn{10}{@{}l}{\scriptsize\textsuperscript{$\dagger$}Clean-turbo 40-layer $n_b{=}5$ profile: \texttt{moe\_gu=10.74\,ms}, \texttt{moe\_dn=6.11\,ms}; full-$K$ \texttt{Q3T --repack} reached 46.33\,ms (\texttt{moe\_gu=11.48\,ms}, \texttt{moe\_dn=6.44\,ms}).}
+\end{tabular}
+\end{table*}
+
+Table~\ref{tab:e2e} and Figure~\ref{fig:e2e}b summarize the live \texttt{Qwen4-35B-A3B} results:
+\begin{itemize}\setlength{\itemsep}{1pt}
+  \item \textbf{Zero-Repack \texttt{Q3T mmap}:} Launches in \textbf{0.8\,s} (\textbf{15.4$\times$} faster than
+  \texttt{IQ4\_XS --repack}) at \textbf{11.31\,GiB RSS} ($-43.3\%$), yet already delivers 35.70\,tok/s plain decode
+  and 42.50\,tok/s MTP-G4---outperforming \texttt{v0.12 IQ4\_XS --repack} without repacking a single weight.
+  \item \textbf{Hybrid \texttt{Q3T --repack} (dense trunk only):} Repacking only the 3.5\,GiB dense trunk takes
+  3.4\,s total (\textbf{3.6$\times$} faster startup) at \textbf{11.89\,GiB RSS} (\textbf{$-40.3\%$}, completely
+  eliminating swap on our 30\,GiB host). It achieves the fastest 40-layer $n_b{=}5$ verify pass
+  (\textbf{46.33\,ms}, vs.\ 56.64\,ms on \texttt{v0.13 IQ4\_XS} and 86.69\,ms on swap-pressured \texttt{v0.12}),
+  lifting 580-token prefill to \textbf{564.4\,tok/s} (+23.1\% over \texttt{v0.12}) and exact MTP-G4 code decode to
+  \textbf{49.70\,tok/s} (+18.9\% over \texttt{v0.12}).
+  \item \textbf{100\% 0-ULP Parity:} Every \texttt{v0.13} row---including \texttt{Q3T}, \texttt{--moe-mass}, and
+  \texttt{--moe-k} across both \texttt{-G 4} and \texttt{-G 6}---achieves byte-identical \texttt{plain == MTP}
+  output, whereas \texttt{v0.12} diverged on \texttt{-G 6} due to its pre-existing FP32 router tiling mismatch.
+\end{itemize}
+
+\section{Related Work and Conclusion}
+\label{sec:conclusion}
+
+Low-bit CPU quantization in \texttt{llama.cpp} (\texttt{Q3\_K}, \texttt{IQ3\_XXS}, \texttt{IQ3\_S}) and
+\texttt{BitNet}/\texttt{T-MAC} LUT-based kernels established the value of non-uniform codebooks and table-driven
+accumulation on CPUs. However, GGML 3-bit formats optimize for sequential scalar/super-block packing rather than
+direct-mmap 16-row VNNI tile streaming, while \texttt{T-MAC} targets ternary/2-bit LUTs requiring dedicated packing.
+Similarly, prior dynamic expert skipping methods (e.g., top-$p$ routing) focused on GPU throughput without addressing
+bit-exact speculative verification or lock-free CPU work-stealing invariants.
+
+\texttt{Q3T} demonstrates that a 448-byte, 7-cache-line tile combined with Dual-LUT \texttt{vpternlogd}/\texttt{vpshufb}
+unpacking and lane-aliased \texttt{BN=4/8} kernels turns 3-bit MoE weights from a decompression bottleneck into the
+fastest kernel in the engine---faster than 4-bit \texttt{Q4T} across all batch sizes, 40\% smaller in active RAM,
+instantaneous to load, and 0-ULP bit-exact across AVX-512 VNNI, AVX2, and scalar execution.
+
+\begin{thebibliography}{4}
+\small\setlength{\itemsep}{1pt}
+\bibitem{lloyd1982} S.~P. Lloyd, ``Least squares quantization in PCM,'' \emph{IEEE Trans.\ Inf.\ Theory}, 28(2):129--137, 1982.
+\bibitem{ggml} G.~Gerganov et al., ``ggml / llama.cpp: Tensor library for machine learning,'' 2023--2026.
+\bibitem{tmac} J.~Wei et al., ``T-MAC: CPU Renaissance via Table Lookup for Low-Bit LLM Deployment on Edge,'' \emph{EuroSys}, 2025.
+\bibitem{gwenedeg} J.-C.~Hoelt, ``\gw{}: Zero-Copy Hybrid MoE CPU Inference Engine,'' \url{https://fovea.cc/gwenedeg/}, 2026.
+\end{thebibliography}
+
+\end{document}

@@ -210,7 +210,7 @@ RQ_NORETURN void load_fail(LoadErr *e, const char *fmt, ...);
 // from the metadata, Q8_0 / Q3_K / Q4_K / Q5_K / Q6_K / F32 tensors from the mapped file (layout: gguf.c)
 #define GGUF_MAGIC 0x46554747u // "GGUF"
 enum { GV_U8, GV_I8, GV_U16, GV_I16, GV_U32, GV_I32, GV_F32, GV_BOOL, GV_STR, GV_ARR, GV_U64, GV_I64, GV_F64, GV_N };
-enum { GGML_F32 = 0, GGML_F16 = 1, GGML_Q4_0 = 2, GGML_Q4_1 = 3, GGML_Q5_0 = 6, GGML_Q5_1 = 7, GGML_Q8_0 = 8, GGML_I32 = 26, GGML_BF16 = 30, GGML_MXFP4 = 39, GGML_Q4T = 200 }; // tensor types (ggml numbering) used here
+enum { GGML_F32 = 0, GGML_F16 = 1, GGML_Q4_0 = 2, GGML_Q4_1 = 3, GGML_Q5_0 = 6, GGML_Q5_1 = 7, GGML_Q8_0 = 8, GGML_I32 = 26, GGML_BF16 = 30, GGML_MXFP4 = 39, GGML_Q4T = 200, GGML_Q3T = 201 }; // tensor types (ggml numbering) used here
 #define Q8_0_BLOCK 34 // ggml block_q8_0: fp16 scale d, int8 qs[32]; value = qs[i] * d
 #define MXFP4_BLOCK 17 // ggml block_mxfp4: u8 e8m0 exponent, u8 qs[16]; value = kvalues_mxfp4[q] * e8m0_half(e)
 
@@ -330,6 +330,9 @@ struct RqModel {
                                 // (iq_repack_type; an MTP view: its target's)
     int act256;                 // RqModelOpts.act256 as taken (forward.c quantize_act; an MTP view: its target's)
     int fast_act;               // RqModelOpts.fast_act as taken (6-bit AVX2 prefill activation quant; default 0)
+    int moe_k;                  // RqModelOpts.moe_k (0 = full n_used)
+    float moe_mass;             // RqModelOpts.moe_mass (0 = off; adaptive cumulative probability mass pruning)
+    int moe_min_k;              // RqModelOpts.moe_min_k (default 2 when moe_mass > 0)
     // derived shape parameters of the forward passes (checked at load)
     int kv_dim, all_heads_dim, kv_mul;
     int hdim;                   // hidden state width for MTP (config.dim for Qwen3/3.5, hc * dim for qwen4exp)

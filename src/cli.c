@@ -902,6 +902,9 @@ static void error_usage(void) {
     fprintf(stderr, "              different results; default for files mostly of those types (--no-act256: per 32)\n");
     fprintf(stderr, "  --fast-act  opt-in 6-bit AVX2 activation quantization: faster IQ4_XS / Q8_0 / Q4T prefill on AVX2/Zen 2\n");
     fprintf(stderr, "              CPUs (slightly lossy; default off; ignored on AVX-512 VNNI)\n");
+    fprintf(stderr, "  --moe-k <K> opt-in MoE active expert cap (1..n_used; default 0 = full n_used)\n");
+    fprintf(stderr, "  --moe-mass <p>  opt-in adaptive MoE router probability mass pruning (0..1, e.g. 0.90; default 0 = off)\n");
+    fprintf(stderr, "  --moe-min-k <K> minimum experts kept under --moe-mass (default 2)\n");
     fprintf(stderr, "  --repack-info  what --repack costs (RAM) and gains here (a decode step, a 4-row pass; the current threads)\n");
     fprintf(stderr, "              per type: loads and times the model with each choice in turn (~4 loads), then exits\n");
     fprintf(stderr, "  -i <string> input prompt (chat: one turn, then exit; without -i, one turn per stdin line,\n");
@@ -1174,6 +1177,8 @@ int main(int argc, char *argv[]) {
     const char *repack_cache = NULL; // --repack-cache <dir>: disk-backed mmap repack cache
     int act256 = 0;             // --act256 / --no-act256: RqModelOpts.act256 (0: the file's choice)
     int fast_act = 0;           // --fast-act: RqModelOpts.fast_act (opt-in 6-bit AVX2 prefill activation quant)
+    int moe_k = 0, moe_min_k = 0; // --moe-k / --moe-min-k
+    float moe_mass = 0.0f;      // --moe-mass <0..1>
     int load_only = 0;          // --load-only: validate the model and tensor headers, then exit
     const char *ids_arg = NULL; // --ids: -m logits' prompt as comma-separated token ids (test fixtures with a fake tokenizer)
     const char *loop_adapter = NULL; // --loop-adapter: optional Looped-Qwen3.8-Flash-Next safetensors overlay
@@ -1206,6 +1211,21 @@ int main(int argc, char *argv[]) {
         if (!strcmp(argv[i], "--repack-cache")) {
             if (i + 1 >= argc) error_usage();
             repack_cache = argv[i + 1];
+            continue;
+        }
+        if (!strcmp(argv[i], "--moe-k")) {
+            if (i + 1 >= argc) error_usage();
+            moe_k = atoi(argv[i + 1]);
+            continue;
+        }
+        if (!strcmp(argv[i], "--moe-mass")) {
+            if (i + 1 >= argc) error_usage();
+            moe_mass = (float)atof(argv[i + 1]);
+            continue;
+        }
+        if (!strcmp(argv[i], "--moe-min-k")) {
+            if (i + 1 >= argc) error_usage();
+            moe_min_k = atoi(argv[i + 1]);
             continue;
         }
         if (!strcmp(argv[i], "--repack") || !strcmp(argv[i], "--no-repack") || !strcmp(argv[i], "--repack-info") ||
@@ -1354,6 +1374,9 @@ int main(int argc, char *argv[]) {
     o.loop_adapter = loop_adapter;
     o.loop_passes = loop_passes;
     o.repack_cache = repack_cache;
+    o.moe_k = moe_k;
+    o.moe_mass = moe_mass;
+    o.moe_min_k = moe_min_k;
     if (repack_info) { // (the model loaded and timed with each choice in turn)
         repack_report(checkpoint_path, o);
         return 0;

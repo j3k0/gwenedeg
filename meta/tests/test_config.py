@@ -6,6 +6,7 @@ import textwrap
 import unittest
 
 from gwenedeg_meta.config import ConfigError, load_config
+from gwenedeg_meta.supervisor import ModelSupervisor
 
 
 class ConfigTest(unittest.TestCase):
@@ -27,6 +28,36 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(config.models["small"].cwd, path.parent)
         self.assertEqual(config.state_dir, path.parent / ".gwenedeg-meta")
         self.assertEqual(config.drain_timeout, 0)
+        self.assertEqual(config.client_max_size, 32 * 1024 * 1024)
+
+    def test_max_body_propagated_to_gwenedeg_serve(self) -> None:
+        path = self.write("""
+            [server]
+            client_max_size = 16777216
+
+            [models.auto]
+            command = ["./gwenedeg", "serve", "a.gguf"]
+
+            [models.explicit]
+            command = ["./gwenedeg", "serve", "b.gguf", "--max-body", "8388608"]
+
+            [models.other]
+            command = ["python3", "fake_backend.py"]
+        """)
+        config = load_config(path)
+        sup = ModelSupervisor(config)
+        self.assertEqual(
+            sup._backend_model_command(config.models["auto"]),
+            ["./gwenedeg", "serve", "a.gguf", "--max-body", "16777216"],
+        )
+        self.assertEqual(
+            sup._backend_model_command(config.models["explicit"]),
+            ["./gwenedeg", "serve", "b.gguf", "--max-body", "8388608"],
+        )
+        self.assertEqual(
+            sup._backend_model_command(config.models["other"]),
+            ["python3", "fake_backend.py"],
+        )
 
     def test_repository_example(self) -> None:
         config = load_config(Path(__file__).parents[1] / "example.toml")

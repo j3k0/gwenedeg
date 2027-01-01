@@ -2290,7 +2290,7 @@ static void usage(void) {
             "                      assistant header, the turn's first reply, the reply's end), 1..32, default 4\n"
             "  --queue <int>       requests waiting at most (more: 503), default 64\n"
             "  --max-conns <int>   connections at most (more: 503), default 128\n"
-            "  --max-body <bytes>  request body limit (more: 413), default 4194304\n"
+            "  --max-body <bytes>  request body limit (more: 413), default 33554432\n"
             "  --timeout <s>       time limit per request incl. queueing (504), default 600, 0 = none\n"
             "  -t <float>          default temperature (requests without one), default 1.0\n"
             "  -p <float>          default top_p, default 1.0\n"
@@ -2332,7 +2332,7 @@ int serve_main(int argc, char **argv) {
     double kv_disk_max = 0, kv_disk_free = 5, admit_margin = 1.5;
     int spec_k = 3, lookup = -1, lookup_min = 0, spec_mode = -1, calib = 8192;
     float spec_tau = 0;
-    long long maxbody = 4 << 20;
+    long long maxbody = 32LL << 20;
     double timeout = 600, temp = 1.0, topp = 1.0, kv_mem = 0, mem = 0;
     int page_cache = 0, repack = 0; // (--repack[=LIST] / --no-repack: RqModelOpts.repack)
     const char *repack_cache = NULL; // (--repack-cache <dir>: disk-backed mmap repack cache)

@@ -34,7 +34,7 @@ class Config:
     drain_timeout: float = 0.0
     terminate_timeout: float = 15.0
     max_waiting: int = 64
-    client_max_size: int = 4 * 1024 * 1024
+    client_max_size: int = 32 * 1024 * 1024
 
 
 def _number(value: Any, name: str, *, minimum: float = 0.0, allow_zero: bool = True) -> float:
@@ -114,7 +114,7 @@ def load_config(filename: str | Path) -> Config:
     drain_timeout = _number(server.get("drain_timeout", 0), "server.drain_timeout")
     terminate_timeout = _number(server.get("terminate_timeout", 15), "server.terminate_timeout", allow_zero=False)
     max_waiting = _integer(server.get("max_waiting", 64), "server.max_waiting")
-    client_max_size = _integer(server.get("client_max_size", 4 * 1024 * 1024), "server.client_max_size", minimum=1024)
+    client_max_size = _integer(server.get("client_max_size", 32 * 1024 * 1024), "server.client_max_size", minimum=1024)
 
     raw_models = raw.get("models")
     if not isinstance(raw_models, dict) or not raw_models:

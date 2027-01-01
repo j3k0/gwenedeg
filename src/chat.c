@@ -257,6 +257,16 @@ int rq_chat_reply_history(const RqModel *m, const int *r, int n, int thinking, R
 }
 
 int rq_chat_checkpoint_pos(const RqModel *m, const int *tokens, int n) {
+    if (m->chat == RQ_CHAT_MISTRAL5) {
+        RqTokens t1 = { 0 }, t2 = { 0 };
+        int e1 = rq_tokenize(m, "[/INST]", -1, &t1), id1 = e1 == RQ_OK && t1.n == 1 ? t1.v[0] : -1;
+        int e2 = rq_tokenize(m, "[/TOOL_RESULTS]", -1, &t2), id2 = e2 == RQ_OK && t2.n == 1 ? t2.v[0] : -1;
+        rq_tokens_free(&t1);
+        rq_tokens_free(&t2);
+        for (int i = n - 1; i >= 0 && (id1 >= 0 || id2 >= 0); i--)
+            if ((id1 >= 0 && tokens[i] == id1) || (id2 >= 0 && tokens[i] == id2)) return i;
+        return -1;
+    }
     RqTokens t = { 0 };
     int e = rq_tokenize(m, "<|im_start|>", -1, &t), id = e == RQ_OK && t.n == 1 ? t.v[0] : -1;
     rq_tokens_free(&t);

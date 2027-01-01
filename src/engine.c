@@ -95,7 +95,7 @@ struct Engine {
     int V, eos, think_start, think_end, chat; // chat: the template variant (RQ_CHAT_*)
     int hybrid;                               // Qwen3.5's linear layers: a copy keeps only a checkpointed length
     int ckn;                                  // their checkpoints per slot (--checkpoints)
-    int t_im_start, t_system, t_user, t_assistant, t_nl, t_toolresp; // the chat tokens ck_plan_job looks for
+    int t_im_start, t_system, t_user, t_assistant, t_nl, t_toolresp, t_m5_inst; // the chat tokens ck_plan_job looks for
     Run **run;            // running jobs, in admission order
     int nrun;
     // per pass
@@ -2542,8 +2542,14 @@ static int go(Engine *e, Job *j, int si, int src, int L) {
 }
 
 static int prompt_sys_end(const Engine *e, const int *P, int n) {
-    // the end of the prompt's leading system block ("<|im_start|>system...<|im_end|>\n": the system prompt and the tools),
-    // the position of the next <|im_start|>; -1 if none
+    // the end of the prompt's leading system block ("<|im_start|>system...<|im_end|>\n" or Mistral 5's
+    // "<s>[SYSTEM_PROMPT]...[/MODEL_SETTINGS]" before the first "[INST]"): the system prompt and the tools; -1 if none
+    if (e->chat == RQ_CHAT_MISTRAL5) {
+        if (e->t_m5_inst < 0) return -1;
+        for (int i = 1; i < n; i++)
+            if (P[i] == e->t_m5_inst) return i;
+        return -1;
+    }
     if (n < 3 || P[0] != e->t_im_start || P[1] != e->t_system) return -1;
     for (int i = 2; i < n; i++)
         if (P[i] == e->t_im_start) return i;
@@ -3833,8 +3839,9 @@ Engine *engine_start(RqModel *m, const EngineOpts *o, char *err, size_t errlen) 
     e->t_assistant = single_token(m, "assistant");
     e->t_nl = single_token(m, "\n");
     e->t_toolresp = single_token(m, "<tool_response>");
-    e->think_start = single_token(m, "<think>");
-    e->think_end = single_token(m, "</think>");
+    e->t_m5_inst = e->chat == RQ_CHAT_MISTRAL5 ? single_token(m, "[INST]") : -1;
+    e->think_start = single_token(m, e->chat == RQ_CHAT_MISTRAL5 ? "[THINK]" : "<think>");
+    e->think_end = single_token(m, e->chat == RQ_CHAT_MISTRAL5 ? "[/THINK]" : "</think>");
     // the pool: --slots sequences of -c positions (default --parallel + 4), within --kv-mem (default: half the RAM, at
     // most MemAvailable now, after the load), each counted with its KV cache, recurrent state and checkpoints
     int rc = rq_seq_mem(m, o->ctx, o->kv_type, &e->sm);

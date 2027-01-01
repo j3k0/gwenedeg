@@ -206,6 +206,13 @@ class ModelSupervisor:
             # This is deliberately last-resort: a logging bug must not leave the child with a full pipe.
             LOG.exception("backend output reader failed for %s", backend.model.name)
 
+    def _backend_model_command(self, model: ModelConfig) -> list[str]:
+        cmd = list(model.command)
+        # Keep gwenedeg serve's --max-body in lockstep with server.client_max_size unless explicitly set.
+        if len(cmd) >= 2 and cmd[1] == "serve" and "--max-body" not in cmd:
+            cmd.extend(["--max-body", str(self.config.client_max_size)])
+        return cmd
+
     async def _start_backend(self, model: ModelConfig) -> Backend:
         if self._session is None:
             raise RuntimeError("supervisor.start() was not called")
@@ -218,7 +225,7 @@ class ModelSupervisor:
             "--parent-pid",
             str(os.getpid()),
             "--",
-            *model.command,
+            *self._backend_model_command(model),
         ]
         env = os.environ.copy()
         if self.api_key is not None:

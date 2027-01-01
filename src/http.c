@@ -351,7 +351,11 @@ static int read_request(HttpConn *c, HttpReq *r) {
     c->n -= hl;
     if (te) { send_error(c, 411, "chunked request bodies are not supported: send a Content-Length"); return -1; }
     if (clen < 0) clen = 0;
-    if ((unsigned long long)clen > o->max_body) { send_error(c, 413, "request body too large"); return -1; }
+    if ((unsigned long long)clen > o->max_body) {
+        fprintf(stderr, "[http] 413 request body too large: %lld > %zu bytes (--max-body)\n", clen, o->max_body);
+        send_error(c, 413, "request body too large");
+        return -1;
+    }
     if (clen > 0) {
         if (expect_continue && c->n == 0 && write_all(c, "HTTP/1.1 100 Continue\r\n\r\n", 25)) return 0;
         r->body = malloc((size_t)clen + 1);

@@ -42,7 +42,7 @@ curl -s localhost:8080/v1/chat/completions -d '{"messages": [{"role": "user", "c
 | `--kv-disk-min N` | 1024 | save a slot when a request would discard at least N of its tokens (it holds at least N) |
 | `-k` | f16 | KV cache type (as for the CLI): `q8-dot` / `q4-dot` / `q4k4-dot` shrink the pool's slots (and the draft's) to 0.53 / 0.41 / 0.28 of f16's KV ([kv-quant.md](kv-quant.md)) |
 | `--queue N` | 64 | requests waiting beyond the free running places at most (more: 503, `Retry-After: 1`) |
-| `--max-conns N`, `--max-body B` | 128, 4 MB | connections (more: 503), request body size (more: 413) |
+| `--max-conns N`, `--max-body B` | 128, 32 MB | connections (more: 503), request body size (more: 413) |
 | `--timeout S` | 600 | per request incl. queueing (504; 0 = none) |
 | `-t`, `-p`, `-n` | 1.0, 1.0, 0 | defaults for requests without temperature / top_p / max_tokens (0: up to the context) |
 | `--top-k N` | 0 (off) | default for requests without top_k. `-t` / `-p` / `--top-k` not given: the model's recommended values if its GGUF has them (`general.sampling.temp` / `top_p` / `top_k`, e.g. Qwen3.8-27B 1.0 / 0.95 / 20) |
